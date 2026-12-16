@@ -103,7 +103,7 @@ pub async fn run_cli(args: &[String]) -> Result<CliOutcome, GatewayFault> {
         "restart" => {
             let opts = crate::cli_daemon::parse_start_options(rest)?;
             let dir = resolve_dir();
-            let _ = crate::cli_daemon::run_daemon_stop(&dir).await;
+            crate::cli_daemon::run_daemon_stop(&dir).await?;
             crate::cli_daemon::run_daemon_start(&opts, &env, &dir).await
         }
         "env" => crate::cli_daemon::run_env_cmd(rest, &env, &resolve_dir()),
