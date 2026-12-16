@@ -617,6 +617,11 @@ param(
     Write-Host ''
     Write-Host "Done. Start inside $distroLabel with:" -ForegroundColor Green
     Write-Host "  $runPrefix -e sh -c `"~/.local/bin/gemini-gateway init`""
+    Write-Host 'Before Google sign-in, configure an authorized OAuth client in this WSL distribution.'
+    Write-Host 'Set GATEWAY_OAUTH_CLIENT_ID and GATEWAY_OAUTH_CLIENT_SECRET in ~/.gemini-mcp/.env (mode 0600).'
+    Write-Host 'Start with that file:'
+    Write-Host "  $runPrefix -e sh -c `"GATEWAY_ENV_FILE=~/.gemini-mcp/.env ~/.local/bin/gemini-gateway start`""
+    Write-Host 'Or start without the file for a health check or an already imported profile:'
     Write-Host "  $runPrefix -e sh -c `"~/.local/bin/gemini-gateway start`""
     Write-Host 'Leave this window open. In another PowerShell window, check Windows access:'
     Write-Host '  Invoke-RestMethod http://127.0.0.1:47821/health'

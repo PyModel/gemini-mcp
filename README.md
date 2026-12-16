@@ -147,7 +147,7 @@ To pass options with the one-liner, use a scriptblock or environment variables (
 & ([scriptblock]::Create((irm https://pymodel.github.io/gemini-mcp/install.ps1))) -Mode wsl -Distro Ubuntu
 ```
 
-For the first WSL2 start, follow the printed commands. Run `start` in the foreground and leave that window open.
+For the first WSL2 start, [configure Google sign-in](#oauth-setup--multi-account-pool) and follow the printed commands. Run `start` in the foreground and leave that window open.
 Check `Invoke-RestMethod http://127.0.0.1:47821/health` from another Windows PowerShell window before opening the Admin UI.
 A successful daemon start confirms that the gateway answered inside Linux at that time. A WSL shutdown stops the gateway.
 
@@ -186,7 +186,7 @@ cargo build --release --locked --bin gemini-gateway
 ```
 
 Keep that window open. Run `Invoke-RestMethod http://127.0.0.1:47821/health` in another PowerShell window.
-When the status is `ok`, open <http://127.0.0.1:47821/admin/>. Configure the OAuth profile before signing in.
+When the status is `ok`, open <http://127.0.0.1:47821/admin/>. [Configure the OAuth profile](#oauth-setup--multi-account-pool) before signing in.
 
 ### macOS & Linux
 
@@ -246,9 +246,19 @@ Then open `http://127.0.0.1:47821/admin/` or sign in via `docker compose exec ga
 
 ## OAuth Setup & Multi-Account Pool
 
-No OAuth credentials are embedded in the repository or binary.
+The installer and `init` do not provision an OAuth client. If the gateway returns `OAUTH_PROFILE_REQUIRED` (HTTP 409), it has not started Google sign-in. Use a client authorized for the gateway’s `https://www.googleapis.com/auth/flexible-api` scope and loopback callback. A Gemini API key cannot replace this profile.
 
-1. Configure your Google OAuth client profile in one of two ways:
+For WSL, use a distribution you control. After `init`, create a private `~/.gemini-mcp/.env` inside that distribution with mode `0600`. Set `GATEWAY_OAUTH_CLIENT_ID` and `GATEWAY_OAUTH_CLIENT_SECRET` in this file. Stop the foreground gateway with Ctrl+C. Start it from PowerShell with the same distribution and Linux user. Replace `Ubuntu` with your distribution name.
+
+```powershell
+wsl.exe -d Ubuntu -e sh -c 'GATEWAY_ENV_FILE=~/.gemini-mcp/.env ~/.local/bin/gemini-gateway start'
+```
+
+Without `GATEWAY_ENV_FILE`, the gateway looks for `.env` in its working directory. Keep credentials out of shell commands and chat.
+
+Other ways to configure the gateway are listed below.
+
+1. Choose one OAuth profile source:
    - **Environment / `.env`:** Copy `.env.example` to `.env`, run `chmod 600 .env`, set `GATEWAY_OAUTH_CLIENT_ID` and `GATEWAY_OAUTH_CLIENT_SECRET` (plus optional `GATEWAY_OAUTH_SCOPES`), and start or restart the gateway. Runtime env credentials stay in memory and are never written to `state.json`.
    - **Persisted state JSON (server stopped):** Pipe a profile JSON (`context: 2`, `enableFst: true`, `clientId`, `clientSecret`, `scopes`) into `gemini-gateway import-profile < profile.json`.
 2. Open `http://127.0.0.1:47821/admin/` and click **+ Add account** to complete Google sign-in and MFA.

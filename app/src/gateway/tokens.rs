@@ -506,7 +506,10 @@ mod tests {
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
 
-        let dir = std::env::temp_dir().join(format!("gemini-tok-{}", random_hex(6)));
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let dir = base.join(format!("gemini-tok-{}", random_hex(6)));
         let mgr = ScopedTokenManager::open(&dir, Some("unit-test-hmac-secret-key-0123456789"));
         let (tok, claims) = mgr
             .mint(&MintTokenSpec {

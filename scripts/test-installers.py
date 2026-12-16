@@ -54,6 +54,10 @@ def assert_ps1_bytes_and_static_invariants() -> None:
     assert "'User-Agent'" not in text and '"User-Agent"' not in text, (
         "Windows PowerShell 5.1 rejects User-Agent in -Headers; use -UserAgent parameter instead"
     )
+    wsl_steps = text.split("Done. Start inside", 1)[1].split("    return", 1)[0]
+    for key in ("GATEWAY_OAUTH_CLIENT_ID", "GATEWAY_OAUTH_CLIENT_SECRET"):
+        assert key in wsl_steps, f"WSL instructions omit {key}"
+    assert "GATEWAY_ENV_FILE" in wsl_steps and "0600" in wsl_steps
     print("PASS: install-windows.ps1 byte invariants (pure 7-bit ASCII, no BOM)")
 
 
