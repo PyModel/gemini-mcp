@@ -186,7 +186,7 @@ async fn main() {
         }
     };
 
-    cli_daemon::remove_pid_record(&data_dir);
+    cli_daemon::remove_pid_record_if_pid(&data_dir, std::process::id());
     runtime.shutdown();
     if let Err((event, code)) = result {
         eprintln!(
