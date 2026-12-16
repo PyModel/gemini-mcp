@@ -1,0 +1,21 @@
+[package]
+name = "openai-usage-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "Pure-Rust token and image usage accounting for gemini-gateway"
+
+[dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+global-allocator = []
+default = ["global-allocator"]
+
+[dev-dependencies]
+proptest.workspace = true

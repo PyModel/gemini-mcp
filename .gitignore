@@ -1,0 +1,16 @@
+target/
+.DS_Store
+.env
+.env.*
+!.env.example
+*.private.*
+*.pem
+*.key
+*.p12
+*.log
+state.json
+runtime.lock
+.gemini-mcp/
+.rust-anything/
+tasks/
+ref/

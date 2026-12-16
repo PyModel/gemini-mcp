@@ -1,0 +1,68 @@
+[workspace]
+resolver = "3"
+members = ["app", "openai-usage-rs", "prompt-tool-schema-rs"]
+
+[workspace.dependencies]
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+unused_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+
+# Policy lives here, not in CI flags. `./scripts/check.sh` runs clippy with `-D warnings`.
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Decided exceptions to pedantic. Owner rule: split by cohesive responsibility under the
+# 1,000-line file cap, not by function length.
+too_many_lines = "allow"
+# Panics and unfinished code; clippy.toml allows unwrap, expect, panic and indexing in tests.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+get_unwrap = "warn"
+indexing_slicing = "warn"
+string_slice = "warn"
+# Async and concurrency
+await_holding_lock = "deny"
+await_holding_refcell_ref = "warn"
+# Safety and suppressions: suppress with `#[expect(lint, reason = "...")]`, never `#[allow]`.
+undocumented_unsafe_blocks = "deny"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+# Ownership, allocation and determinism
+redundant_clone = "deny"
+needless_collect = "warn"
+large_enum_variant = "warn"
+iter_over_hash_type = "warn"
+incompatible_msrv = "deny"
+
+# Stable in Cargo 1.100; the 1.88 and 1.89 MSRV toolchains ignore this table with a warning.
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+
+[profile.release]
+lto = true
+codegen-units = 1
+# Token, quota and backoff arithmetic must fail loudly rather than wrap.
+overflow-checks = true
+
+# Gateway fixtures use full-cost password hashing. Optimize only its test hot path.
+[profile.test.package.scrypt]
+opt-level = 3
+
+[profile.test.package.salsa20]
+opt-level = 3

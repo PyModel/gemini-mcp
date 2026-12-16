@@ -1,0 +1,45 @@
+[package]
+name = "gemini-gateway"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+description = "Standalone pure-Rust HTTP/2 gateway, OpenAI/Anthropic/Vertex API, and MCP server for Google Gemini"
+
+[[bin]]
+name = "gemini-gateway"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+futures-core = "0.3"
+h2 = "0.4"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
+openai-usage-rs = { path = "../openai-usage-rs", default-features = false }
+prompt-tool-schema-rs = { path = "../prompt-tool-schema-rs", default-features = false }
+rand = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
+scrypt = { version = "0.12", default-features = false }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2 = "0.11"
+subtle = "2.6"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time", "io-std", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+url = "2"
+webpki-roots = "1"
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

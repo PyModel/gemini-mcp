@@ -1,0 +1,19 @@
+[package]
+name = "prompt-tool-schema-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "Pure-Rust JSON Schema compilation and validation for gemini-gateway prompt tools"
+
+[dependencies]
+serde_json.workspace = true
+num-bigint = "0.4"
+
+[lints]
+workspace = true
+
+[features]
+global-allocator = []
+default = ["global-allocator"]

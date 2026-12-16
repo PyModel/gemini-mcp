@@ -1,0 +1,15 @@
+**
+!Dockerfile
+!Cargo.toml
+!Cargo.lock
+!app/
+!app/**
+!openai-usage-rs/
+!openai-usage-rs/**
+!prompt-tool-schema-rs/
+!prompt-tool-schema-rs/**
+target/
+**/target/
+**/.DS_Store
+**/.env*
+**/*.private.*
