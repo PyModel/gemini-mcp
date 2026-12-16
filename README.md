@@ -505,7 +505,15 @@ curl http://127.0.0.1:47821/v1/chat/completions \
 
 ---
 
-## Release Versioning
+## Release Versioning & Automated Prebuilt Binaries
+
+Prebuilt single-binary archives (macOS Universal arm64+x86_64 via `lipo`, macOS Apple Silicon, macOS Intel, Linux x86_64, Linux ARM64), `SHA256SUMS.txt`, and SLSA build provenance attestations are built and published automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml) whenever a `vX.Y.Z` tag is pushed.
+
+```bash
+# Verify downloaded release archive checksum and SLSA build provenance
+sha256sum -c SHA256SUMS.txt --ignore-missing
+gh attestation verify gemini-gateway-v0.1.0-*.tar.gz --repo PyModel/gemini-mcp
+```
 
 Releases follow a sequential `0.Y.0` minor cadence: **`0.1.0` → `0.2.0` → `0.3.0` → `0.4.0` → …**
 
@@ -515,6 +523,9 @@ Releases follow a sequential `0.Y.0` minor cadence: **`0.1.0` → `0.2.0` → `0
 
 # Bump workspace crates + badge, run fmt/clippy/test gates, and create local tag v0.Y.0
 ./scripts/release.sh --next
+
+# Push commit and tag to trigger the automated cross-platform GitHub Release workflow
+git push origin main --follow-tags
 ```
 
 ---
