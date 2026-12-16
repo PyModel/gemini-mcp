@@ -62,19 +62,8 @@ Every connected account is exposed locally over **OpenAI** (`/v1/chat/completion
 
 The binary embeds a local web console at `http://127.0.0.1:47821/admin/` (previewable with synthetic data at `?demo=1`).
 
-### Accounts
 <p align="center">
-  <img src="assets/admin-accounts.png" alt="Accounts view" width="100%">
-</p>
-
-### Dark mode
-<p align="center">
-  <img src="assets/admin-accounts-dark.png" alt="Accounts view in dark mode" width="100%">
-</p>
-
-### Account details
-<p align="center">
-  <img src="assets/admin-account-drawer.png" alt="Account quota and usage drawer" width="100%">
+  <img src="assets/admin-accounts.png" alt="Admin Dashboard" width="100%">
 </p>
 
 <details>
