@@ -1,0 +1,682 @@
+
+function sessionsPage() {
+  return [el('div', { class: 'panel' }, el('div', { class: 'filterbar' }, el('label', { class: 'search' }, 'Find session, account or reason', el('input', { id: 'session-search', type: 'search', value: S.sessionQuery, placeholder: 'Filter routing activity…', onInput: event => { S.sessionQuery = event.target.value; $('session-results').replaceChildren(sessionResults()); } })))), el('div', { id: 'session-results', class: 'stack', tabindex: '-1' }, sessionResults())];
+}
+function reasonLabel(reason) { return reason ? I18N[reason] || reason : '—'; }
+function sessionResults() {
+  const query = S.sessionQuery.toLowerCase();
+  const sessions = (S.overview.sessions || []).filter(s => `${s.id} ${s.accountId} ${accountName(s.accountId)}`.toLowerCase().includes(query));
+  const failovers = (S.overview.failovers || []).filter(f => `${f.sessionId} ${f.from} ${f.to} ${f.reason} ${reasonLabel(f.reason)} ${accountName(f.from)} ${accountName(f.to)}`.toLowerCase().includes(query));
+  return el('div', { class: 'stack' }, panel('Session routing preferences', 'Account preferences and activity, not session admission locks or conversation content.', table(['Session ID', t('account'), 'Turns', 'In flight', 'Last used'], sessions.map(s => [mono(s.id), accountName(s.accountId), mono(num(s.turns)), badge(num(s.inFlightCount ?? Number(s.inFlight)), s.inFlight ? 'violet' : ''), date(s.lastUsedAt)]), t('sessions')), badge(num(sessions.length))),
+    panel('Failover history', 'Recorded account changes, not a claim that interrupted output was replayed.', table([t('time'), 'Session', 'From → to', 'Reason'], failovers.map(f => [date(f.at), mono(f.sessionId), el('span', {}, accountName(f.from), el('span', { class: 'muted' }, ' → '), accountName(f.to)), el('div', {}, reasonLabel(f.reason), f.reason && reasonLabel(f.reason) !== f.reason && el('span', { class: 'subline mono' }, f.reason))]), 'Failover history'), badge(num(failovers.length), failovers.length ? 'amber' : '')));
+}
+function requestMetadata(r) {
+  const result = {}; // Explicit allowlist: never include messages, URLs, payloads or arbitrary error text.
+  for (const key of ['id', 'at', 'path', 'model', 'accountId', 'status', 'durationMs', 'errorCode', 'toolCalls', 'continued']) {
+    const value = r[key];
+    if (['number', 'boolean'].includes(typeof value) || value === null) result[key] = value;
+    else if (typeof value === 'string') {
+      if (key === 'path') {
+        const known = ['/v1/models', '/v1/chat/completions', '/v1/responses', '/v1/messages', '/v1/images/generations', '/v1/music/generations', '/v1/videos/generations', '/mcp', '/admin/api/playground'];
+        if (known.includes(value)) result[key] = value;
+        else if (/^\/admin\/api\/accounts\/[^/]+\/test$/.test(value)) result[key] = '/admin/api/accounts/test';
+        else if (value.startsWith('/v1beta/models')) result[key] = '/v1beta/models';
+        else result[key] = 'Other endpoint';
+      }
+      else if (key === 'errorCode') result[key] = /^[A-Z0-9_]{1,64}$/.test(value) ? value : '[redacted]';
+      else result[key] = /https?:|@|Bearer\s|sk-|gsk_/i.test(value) ? '[redacted]' : value.slice(0, 160);
+    }
+  }
+  return result;
+}
+function filteredRequests() {
+  const f = S.filters;
+  return (S.overview?.requests || []).map(requestMetadata).filter(r => (!f.query || `${r.id} ${r.path} ${r.model} ${r.accountId} ${r.errorCode || ''}`.toLowerCase().includes(f.query.toLowerCase())) && (!f.status || (f.status === 'errors' ? Number(r.status) >= 400 : Number(r.status) >= 200 && Number(r.status) < 400)) && (!f.model || r.model === f.model) && (!f.account || r.accountId === f.account));
+}
+function requestsTable(requests) {
+  return table(['Request / time', t('model'), t('account'), t('status'), t('latency'), 'Details'], requests.map(raw => {
+    const r = requestMetadata(raw);
+    const acct = accountName(r.accountId);
+    return [
+      el('div', {}, el('span', { class: 'mono cell-ellipsis', title: r.id || '' }, r.id ?? '—'), el('span', { class: 'subline' }, date(r.at, true))),
+      el('div', {}, el('span', { class: 'mono cell-nowrap' }, r.model ?? '—'), el('span', { class: 'subline mono cell-ellipsis', title: r.path || '' }, r.path ?? '—')),
+      el('span', { class: 'cell-ellipsis', title: acct }, acct),
+      el('div', { class: 'status-cell' }, badge(r.status ?? '—', Number(r.status) >= 400 ? 'rose' : Number(r.status) >= 200 && Number(r.status) < 400 ? 'teal' : ''), r.continued === true && el('span', { class: 'subline' }, badge('Prefix hit', 'teal')), r.errorCode && el('span', { class: 'subline mono request-error-code' }, r.errorCode)),
+      el('span', { class: 'mono cell-nowrap' }, duration(r.durationMs)),
+      btn('Inspect', () => inspectRequest(r), { class: 'compact quiet', 'data-request-id': r.id }),
+    ];
+  }), 'Request metadata', ['', '', '', 'cell-nowrap', 'cell-num', 'cell-action']);
+}
+function requestsPage() {
+  const f = S.filters, o = S.overview;
+  const changed = (key, value) => { f[key] = value; f.page = 1; $('request-results').replaceChildren(requestResults()); };
+  return [panel('Request explorer', 'Latest returned sample only. Export includes all matching rows, not just this page.', [el('div', { class: 'filterbar' },
+    el('label', { class: 'search' }, 'Search metadata', el('input', { type: 'search', id: 'request-search', value: f.query, placeholder: 'Request ID, path, error…', onInput: e => changed('query', e.target.value) })),
+    el('label', {}, t('status'), select('request-status', [['', 'All outcomes'], ['errors', 'Errors (4xx / 5xx)'], ['success', 'Success (2xx / 3xx)']], f.status, value => changed('status', value))),
+    el('label', {}, t('model'), select('request-model', [['', 'All models'], ...[...new Set([...(o.models || []), ...o.requests.map(r => r.model).filter(Boolean)])].map(m => [m, m])], f.model, value => changed('model', value))),
+    el('label', {}, t('account'), select('request-account', [['', 'All accounts'], ...(S.accounts || []).map(a => [a.id, a.label || a.id])], f.account, value => changed('account', value)))),
+    el('div', { id: 'request-results', tabindex: '-1' }, requestResults())]), notice('Privacy by design: no prompts, replies, tool arguments, tokens or OAuth links are included in this view or its export.')];
+}
+function repaintRequests(focusId) { const saved = captureFocus(); $('request-results')?.replaceChildren(requestResults()); if (focusId) $(focusId)?.focus({ preventScroll: true }); else restoreFocus(saved); }
+function clearRequestFilter(key) {
+  const ids = { query: 'request-search', status: 'request-status', model: 'request-model', account: 'request-account' };
+  for (const name of Object.keys(ids)) if (!key || key === name) { S.filters[name] = ''; if ($(ids[name])) $(ids[name]).value = ''; }
+  S.filters.page = 1; repaintRequests(key ? ids[key] : 'request-search');
+}
+function requestResults() {
+  const rows = filteredRequests(), f = S.filters, pages = Math.max(1, Math.ceil(rows.length / f.size)); f.page = Math.min(f.page, pages);
+  const active = ['query', 'status', 'model', 'account'].filter(key => Boolean(f[key]));
+  const labels = { query: 'Search', status: t('status'), model: t('model'), account: t('account') };
+  const chips = active.length > 0 && el('div', { class: 'filter-chips', 'aria-label': 'Active filters' }, active.map(key => btn(`${labels[key]}: ${f[key]} ×`, () => clearRequestFilter(key), { id: `clear-request-${key}`, 'aria-label': 'Clear ' + labels[key] })), btn('Clear all filters', () => clearRequestFilter(), { id: 'clear-request-filters' }));
+  return el('div', {}, chips, rows.length ? requestsTable(rows.slice((f.page - 1) * f.size, f.page * f.size)) : el('div', {}, empty(S.overview.requests.length ? t('noMatch') : 'No requests observed yet', S.overview.requests.length ? 'Clear a filter to see the returned sample.' : 'Run a normal request from your configured client, then refresh. This page does not generate requests.'), active.length > 0 && btn('Clear filters', () => clearRequestFilter(), { class: 'empty-clear' })),
+    el('div', { class: 'table-foot' }, el('span', { id: 'request-count', role: 'status' }, `${rows.length} matching / ${S.overview.requests.length} returned · page ${f.page} of ${pages}`), el('div', { class: 'actions' }, el('label', { class: 'row' }, 'Rows', select('request-page-size', [10, 25, 50].map(n => [n, n]), f.size, value => { f.size = Number(value); f.page = 1; repaintRequests('request-page-size'); })), btn(t('previous'), () => { f.page--; repaintRequests('request-prev'); }, { id: 'request-prev', disabled: f.page <= 1 }), btn(t('next'), () => { f.page++; repaintRequests('request-next'); }, { id: 'request-next', disabled: f.page >= pages }))));
+}
+function exportRequests() { download('requests', { schema: 'admin-request-metadata-v1', demo: DEMO, exportedAt: new Date().toISOString(), snapshotAt: S.lastLoaded, sampleCount: S.overview.requests.length, requests: filteredRequests() }); }
+function requestRecovery(r) {
+  const account = (S.accounts || []).find(a => a.id === r.accountId);
+  let message = 'No verified recovery guidance for this code. Inspect the sanitized diagnostics without assuming a provider cause.';
+  let label = 'Open diagnostics', route = 'settings', params = { diagnostics: '1' };
+  if (r.errorCode === 'NATIVE_PRECONDITION_REQUIRED') { message = 'The upstream rejected this request. This observation does not block later requests locally; no retry allowance is required. Only a later complete validated response verifies access.'; if (account) { route = 'accounts'; params = { account: account.id, model: r.model }; label = 'Review affected account / model'; } }
+  else if (['ACCOUNT_LOGIN_REQUIRED', 'NATIVE_PERMISSION_OR_AUTH', 'OAUTH_REFRESH_FAILED', 'NATIVE_AUTH_REJECTED'].includes(r.errorCode) && account) { route = 'accounts'; params = { account: account.id }; label = 'Review account evidence'; message = 'Review the reported authentication state and original evidence. No sign-in or retry will be started automatically.'; }
+  else if (r.errorCode === 'INVALID_API_KEY') { route = 'keys'; params = {}; label = 'Manage API keys'; message = 'The caller key was rejected. Copy an active key or create a new one in API keys.'; }
+  else if (['SESSION_BUSY', 'SESSION_CAPACITY', 'INVALID_SESSION_ID'].includes(r.errorCode)) { route = 'sessions'; params = {}; label = 'Review routing sessions'; message = 'Review the reported routing sessions and caller session usage. This action only navigates; it does not retry the request.'; }
+  return el('section', { class: 'recovery-guide', 'data-request-recovery': '' }, el('h3', {}, 'Safe next step'), el('p', {}, message), btn(label, () => { closeDialog(); goto(route, params); }, { id: 'request-recovery-link' }));
+}
+function inspectRequest(raw) {
+  const r = requestMetadata(raw), original = S.overview?.requests?.find(item => item.id === r.id) || r;
+  S.lastInspectedRequestId = r.id;
+  const failed = Number(r.status) >= 400, succeeded = Number(r.status) >= 200 && Number(r.status) < 300;
+  openDialog('Request details', 'Recorded outcome first. Original evidence and safe metadata are available below; unknown causes are not inferred.', el('div', { class: 'form-stack' },
+    el('div', { class: 'request-outcome' }, badge(r.status ?? t('unknown'), failed ? 'rose' : succeeded ? 'teal' : ''), mono(r.errorCode || (succeeded ? 'Recorded success' : 'No error code supplied'))),
+    definition([['Endpoint', mono(r.path)], [t('model'), mono(r.model)], [t('account'), accountName(r.accountId)], [t('time'), date(r.at)], [t('latency'), duration(r.durationMs)]]),
+    failed && requestRecovery(r),
+    fold('request-metadata-details', 'Safe request metadata', el('pre', { tabindex: '0' }, JSON.stringify(r, null, 2))),
+    original.nativeEvidence && fold('request-provider-details', 'Native verification & output diagnostics', upstreamErrorView(original.nativeEvidence, r.status)),
+    btn([icon('download'), 'Export this request'], () => download('request', { schema: 'admin-request-metadata-v1', request: r }), { id: 'export-one-request' })), null);
+}
+function modelOptions() { return (S.overview.models || []).map(model => [model, model]); }
+function snippet() {
+  const base = gatewayBaseUrl();
+  const origin = base.replace(/\/v1$/, '');
+  const mcpUrl = gatewayMcpUrl();
+  const model = S.clientModel || '<MODEL_ID>';
+  if (S.snippet === 'python') return `import os\nfrom openai import OpenAI\n\nclient = OpenAI(\n    base_url=${JSON.stringify(base)},\n    api_key=os.environ["GEMINI_GATEWAY_API_KEY"],\n)\nresponse = client.chat.completions.create(\n    model=${JSON.stringify(model)},\n    messages=[{"role": "user", "content": "Hello"}],\n    extra_body={"thinking_level": 2},\n)\nprint(response.choices[0].message.content)`;
+  if (S.snippet === 'javascript') return `import OpenAI from "openai";\n\nconst client = new OpenAI({\n  baseURL: ${JSON.stringify(base)},\n  apiKey: process.env.GEMINI_GATEWAY_API_KEY,\n});\nconst response = await client.chat.completions.create({\n  model: ${JSON.stringify(model)},\n  messages: [{ role: "user", content: "Hello" }],\n  thinking_level: 2,\n});\nconsole.log(response.choices[0].message.content);`;
+  if (S.snippet === 'mcp-http') return JSON.stringify({
+    mcpServers: {
+      'gemini-mcp': {
+        type: 'http',
+        url: mcpUrl,
+        headers: {
+          Authorization: 'Bearer ${GEMINI_GATEWAY_API_KEY}',
+        },
+      },
+    },
+  }, null, 2);
+  if (S.snippet === 'mcp-stdio') return JSON.stringify({
+    mcpServers: {
+      'gemini-mcp': {
+        command: '/path/to/gemini-mcp/target/release/gemini-gateway',
+        args: ['mcp'],
+        env: {
+          GEMINI_GATEWAY_URL: origin,
+          GEMINI_GATEWAY_API_KEY: '${GEMINI_GATEWAY_API_KEY}',
+        },
+      },
+    },
+  }, null, 2);
+  return `curl ${JSON.stringify(`${base}/chat/completions`)} \\\n  -H "Authorization: Bearer $GEMINI_GATEWAY_API_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify({ model, messages: [{ role: 'user', content: 'Hello' }], thinking_level: 2 }, null, 2).replace(/'/g, "'\\''")}'`;
+}
+async function copyClientExample() {
+  if (await copy(snippet(), 'Example copied. Run it in your client; no connection was tested.')) { S.configCopied = true; updateContent(); }
+}
+function modelsPage() {
+  const options = modelOptions(); if (!options.some(([m]) => m === S.clientModel)) S.clientModel = options[0]?.[0] || '';
+  const base = gatewayBaseUrl();
+  const mcpUrl = gatewayMcpUrl();
+  const mcpOn = mcpEndpointEnabled();
+  const isMcpSnippet = S.snippet === 'mcp-http' || S.snippet === 'mcp-stdio';
+  const modelSelect = select('client-model', options.length ? options : [['', 'No models reported']], S.clientModel, value => { S.clientModel = value; $('client-snippet').textContent = snippet(); });
+  modelSelect.disabled = !options.length || S.testBusy;
+  const snippetHelp = S.snippet === 'mcp-http'
+    ? 'Streamable HTTP MCP JSON (OpenCode / Pi / Claude Code / Cursor; MCP 2025-11-25) · exposes ask_gemini, gemini_search, gemini_generate_image, gemini_generate_music, gemini_generate_video, and gemini_quota via Bearer API keys; replace ${GEMINI_GATEWAY_API_KEY} if your client does not expand env vars.'
+    : S.snippet === 'mcp-stdio'
+      ? 'stdio MCP bridge (e.g. Claude Desktop / Pi / OpenCode) · point command to your local gemini-gateway binary. Forwards JSON-RPC over stdin/stdout to POST /mcp using GEMINI_GATEWAY_URL + GEMINI_GATEWAY_API_KEY.'
+      : 'Chat Completions example · requested thinking level 2. The resolved level must be read from the actual response, not assumed.';
+  const clients = panel('Client setup', 'Use a caller API key, never your admin password or Google credentials.', body(el('div', { class: 'form-stack' },
+    el('div', { class: 'connection-facts' }, el('label', {}, 'Base URL', el('input', { id: 'client-base', value: base, readonly: true })), btn([icon('copy'), 'Copy URL'], () => copy(base), { id: 'copy-client-base' }), el('label', {}, 'Model', modelSelect)),
+    el('div', { class: 'connection-mcp-row' },
+      el('label', {}, 'MCP Endpoint (Streamable HTTP)', el('input', { id: 'client-mcp-url', value: mcpUrl, readonly: true })),
+      btn([icon('copy'), 'Copy MCP URL'], () => copy(mcpUrl), { id: 'copy-client-mcp' }),
+      el('div', { class: 'mcp-status-cell' },
+        badge(mcpOn ? 'MCP enabled' : 'MCP disabled', mcpOn ? 'teal' : 'amber', false, { id: 'client-mcp-status' }),
+        link('settings', mcpOn ? 'Settings' : 'Enable in Settings', { class: 'button compact quiet' }))),
+    el('p', { class: 'help' }, 'Key environment variable: ', mono('GEMINI_GATEWAY_API_KEY'), ' · Supply it privately in your client environment. This console never inserts a key into examples.'),
+    el('div', { class: 'segmented', 'aria-label': 'Example language' }, [['curl', 'cURL'], ['python', 'Python'], ['javascript', 'JavaScript'], ['mcp-http', 'MCP (HTTP)'], ['mcp-stdio', 'MCP (stdio)']].map(([key, name]) => btn(name, () => { S.snippet = key; updateContent(); }, { id: `snippet-${key}`, 'aria-pressed': String(S.snippet === key), 'data-snippet': key }))),
+    el('p', { class: 'help', id: 'client-snippet-help' }, snippetHelp),
+    isMcpSnippet && !mcpOn && notice('POST /mcp is currently disabled in Settings. Enable it before connecting an MCP client.', 'amber', { id: 'client-mcp-disabled-notice' }),
+    el('pre', { id: 'client-snippet', tabindex: '0', 'aria-label': 'Client connection example' }, snippet()), el('div', { class: 'row' }, btn([icon('copy'), 'Copy example'], copyClientExample, { id: 'copy-snippet', disabled: !isMcpSnippet && !options.length }), link('keys', 'Manage API keys')),
+    el('p', { class: 'help', id: 'client-copy-state', role: 'status' }, S.configCopied ? 'Copied in this view, not verified as connected. Run a normal request, then inspect Requests.' : 'Examples are not executed here. No model request is sent automatically.'))));
+  const catalogue = panel('Advertised models', 'Reported IDs, not a live access or quota check.', options.length ? options.map(([m]) => el('div', { class: 'model-row' }, el('h3', {}, m), btn([icon('copy'), 'Copy ID'], () => copy(m), { id: `copy-model-${m}`, class: 'quiet' }))) : empty());
+  const capabilities = fold('capabilities-details', 'Supported API, prompt tools & limits', body(el('div', { class: 'form-stack' }, notice('Tool calling uses the disclosed prompt protocol, not native structured function calling. The caller executes tools; this console does not.'), el('p', {}, 'Chat Completions and Responses support an explicit text, structured-output, and function subset. Ordinary SSE streams incrementally after a 2,048-byte prefix hold, while structured-output and native_search turns buffer until terminal validation. Replay the complete linked history; opaque continuation is unsupported.'), el('p', {}, 'Token usage reports gateway heuristic estimates (estimated: true), never official Google billing counters. Native search (native_search: true) is a separate explicit opt-in, not OpenAI web_search. Unsupported options fail explicitly.'))), S.capabilitiesOpen, { class: 'panel section-fold' });
+  return [clients, fold('model-catalogue', 'Model IDs', catalogue, false, { class: 'panel section-fold' }), capabilities];
+}
+function playgroundPage() {
+  const options = modelOptions();
+  if (!options.some(([m]) => m === S.testModel)) S.testModel = options[0]?.[0] || '';
+  const modelSelect = select('playground-model', options.length ? options : [['', 'No models reported']], S.testModel, value => { S.testModel = value; });
+  modelSelect.disabled = !options.length || S.testBusy;
+  const result = S.testResult;
+  return [el('div', { class: 'test-layout' },
+    panel('Request', null, body(el('form', { class: 'form-stack', id: 'playground-form', onSubmit: event => { event.preventDefault(); reviewPlayground(); } },
+      el('label', {}, t('model'), modelSelect),
+      el('label', {}, 'Message', el('textarea', { id: 'playground-prompt', rows: '7', value: S.prompt, disabled: S.testBusy, maxlength: '32000', placeholder: 'e.g. Reply with OK', onInput: event => { S.prompt = event.target.value; const b = $('playground-review'); if (b) b.disabled = S.testBusy || !S.prompt.trim() || !S.testModel; } })),
+      el('p', { class: 'help' }, DEMO ? 'Synthetic demo only; no provider request.' : 'Uses the current routing policy and provider quota. Nothing is sent until you confirm.'),
+      el('div', { class: 'actions' }, el('button', { type: 'submit', id: 'playground-review', class: 'primary', disabled: S.testBusy || !S.prompt.trim() || !S.testModel }, icon('playground'), S.testBusy ? 'Sending…' : 'Send request'), S.testBusy && btn('Cancel', () => S.testController?.abort(), { id: 'playground-cancel' })),
+      fold('test-request-details', 'Request details', el('p', { class: 'help' }, 'Admin-session request · thinking_level: 2 · non-streaming · no tools. Tests the gateway, not an external client API key. Content stays in this page memory, not exports or browser storage.'))))),
+    panel('Response', null, body(el('div', { class: 'form-stack', 'aria-busy': String(S.testBusy) },
+      el('p', { id: 'playground-state', role: 'status', class: 'help' }, S.testBusy ? 'Waiting for a response…' : S.testError ? 'Request did not complete successfully.' : S.output ? 'Response received.' : 'No request sent yet.'),
+      result && el('div', { id: 'playground-result', class: 'test-result' }, badge(S.testError ? 'Failed / canceled' : S.output ? 'Completed' : 'Pending', S.testError ? 'rose' : S.output ? 'teal' : ''), mono(result.model), finite(result.status) && mono(`HTTP ${result.status}`), finite(result.durationMs) && mono(duration(result.durationMs)), fold('test-response-details', 'Response details', definition([['Requested thinking level', '2'], ['Resolved thinking level', result.thinking ?? 'Not supplied'], ['Resolved native mode', result.mode ?? 'Not supplied'], [t('time'), date(result.at)]]))),
+      S.testError && notice(S.testError, 'rose', { id: 'playground-error', role: 'alert' }),
+      S.output && el('pre', { id: 'playground-output', tabindex: '0', 'aria-label': 'Test response' }, S.output),
+      !S.testBusy && (S.output || S.testError) && el('div', { class: 'actions' }, S.output && btn([icon('copy'), 'Copy response'], () => copy(S.output), { id: 'copy-test-response' }), btn('Clear result', () => { S.output = ''; S.testError = ''; S.testResult = null; updateContent(); }, { id: 'clear-test-result' }), link('requests', 'Request history'))))))];
+}
+async function fetchKeySecret(k) {
+  if (revealedKeys.has(k.id)) return revealedKeys.get(k.id);
+  const result = await api(`/keys/${encodeURIComponent(k.id)}/reveal`, { method: 'POST', data: {} });
+  if (typeof result.key !== 'string' || !result.key) throw { code: 'INVALID_RESPONSE' };
+  return result.key;
+}
+async function copyApiKey(k) {
+  if (!S.authenticated) return;
+  const epoch = S.epoch, routeEpoch = S.routeEpoch, startRoute = S.route;
+  const stale = () => epoch !== S.epoch || routeEpoch !== S.routeEpoch || !S.authenticated || S.route !== startRoute || (Array.isArray(S.keys) && !S.keys.some(item => item.id === k.id && !item.revokedAt));
+  try {
+    if (!revealedKeys.has(k.id) && typeof ClipboardItem === 'function' && navigator.clipboard?.write) {
+      let fetched = '';
+      try {
+        const itemPromise = fetchKeySecret(k).then(v => {
+          if (stale()) throw { code: 'UNAUTHORIZED' };
+          fetched = v;
+          return new Blob([v], { type: 'text/plain' });
+        });
+        itemPromise.catch(() => {});
+        await navigator.clipboard.write([new ClipboardItem({
+          'text/plain': itemPromise,
+        })]);
+        if (!stale()) toast('API key copied to clipboard.');
+        return;
+      } catch (err) {
+        if (stale()) return;
+        if (err && typeof err.code === 'string' && !fetched) { toast(safeError(err)); return; }
+      }
+    }
+    if (stale()) return;
+    const secret = await fetchKeySecret(k);
+    if (stale()) return;
+    let copied = false;
+    try { await navigator.clipboard.writeText(secret); copied = true; } catch { copied = false; }
+    if (stale()) return;
+    if (copied) { toast('API key copied to clipboard.'); return; }
+    toast(t('copyFailed'));
+    const node = el('pre', { tabindex: '0', class: 'key-fallback-secret' }, secret);
+    openDialog('Copy API key', t('copyFailed'), el('div', { class: 'form-stack' }, el('strong', {}, k.label || '—'), node), null);
+    D.cleanup = () => { node.textContent = ''; };
+  } catch (error) { if (!stale()) toast(safeError(error)); }
+}
+async function toggleRevealKey(k) {
+  if (revealedKeys.has(k.id)) { revealedKeys.delete(k.id); updateContent(); return; }
+  if (!S.authenticated) return;
+  const epoch = S.epoch, routeEpoch = S.routeEpoch, startRoute = S.route;
+  const stale = () => epoch !== S.epoch || routeEpoch !== S.routeEpoch || !S.authenticated || S.route !== startRoute || startRoute !== 'keys' || (Array.isArray(S.keys) && !S.keys.some(item => item.id === k.id && !item.revokedAt));
+  try {
+    const secret = await fetchKeySecret(k);
+    if (stale()) return;
+    revealedKeys.set(k.id, secret); updateContent();
+  } catch (error) { if (!stale()) toast(safeError(error)); }
+}
+function keysPage() {
+  const keys = S.keys === null ? null : S.keys.filter(k => !k.revokedAt);
+  const base = gatewayBaseUrl();
+  const mcpUrl = gatewayMcpUrl();
+  const mcpOn = mcpEndpointEnabled();
+  const endpointStrip = el('section', { class: 'panel endpoint-strip' }, el('div', { class: 'endpoint-strip-main' },
+    el('div', { class: 'endpoint-strip-group' },
+      el('div', { class: 'endpoint-strip-copy' }, el('span', { class: 'eyebrow' }, 'OPENAI-COMPATIBLE ENDPOINT'), el('div', { class: 'endpoint-url-row' }, mono(base), btn([icon('copy'), 'Copy Base URL'], () => copy(base), { id: 'copy-keys-base', class: 'compact' }))),
+      el('div', { class: 'endpoint-strip-copy' }, el('span', { class: 'eyebrow' }, 'MCP STREAMABLE HTTP ENDPOINT'), el('div', { class: 'endpoint-url-row' }, mono(mcpUrl), btn([icon('copy'), 'Copy MCP URL'], () => copy(mcpUrl), { id: 'copy-keys-mcp', class: 'compact' }), badge(mcpOn ? 'Enabled' : 'Disabled', mcpOn ? 'teal' : 'amber', false, { id: 'keys-mcp-status' })))),
+    el('div', { class: 'endpoint-strip-aside' }, el('span', { class: 'help' }, 'Use the same API key for /v1/* and /mcp.'), link('models', 'Client setup', { class: 'button compact quiet' }))));
+  return [endpointStrip,
+    panel('Gateway API keys', 'Revoking a key stops access immediately and removes it from this list.', keys === null ? (S.loading ? el('div', { class: 'loading' }, t('loading')) : empty('Keys not loaded', 'Refresh to retry. No credentials are assumed.')) : keys.length ? table([t('label'), 'API key', 'Created', 'Last used', 'Actions'], keys.map(k => {
+      const shown = revealedKeys.get(k.id);
+      const secretCell = k.copyable === false
+        ? el('div', { class: 'key-secret-cell' }, badge('Legacy hashed key'), el('span', { class: 'subline' }, 'Create a new key to enable copying'))
+        : el('div', { class: 'key-secret-cell' }, el('code', { class: `mono key-preview${shown ? ' is-revealed' : ''}`, 'data-key-preview': k.id }, shown || k.preview || 'gsk_••••••••••••'), btn([icon(shown ? 'eyeOff' : 'eye'), shown ? 'Hide' : 'Show'], () => toggleRevealKey(k), { class: 'compact quiet', 'data-action': 'reveal-key', 'data-id': k.id, 'aria-pressed': String(Boolean(shown)), 'aria-label': `${shown ? 'Hide' : 'Show'} ${k.label || ''}`.trim() }));
+      const actionCell = el('div', { class: 'row key-actions' },
+        btn([icon('copy'), 'Copy key'], () => copyApiKey(k), { class: 'compact', 'data-action': 'copy-key', 'data-id': k.id, disabled: k.copyable === false, title: k.copyable === false ? 'Legacy key stored as hash only; create a new key to copy.' : 'Copy full API key to clipboard' }),
+        btn('Revoke', () => revokeKey(k), { class: 'compact danger', 'data-action': 'revoke-key', 'data-id': k.id }));
+      return [k.label || '—', secretCell, date(k.createdAt), date(k.lastUsedAt), actionCell];
+    }), t('keys')) : empty('No active API keys', 'Create a separate key for each client so you can copy or revoke it independently.'))];
+}
+const editableSettings = ['timeoutMs', 'maxConcurrent', 'maxRequestImages', 'queueWaitMs', 'queueMaxPending', 'downgradeBackoffRetries', 'prefixCacheEnabled', 'continuation', 'allowRemoteImages', 'mcpEnabled', 'nativeYoutubeEnabled', 'sessionTtlMs', 'maxSessions'];
+function readableMilliseconds(value) {
+  if (!Number.isInteger(value) || value < 0) return 'Enter whole milliseconds.';
+  if (value === 0) return 'Off';
+  return value % 60000 === 0 ? `${value / 60000} min` : `${value / 1000} s`;
+}
+function settingsPage() {
+  const settings = S.settings || {}, draft = { ...Object.fromEntries(editableSettings.map(k => [k, settings[k]])), ...(S.draft || {}) };
+  const names = {
+    timeoutMs: 'Request timeout (ms)',
+    maxConcurrent: 'Max concurrent requests',
+    maxRequestImages: 'Max images per request (0 = 256)',
+    queueWaitMs: 'Queue timeout (ms, 0 = off)',
+    queueMaxPending: 'Max queued requests (1–32)',
+    downgradeBackoffRetries: 'Retries for temporary quota limits (0–2)',
+    sessionTtlMs: 'Sticky routing TTL (ms)',
+    maxSessions: 'Max routing sessions',
+  };
+  const changed = (key, value) => { const next = { ...(S.draft || {}) }; if (value === S.settings?.[key]) delete next[key]; else next[key] = value; S.draft = Object.keys(next).length ? next : null; S.settingsSaved = false; $('save-settings').disabled = S.settingsBusy || !settingsDirty(); $('discard-settings').disabled = S.settingsBusy || !S.draft; $('settings-feedback').hidden = true; if ($(`conversion-${key}`)) $(`conversion-${key}`).textContent = readableMilliseconds(value); $('draft-state').textContent = settingsDirty() ? 'Your draft stays here when you change pages.' : 'No unsaved changes.'; };
+  const field = (key, { min = 1, max, help, validate } = {}) => {
+    const input = el('input', {
+      id: `setting-${key}`, name: key, type: 'number', min, max, step: 1, required: true,
+      value: draft[key] ?? '', disabled: S.settingsBusy,
+      onInput: () => {
+        const value = input.value === '' ? '' : input.valueAsNumber;
+        if (validate) input.setCustomValidity(validate(value));
+        changed(key, value);
+      },
+    });
+    if (validate) input.setCustomValidity(validate(draft[key]));
+    return el('label', {}, names[key], input,
+      key.endsWith('Ms') && el('span', { class: 'help setting-conversion', id: `conversion-${key}` }, readableMilliseconds(draft[key])),
+      help && el('span', { class: 'help' }, help));
+  };
+  const form = el('form', { id: 'settings-form', class: 'form-stack', onSubmit: event => { event.preventDefault(); saveSettings(); } },
+    el('fieldset', {}, el('legend', {}, 'Request limits'), el('div', { class: 'form-grid' }, field('timeoutMs', { min: 1000, max: 600000 }), field('maxConcurrent', { max: 64 }), field('maxRequestImages', { min: '0', max: '256', help: 'The default limit is 24 images. Requests above the limit return HTTP 413. Set 0 to allow up to 256.' }))),
+    el('fieldset', {}, el('legend', {}, 'Queue and retries'), el('div', { class: 'form-grid' },
+      field('queueWaitMs', { min: '0', max: '90000', validate: v => (v !== '' && Number.isInteger(v) && v !== 0 && (v < 100 || v > 90000)) ? 'Use 0 (disabled) or 100–90000 ms.' : '', help: 'Set 100–90,000 ms to wait for an available slot. At 0, excess requests return HTTP 429 immediately.' }),
+      field('queueMaxPending', { min: '1', max: '32', help: 'The queue holds up to 16 requests by default.' }),
+      field('downgradeBackoffRetries', { min: '0', max: '2', help: 'If no other account is available, retry temporary HTTP 429 downgrades on the same account. Exhausted quotas never retry. Set 0 to disable retries.' }))),
+    el('fieldset', {}, el('legend', {}, 'Sticky routing sessions (unavailable in current build)'), el('div', { class: 'form-grid' }, field('sessionTtlMs', { min: 1000, max: 86400000 }), field('maxSessions', { max: 4096 })), el('p', { class: 'help' }, 'The gateway saves these limits. This build uses temporary chats and does not persist session assignments.')),
+    el('fieldset', {}, el('legend', {}, 'Remote image URLs'), el('label', { class: 'check-label' }, el('input', { id: 'setting-allowRemoteImages', name: 'allowRemoteImages', type: 'checkbox', role: 'switch', checked: draft.allowRemoteImages === true, disabled: S.settingsBusy, 'aria-describedby': 'remote-images-help', onChange: event => changed('allowRemoteImages', event.target.checked) }), 'Allow remote image URLs'), el('p', { class: 'help', id: 'remote-images-help' }, 'Off by default. When enabled, remote HTTPS image URLs are fetched with DNS SSRF validation and uploaded via OAuth Scotty.')),
+    el('fieldset', {}, el('legend', {}, 'MCP endpoint (POST /mcp)'), el('label', { class: 'check-label' }, el('input', { id: 'setting-mcpEnabled', name: 'mcpEnabled', type: 'checkbox', role: 'switch', checked: draft.mcpEnabled !== false, disabled: S.settingsBusy, 'aria-describedby': 'mcp-enabled-help', onChange: event => changed('mcpEnabled', event.target.checked) }), 'Enable MCP Streamable HTTP endpoint'), el('p', { class: 'help', id: 'mcp-enabled-help' }, 'On by default. Exposes ask_gemini, gemini_search, gemini_generate_image, gemini_generate_music, gemini_generate_video, and gemini_quota at POST /mcp using the same Bearer API keys, Origin allowlist, and multi-account pool. Save to apply to new requests.')),
+    el('fieldset', {}, el('legend', {}, 'Native YouTube analysis (native_youtube)'), el('label', { class: 'check-label' }, el('input', { id: 'setting-nativeYoutubeEnabled', name: 'nativeYoutubeEnabled', type: 'checkbox', role: 'switch', checked: draft.nativeYoutubeEnabled === true, disabled: S.settingsBusy, 'aria-describedby': 'native-youtube-help native-youtube-risk', onChange: event => changed('nativeYoutubeEnabled', event.target.checked) }), 'Enable Native YouTube video analysis'), el('p', { class: 'help', id: 'native-youtube-help' }, 'Enables native_youtube on /v1/* and gemini_youtube on POST /mcp for new requests. Regular chats and native_search still use temporary chats.'), notice('Google enables all native tools for each native_youtube turn. Limit access to trusted callers or use a dedicated Google account.', 'amber', { id: 'native-youtube-risk' })),
+    el('fieldset', {}, el('legend', {}, 'Prefix cache (unavailable in current build)'), el('label', { class: 'check-label' }, el('input', { id: 'setting-prefixCacheEnabled', name: 'prefixCacheEnabled', type: 'checkbox', role: 'switch', checked: draft.prefixCacheEnabled === true, disabled: true, 'aria-describedby': 'prefix-cache-help', onChange: event => changed('prefixCacheEnabled', event.target.checked) }), 'Enable stateless prefix-cache continuation'), el('p', { class: 'help', id: 'prefix-cache-help' }, 'This build sends the full context with each turn.')),
+    el('div', { class: 'capability-fact', id: 'setting-continuation' }, el('strong', {}, 'Opaque continuation: unsupported'), el('p', { class: 'help' }, 'Clients must replay the conversation history. The gateway does not summarize it.')),
+    el('p', { class: 'help', id: 'draft-state', role: 'status' }, settingsDirty() ? 'Your draft stays here when you change pages.' : 'No unsaved changes.'),
+    el('div', { class: 'actions' }, el('button', { type: 'submit', id: 'save-settings', class: 'primary', disabled: S.settingsBusy || !settingsDirty() }, S.settingsBusy ? 'Saving…' : 'Save changes'), btn('Discard draft', () => { S.draft = null; S.settingsError = ''; S.settingsSaved = false; updateContent(); }, { id: 'discard-settings', disabled: S.settingsBusy || !S.draft })),
+    notice(S.settingsError || (S.settingsSaved ? t('saved') : ''), S.settingsError ? 'rose' : 'teal', { id: 'settings-feedback', role: S.settingsError ? 'alert' : 'status', hidden: !S.settingsError && !S.settingsSaved }));
+  const diagnostics = panel('Sanitized diagnostics', 'Load a snapshot without prompts, raw logs or credentials.', body(el('div', { class: 'form-stack' },
+    el('p', { class: 'help', id: 'diagnostics-snapshot' }, S.diagnosticsAt ? 'Read at: ' + date(S.diagnosticsAt) : 'Not loaded. No background diagnostic request.'),
+    el('div', { class: 'actions' }, btn(S.diagnostics ? 'Refresh diagnostics' : 'Load diagnostics', loadDiagnostics, { id: 'load-diagnostics', disabled: Boolean(S.diagnosticsBusy) }), btn([icon('download'), 'Export diagnostics'], () => download('diagnostics', { demo: DEMO, snapshotAt: S.diagnosticsAt, diagnostics: S.diagnostics }), { id: 'export-diagnostics', disabled: !S.diagnostics })),
+    S.diagnostics && fold('diagnostics-details', 'Sanitized diagnostic JSON', el('pre', { id: 'diagnostics-output', tabindex: '0' }, JSON.stringify(S.diagnostics, null, 2)), S.diagnosticsOpen), S.diagnosticsError && notice(S.diagnosticsError, 'rose', { role: 'alert' }))));
+  return [panel('Resource limits', 'Changes apply only when saved.', body(form)), fold('advanced', 'Advanced', el('div', { class: 'stack' }, btn('Reload saved admin data', () => refresh(), { id: 'refresh' }), el('p', { class: 'help' }, 'Reloads local records only; use Refresh all on Accounts to read Google usage.'), panel('Runtime facts', null, body(definition([['Version', S.overview.version], ['Transport', mono(S.overview.mode)], ['Tool protocol', mono(S.overview.toolProtocol)], ['MCP endpoint', settings.mcpEnabled === false ? 'Disabled' : mono(gatewayMcpUrl())], ['Native YouTube', settings.nativeYoutubeEnabled === true ? 'Enabled' : 'Disabled'], ['Prefix cache', settings.prefixCacheEnabled === true ? 'Enabled' : 'Disabled'], ['Burst queueing', settings.queueWaitMs > 0 ? mono(`${settings.queueWaitMs} ms · max ${settings.queueMaxPending ?? 16}`) : 'Disabled'], ['Downgrade backoff', settings.downgradeBackoffRetries > 0 ? mono(`${settings.downgradeBackoffRetries}x`) : 'Disabled'], ['Bind host', mono(settings.host)], ['Port', mono(settings.port)], ['Maximum body size', finite(settings.maxBodyBytes) ? `${num(settings.maxBodyBytes)} bytes` : 'Not supplied']]))), diagnostics), false, { class: 'panel advanced-area' })];
+}
+function settingsDirty() { return Boolean(S.draft && Object.keys(S.draft).some(key => editableSettings.includes(key) && S.draft[key] !== S.settings?.[key])); }
+async function saveSettings() {
+  if (S.settingsBusy || !settingsDirty() || !$('settings-form').reportValidity()) return;
+  S.settingsBusy = true; S.settingsError = ''; S.settingsSaved = false; const epoch = S.epoch;
+  const payload = Object.fromEntries(Object.keys(S.draft).filter(key => editableSettings.includes(key) && S.draft[key] !== S.settings?.[key]).map(key => [key, S.draft[key]])); updateContent();
+  try { const updated = await api('/settings', { method: 'PATCH', data: payload }); if (epoch !== S.epoch) return; S.settings = updated && typeof updated === 'object' ? { ...S.settings, ...updated } : { ...S.settings, ...payload }; S.overview.settings = S.settings; S.draft = null; S.settingsSaved = true; toast(t('saved')); }
+  catch (error) { if (epoch === S.epoch) S.settingsError = safeError(error); }
+  finally { S.settingsBusy = false; if (epoch === S.epoch && S.authenticated) updateContent(); }
+}
+function sanitizeDiagnostics(value, depth = 0) {
+  if (depth > 8) return '[omitted]';
+  if (Array.isArray(value)) return value.slice(0, 100).map(v => sanitizeDiagnostics(v, depth + 1));
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).filter(([key]) => !/secret|token|password|email|authorization|cookie|csrf|prompt|message|content|reply|responsebody|raw|log|credential|url|link|code_verifier|handle/i.test(key)).map(([key, v]) => [key, sanitizeDiagnostics(v, depth + 1)]));
+  if (typeof value === 'string') return /https?:|@|Bearer\s|sk-|gsk_|AIza/i.test(value) ? '[redacted]' : value.slice(0, 500);
+  return value;
+}
+async function loadDiagnostics() {
+  if (S.diagnosticsBusy) return; S.diagnosticsBusy = true; S.diagnosticsError = ''; const epoch = S.epoch; updateContent();
+  try { const result = await api('/diagnostics'); if (epoch !== S.epoch) return; S.diagnostics = sanitizeDiagnostics(result); S.diagnosticsAt = new Date().toISOString(); S.diagnosticsOpen = true; S.folds['diagnostics-details'] = true; }
+  catch (error) { if (epoch === S.epoch) S.diagnosticsError = safeError(error); }
+  finally { S.diagnosticsBusy = false; if (epoch === S.epoch && S.authenticated) updateContent(); }
+}
+
+const D = { generation: 0, busy: false, returnFocus: null, cleanup: null };
+function closeDialog() {
+  const dialog = $('action-dialog'); const focus = D.returnFocus;
+  D.generation++; D.busy = false; D.cleanup?.(); D.cleanup = null;
+  if (dialog.open) dialog.close(); dialog.replaceChildren();
+  if (focus && focus !== document.body && focus.isConnected && !focus.disabled && focus.getClientRects?.().length) focus.focus({ preventScroll: true }); else if (D.returnSelector && [...document.querySelectorAll(D.returnSelector.selector)].some(node => node.getClientRects().length)) restoreFocus(D.returnSelector); else (S.selectedAccountId && !$('account-drawer')?.hidden ? $('account-drawer') : $('main'))?.focus({ preventScroll: true });
+}
+$('action-dialog').addEventListener('cancel', event => { event.preventDefault(); if (!D.busy) closeDialog(); });
+function openDialog(title, description, content, onSubmit, submitText = t('confirm'), danger = false) {
+  const dialog = $('action-dialog');
+  if (!dialog.open) { D.returnFocus = document.activeElement; D.returnSelector = captureFocus(); }
+  D.cleanup?.(); D.cleanup = null; D.busy = false; const generation = ++D.generation;
+  const error = notice('', 'rose', { id: 'dialog-error', role: 'alert', hidden: true });
+  const cancel = btn(onSubmit ? t('cancel') : t('close'), closeDialog, { id: 'dialog-cancel', autofocus: true });
+  const submit = el('button', { type: 'submit', id: 'dialog-confirm', class: danger ? 'danger' : 'primary' }, submitText);
+  const form = el('form', { id: 'dialog-form', onSubmit: async event => {
+    event.preventDefault(); if (!onSubmit || D.busy || generation !== D.generation) return;
+    D.busy = true; error.hidden = true; cancel.disabled = true; submit.disabled = true; submit.textContent = t('loading');
+    const epoch = S.epoch;
+    try { const result = await onSubmit(); if (generation === D.generation && epoch === S.epoch && result !== false) closeDialog(); }
+    catch (err) { if (generation === D.generation && epoch === S.epoch && S.authenticated) { error.textContent = safeError(err); error.hidden = false; error.setAttribute('tabindex', '-1'); error.focus(); } }
+    finally { if (generation === D.generation) { D.busy = false; cancel.disabled = false; submit.disabled = false; submit.textContent = submitText; } }
+  } }, el('h2', { id: 'dialog-title' }, title), el('p', { id: 'dialog-description' }, description), content, error, el('div', { class: 'dialog-actions' }, cancel, onSubmit && submit));
+  dialog.replaceChildren(form); if (!dialog.open) dialog.showModal(); cancel.focus();
+  return form;
+}
+function confirmDialog(title, description, context, action, submitText = t('confirm'), danger = false) {
+  return openDialog(title, description, el('div', { class: 'dialog-context' }, context), action, submitText, danger);
+}
+function labelDialog(title, description, value, submitText, action) {
+  const input = el('input', { id: 'dialog-label', name: 'label', required: true, maxlength: '120', value, autocomplete: 'off' });
+  openDialog(title, description, el('label', {}, t('label'), input), async () => { const label = input.value.trim(); if (!label) { input.setCustomValidity('Enter a label.'); input.reportValidity(); return false; } return action(label); }, submitText);
+  input.addEventListener('input', () => input.setCustomValidity('')); input.focus();
+}
+async function mutationDone(message = t('saved')) { closeDialog(); toast(DEMO ? `${t('demo')} · ${message}` : message); await refresh(); }
+function toggleAccount(a) {
+  if (S.actionBusy) return;
+  S.actionBusy = true;
+  return Promise.resolve().then(async () => {
+    await api(`/accounts/${encodeURIComponent(a.id)}`, { method: 'PATCH', data: { enabled: !a.enabled } });
+    await mutationDone();
+  }).catch(error => toast(safeError(error))).finally(() => { S.actionBusy = false; });
+}
+function renameAccount(a) { labelDialog('Rename account', 'The verified email is used automatically. You can set a local display name instead; do not enter secrets.', a.label || '', 'Save label', async label => { await api(`/accounts/${encodeURIComponent(a.id)}`, { method: 'PATCH', data: { label } }); await mutationDone(); }); }
+function removeAccount(a) {
+  confirmDialog('Remove local account secrets?', 'This permanently removes this account from the local gateway. It does NOT revoke access at Google. To revoke provider access, manage your Google account personally. This cannot be undone here.', `${accountDisplayName(a)} · ${a.id}`, async () => { await api(`/accounts/${encodeURIComponent(a.id)}`, { method: 'DELETE' }); await mutationDone('Local account removed.'); }, 'Remove local account', true);
+}
+function signInControls() {
+  const pending = Boolean(OAuth.attempt);
+  return el('div', { class: 'sign-in-controls' },
+    btn([icon('plus'), 'Add account'], openConnectAccount, { id: 'add-account', class: 'primary', disabled: pending }));
+}
+function openConnectAccount() {
+  const content = el('div', { class: 'form-stack' },
+    el('div', { class: 'connect-account-intro' }, el('span', { class: 'connect-account-icon', 'aria-hidden': true }, icon('accounts')), el('div', {}, el('h3', {}, 'Connect your Google account'), el('p', {}, 'Your account stays with Google. Gemini-mcp uses your authorization to route requests.'))),
+    el('div', { class: 'connect-consent-group' },
+      el('label', { class: 'check-label' }, el('span', {}, 'Accept Gemini terms during sign-in'), el('input', { id: 'login-accept-terms', type: 'checkbox', role: 'switch', checked: S.loginAcceptTerms, 'aria-describedby': 'login-terms-description', onChange: event => { S.loginAcceptTerms = event.target.checked; } })),
+      el('p', { id: 'login-terms-description', class: 'help' }, 'Optional. Leave this off to sign in only. You can review and accept terms later in the official Gemini app.')),
+    DEMO && notice('Preview only. Google sign-in is simulated here.', '', { class: 'notice preview-note' }),
+    btn([icon('lock'), 'Continue with Google'], addAccount, { id: 'begin-google-sign-in', class: 'primary connect-account-submit' }));
+  openDialog('Add an account', 'Connect an account to your workspace.', content, null);
+}
+function accountReconnectView(a) {
+  if (!accountNeedsSignIn(a)) return null;
+  return el('div', { class: 'account-reconnect', 'data-account-reconnect': a.id },
+    el('span', { class: 'account-reconnect-copy' },
+      badge('Sign-in needed', 'amber'),
+      el('span', {}, 'Google authorization expired or was revoked. Reconnect this account to resume routing.')),
+    btn('Sign in again', addAccount, { class: 'compact reconnect-btn', 'data-action': 'reconnect-account', 'data-id': a.id, disabled: Boolean(OAuth.attempt), 'aria-label': `${'Sign in again'} ${accountDisplayName(a)}` }));
+}
+function accountTermsView(a) {
+  const status = a.terms?.status, accepted = status === 'accepted';
+  const localOnly = accepted && a.terms?.source === 'operator_confirmed';
+  const explanation = accepted ? (localOnly ? 'Confirmed locally in Gemini-mcp state; Google App terms status is not queried remotely.' : 'Acceptance recorded here; later changes in the official App are not checked.') : 'No acceptance confirmed here. You can accept below or open the official Gemini App, then return and Test. App acceptance is not automatically reflected here.';
+  return el('div', { class: 'account-terms', 'data-account-terms': a.id },
+    el('span', { class: 'account-terms-status', title: explanation }, 'Gemini terms', badge(accepted ? (localOnly ? 'Confirmed locally' : 'Acceptance recorded') : status === 'error' ? 'Acceptance failed' : 'Not confirmed', accepted ? 'teal' : status === 'error' ? 'rose' : '', false, { 'data-terms-status': status || 'unknown' })),
+    !accepted && btn('Accept terms', () => acceptAccountTerms(a), { class: 'compact', 'data-action': 'accept-terms', 'data-id': a.id, disabled: a.authenticationStatus !== 'signed_in', title: a.authenticationStatus !== 'signed_in' ? 'Sign in first.' : explanation }),
+    !accepted && el('a', { class: 'terms-app-link', 'data-action': 'open-terms-app', 'data-id': a.id, href: 'https://gemini.google.com/', target: '_blank', rel: 'noopener noreferrer', referrerpolicy: 'no-referrer', title: explanation }, 'Open Gemini'),
+    status === 'error' && el('small', { class: 'terms-error', role: 'status' }, 'Not recorded as accepted. Retry explicitly, or accept in the official App.'));
+}
+function acceptAccountTerms(a) {
+  openDialog('Accept Gemini terms for this account?', 'Confirm only if you agree to the Gemini main-service terms. This submits official Terms acceptance directly via Google native RPCs (no model request is sent).',
+    el('div', { class: 'form-stack' }, el('strong', {}, accountDisplayName(a)), el('a', { href: 'https://gemini.google.com/', target: '_blank', rel: 'noopener noreferrer' }, 'Open official Gemini App'), DEMO && notice('Synthetic demo only. No Google request.', 'amber')),
+    async () => { const epoch = S.epoch; try { await api(`/accounts/${encodeURIComponent(a.id)}/terms/accept`, { method: 'POST', data: { confirmed: true } }); } catch (error) { if (epoch === S.epoch && S.authenticated) await refresh(); throw error; } if (epoch !== S.epoch) return false; await mutationDone('Gemini terms accepted. No model request sent.'); }, 'I agree · accept terms');
+}
+// OAuth is user-initiated only. Never read a popup's Google page, URL or credentials.
+const OAuth = { attempt: null };
+const OAUTH_MAX_WAIT_MS = 10 * 60 * 1000;
+const OAUTH_POLL_MS = 1000;
+function closeOAuthPopup(attempt) { try { if (attempt.popup && !attempt.popup.closed) attempt.popup.close(); } catch { /* Only our retained popup reference is touched. */ } }
+async function deleteOAuthFlow(attempt) {
+  if (!attempt.flowId || attempt.deleted || !S.authenticated || attempt.epoch !== S.epoch) return;
+  attempt.deleted = true;
+  const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), 10000);
+  try { await api(`/accounts/login/${encodeURIComponent(attempt.flowId)}`, { method: 'DELETE', signal: controller.signal }); }
+  catch (error) { if (S.authenticated && attempt.epoch === S.epoch) toast('Could not confirm sign-in cancellation on the server. The flow will expire. ' + safeError(error)); }
+  finally { clearTimeout(timeout); }
+}
+function setOAuthControlsDisabled(disabled) {
+  const button = $('add-account'); if (button) button.disabled = disabled;
+  const consent = $('login-accept-terms'); if (consent) consent.disabled = disabled;
+  document.querySelectorAll('[data-action="reconnect-account"]').forEach(node => { node.disabled = disabled; });
+}
+function stopOAuth(attempt, cancelRemote = true, closeTab = true) {
+  if (!attempt.stopped) {
+    attempt.stopped = true; clearTimeout(attempt.pollTimer); clearTimeout(attempt.deadlineTimer);
+    attempt.pollController?.abort(); if (closeTab) closeOAuthPopup(attempt); attempt.fallback?.removeAttribute('href');
+    attempt.callbackController?.abort(); disableOAuthCallbackControls(attempt, true);
+    if (OAuth.attempt === attempt) OAuth.attempt = null;
+    S.loginAcceptTerms = false; const consent = $('login-accept-terms'); if (consent) consent.checked = false;
+    setOAuthControlsDisabled(false);
+  }
+  if (cancelRemote) void deleteOAuthFlow(attempt);
+}
+function termsEvidenceView(value) {
+  if (!value || !['version', 'accept'].includes(value.operation)) return null;
+  const http = Number.isSafeInteger(value.upstreamHttpStatus) ? value.upstreamHttpStatus : '—', grpc = Number.isSafeInteger(value.grpcStatus) ? value.grpcStatus : '—';
+  const rst = Number.isSafeInteger(value.rstCode) ? ` · RST ${value.rstCode}` : '';
+  return el('div', { class: 'form-stack', 'data-tos-evidence': '' }, el('strong', {}, value.operation === 'version' ? 'Failed step: read terms version' : 'Failed step: accept terms'), mono(`Google HTTP ${http} · gRPC ${grpc}${rst}`), typeof value.upstreamMessage === 'string' && value.upstreamMessage && el('pre', { tabindex: '0', 'data-tos-message': '' }, value.upstreamMessage.slice(0, 2048)));
+}
+function oauthFailure(attempt, code, detail = '', evidence = null) {
+  if (attempt.stopped || attempt.epoch !== S.epoch || !S.authenticated) return;
+  const isTerms = typeof code === 'string' && code.startsWith('TOS_');
+  stopOAuth(attempt, true, !isTerms);
+  const description = typeof code === 'string' && code.startsWith('TOS_') ? 'Google sign-in succeeded, but Gemini terms did not complete. The signed-in account is retained; the error below is not treated as acceptance.' : code === 'OAUTH_ACCOUNT_MISMATCH' ? 'The Google account you signed into did not match the selected account. No changes were saved.' : code === 'OAUTH_EXPIRED' ? 'Google sign-in expired before completion. Start again when you are ready.' : code === 'OAUTH_CANCELLED' ? 'Google sign-in was cancelled.' : 'Google sign-in did not complete.';
+  openDialog(isTerms ? 'Google signed in · Gemini terms incomplete' : 'Google sign-in unsuccessful', description, el('div', { class: 'form-stack' }, notice(isTerms ? 'Gemini terms step failed; Google sign-in is retained. ' + `(${code})` : detail || safeError({ code }), 'rose', { id: 'oauth-error', role: 'alert' }), termsEvidenceView(evidence), isTerms ? btn('Return to accounts to accept terms or use the official App', () => { closeDialog(); goto('accounts'); }, { id: 'oauth-terms-accounts' }) : btn('Try Google sign-in again', addAccount, { id: 'oauth-retry', class: 'primary', ...(attempt.targetAccountId ? { 'data-target-account-id': attempt.targetAccountId } : {}) })), null);
+}
+function setOAuthCallbackFeedback(attempt, message = '', tone = 'rose') {
+  if (!attempt.callbackFeedback) return;
+  attempt.callbackFeedback.replaceChildren();
+  if (!message) { attempt.callbackFeedback.hidden = true; return; }
+  attempt.callbackFeedback.hidden = false;
+  attempt.callbackFeedback.append(notice(message, tone, { role: tone === 'rose' ? 'alert' : 'status' }));
+}
+function disableOAuthCallbackControls(attempt, clearInput = false) {
+  if (attempt.callbackInput) {
+    if (clearInput) attempt.callbackInput.value = '';
+    attempt.callbackInput.disabled = true;
+  }
+  if (attempt.callbackSubmit) attempt.callbackSubmit.disabled = true;
+}
+async function submitOAuthCallback(attempt) {
+  if (attempt.stopped || attempt.epoch !== S.epoch || !S.authenticated || !attempt.flowId || attempt.callbackBusy) return;
+  const raw = attempt.callbackInput?.value?.trim() || '';
+  if (!raw || raw.length > 4096) {
+    setOAuthCallbackFeedback(attempt, safeError({ code: 'INVALID_CALLBACK_URL' }), 'rose');
+    attempt.callbackInput?.focus();
+    return;
+  }
+  attempt.callbackBusy = true;
+  disableOAuthCallbackControls(attempt, false);
+  setOAuthCallbackFeedback(attempt, 'Submitting callback URL…', 'violet');
+  const controller = new AbortController();
+  attempt.callbackController = controller;
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    await api(`/accounts/login/${encodeURIComponent(attempt.flowId)}/callback`, { method: 'POST', data: { callbackUrl: raw }, signal: controller.signal });
+    if (attempt.stopped || attempt.epoch !== S.epoch) return;
+    disableOAuthCallbackControls(attempt, true);
+    setOAuthCallbackFeedback(attempt, 'Callback submitted. Verifying Google account…', 'teal');
+    clearTimeout(attempt.pollTimer);
+    if (!attempt.pollController) void pollOAuth(attempt);
+  } catch (error) {
+    if (attempt.stopped || attempt.epoch !== S.epoch) return;
+    const code = error?.name === 'AbortError' ? 'OAUTH_CALLBACK_TIMEOUT' : (error?.code || 'REQUEST_FAILED');
+    if (code === 'INVALID_CALLBACK_URL' || code === 'INVALID_LOGIN_STATE' || code === 'INVALID_OAUTH_STATE' || code === 'REQUEST_TOO_LARGE') {
+      if (attempt.callbackInput) attempt.callbackInput.disabled = false;
+      if (attempt.callbackSubmit) attempt.callbackSubmit.disabled = false;
+      setOAuthCallbackFeedback(attempt, safeError(error), 'rose');
+      attempt.callbackInput?.focus();
+      return;
+    }
+    if (code === 'LOGIN_ALREADY_USED' || code === 'OAUTH_FLOW_NOT_PENDING' || code === 'OAUTH_CALLBACK_TIMEOUT' || code === 'NETWORK_ERROR') {
+      const keepEditable = code === 'OAUTH_CALLBACK_TIMEOUT' || code === 'NETWORK_ERROR';
+      if (keepEditable) {
+        if (attempt.callbackInput) attempt.callbackInput.disabled = false;
+        if (attempt.callbackSubmit) attempt.callbackSubmit.disabled = false;
+      } else {
+        disableOAuthCallbackControls(attempt, true);
+      }
+      const message = code === 'OAUTH_CALLBACK_TIMEOUT'
+        ? 'Callback submission timed out. Waiting for status check; you may retry if sign-in is still pending.'
+        : safeError({ code, status: error?.status });
+      setOAuthCallbackFeedback(attempt, message, 'amber');
+      if (!keepEditable) {
+        clearTimeout(attempt.pollTimer);
+        if (!attempt.pollController) void pollOAuth(attempt);
+      }
+      return;
+    }
+    disableOAuthCallbackControls(attempt, true);
+    setOAuthCallbackFeedback(attempt, safeError({ code, status: error?.status }), 'rose');
+    clearTimeout(attempt.pollTimer);
+    if (!attempt.pollController) void pollOAuth(attempt);
+  } finally {
+    clearTimeout(timeout);
+    if (attempt.callbackController === controller) attempt.callbackController = null;
+    attempt.callbackBusy = false;
+  }
+}
+function oauthWaiting(attempt) {
+  const state = el('p', { id: 'oauth-state', role: 'status', 'aria-live': 'polite', class: 'help' }, 'Preparing Google sign-in…');
+  const callbackInput = el('input', {
+    id: 'oauth-callback-url',
+    type: 'text',
+    autocomplete: 'off',
+    spellcheck: 'false',
+    disabled: true,
+    placeholder: 'http://localhost:18765/?state=...&code=...',
+    'aria-label': 'OAuth callback URL',
+    onkeydown: event => { if (event.key === 'Enter') { event.preventDefault(); void submitOAuthCallback(attempt); } },
+  });
+  const callbackSubmit = btn('Submit callback', () => { void submitOAuthCallback(attempt); }, { id: 'oauth-callback-submit', type: 'button', disabled: true });
+  const callbackFeedback = el('div', { id: 'oauth-callback-feedback', hidden: true });
+  const manualCallback = el('details', { id: 'oauth-manual-callback', class: 'oauth-manual-callback' },
+    el('summary', {}, 'Remote browser? Paste callback URL manually'),
+    el('div', { class: 'form-stack oauth-manual-body' },
+      el('p', { class: 'help' }, 'If you opened Admin UI from another device, finish Google sign-in until the browser cannot reach localhost, then copy the full address bar URL (or ?state=...&code=...) and paste it here.'),
+      el('div', { class: 'oauth-callback-row' }, callbackInput, callbackSubmit),
+      callbackFeedback));
+  const details = el('div', { id: 'oauth-waiting', class: 'form-stack' }, state, manualCallback);
+  const targetLabel = attempt.targetAccountId ? accountName(attempt.targetAccountId) : '';
+  const waitDesc = targetLabel
+    ? `Complete Google sign-in with ${targetLabel} in the new tab to reconnect this account. Signing in with a different Google account will be rejected without changing any account.`
+    : attempt.acceptTerms
+      ? 'Complete Google sign-in and MFA in the new tab. You chose to accept Gemini main-service terms afterwards. No model request is sent.'
+      : 'Complete Google sign-in and MFA in the new tab. Sign-in only: Gemini terms will not be accepted for you. Accept them from the account card or official Gemini App before use.';
+  openDialog(targetLabel ? 'Waiting to reconnect account' : 'Waiting for Google sign-in', waitDesc, details, null);
+  $('dialog-cancel').textContent = 'Cancel sign-in';
+  D.cleanup = () => stopOAuth(attempt);
+  attempt.state = state; attempt.details = details; attempt.callbackInput = callbackInput; attempt.callbackSubmit = callbackSubmit; attempt.callbackFeedback = callbackFeedback;
+}
+async function pollOAuth(attempt) {
+  if (attempt.stopped || attempt.epoch !== S.epoch) return;
+  if (Date.now() >= attempt.deadline || attempt.polls++ >= 600) { oauthFailure(attempt, 'OAUTH_EXPIRED'); return; }
+  const controller = new AbortController(); attempt.pollController = controller;
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const result = await api(`/accounts/login/${encodeURIComponent(attempt.flowId)}`, { signal: controller.signal });
+    if (attempt.stopped || attempt.epoch !== S.epoch) return;
+    if (result.status === 'completed') {
+      stopOAuth(attempt, false); D.cleanup = null; closeDialog();
+      S.accountQuery = ''; S.accountStatus = ''; S.accountAttention = false; S.accountCategory = ''; S.accountQuickFilter = '';
+      const accepted = attempt.acceptTerms && result.termsStatus === 'accepted';
+      S.accountNotice = accepted ? 'Google sign-in and Gemini terms completed. Use Test to check a model.' : 'Google sign-in completed. No terms acceptance was requested. Check the account terms status before use.';
+      toast(accepted ? 'Sign-in and Gemini terms completed.' : 'Google sign-in completed.'); await refresh(); if (S.route !== 'accounts') goto('accounts'); return;
+    }
+    if (result.status === 'failed') { if (result.errorCode?.startsWith('TOS_')) await refresh(); oauthFailure(attempt, result.errorCode || 'OAUTH_FAILED', '', result.termsEvidence); return; }
+    if (result.status === 'declined') { oauthFailure(attempt, 'LOGIN_DECLINED'); return; }
+    if (result.status === 'expired') { oauthFailure(attempt, 'OAUTH_EXPIRED'); return; }
+    if (result.status === 'cancelled') { oauthFailure(attempt, 'OAUTH_CANCELLED'); return; }
+    if (result.status !== 'pending') throw { code: 'INVALID_RESPONSE' };
+    if (result.expiresAt) {
+      const expires = new Date(result.expiresAt).getTime();
+      if (!Number.isFinite(expires)) throw { code: 'INVALID_RESPONSE' };
+      attempt.deadline = Math.min(attempt.deadline, expires);
+    }
+    if (Date.now() >= attempt.deadline) { oauthFailure(attempt, 'OAUTH_EXPIRED'); return; }
+    if (result.phase === 'terms') disableOAuthCallbackControls(attempt, true);
+    attempt.state.textContent = result.phase === 'terms' && attempt.acceptTerms ? 'Accepting Gemini terms with your consent…' : 'Waiting for Google sign-in…';
+    attempt.pollTimer = setTimeout(() => pollOAuth(attempt), OAUTH_POLL_MS);
+  } catch (error) { if (!attempt.stopped && attempt.epoch === S.epoch) oauthFailure(attempt, error.name === 'AbortError' ? 'OAUTH_STATUS_TIMEOUT' : error.code, safeError(error)); }
+  finally { clearTimeout(timeout); if (attempt.pollController === controller) attempt.pollController = null; }
+}
+async function addAccount(event) {
+  if (!event?.isTrusted || !S.authenticated || OAuth.attempt) return;
+  if (DEMO) {
+    openDialog('Demo Google sign-in', 'Demo only: no tab, network request or account login is started. In real mode Google sign-in opens in a new tab; the account list updates after verified completion.', notice('No account was added. No provider was contacted.', 'amber'), null); return;
+  }
+  // This synchronous call is intentionally before the first await, inside the trusted click handler.
+  let popup = null;
+  try { popup = window.open('about:blank', '_blank'); } catch { /* No popup/size features: use the browser's normal new-tab behavior. */ }
+  const trigger = event.currentTarget;
+  const targetAccountId = trigger?.dataset?.action === 'reconnect-account'
+    ? (trigger.dataset.id || '')
+    : (trigger?.id === 'oauth-retry' ? (trigger.dataset.targetAccountId || '') : '');
+  const attempt = { popup, targetAccountId, acceptTerms: !targetAccountId && S.loginAcceptTerms === true, epoch: S.epoch, flowId: '', stopped: false, deleted: false, polls: 0, deadline: Date.now() + OAUTH_MAX_WAIT_MS };
+  OAuth.attempt = attempt;
+  oauthWaiting(attempt);
+  setOAuthControlsDisabled(true);
+  attempt.deadlineTimer = setTimeout(() => oauthFailure(attempt, 'OAUTH_EXPIRED'), OAUTH_MAX_WAIT_MS);
+  const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const flow = await api('/accounts/login', { method: 'POST', data: { acceptTerms: attempt.acceptTerms, ...(attempt.targetAccountId ? { accountId: attempt.targetAccountId } : {}) }, signal: controller.signal });
+    if (typeof flow.flowId !== 'string' || !flow.flowId) throw { code: 'INVALID_RESPONSE' };
+    attempt.flowId = flow.flowId;
+    // Cancel may have happened while POST was in flight: retire the eventual flow without opening Google.
+    if (attempt.stopped || attempt.epoch !== S.epoch) { void deleteOAuthFlow(attempt); return; }
+    if (attempt.callbackInput) attempt.callbackInput.disabled = false;
+    if (attempt.callbackSubmit) attempt.callbackSubmit.disabled = false;
+    let url; try { url = new URL(flow.authorizationUrl); } catch { throw { code: 'INVALID_RESPONSE' }; }
+    const expires = new Date(flow.expiresAt).getTime();
+    if (url.origin !== 'https://accounts.google.com' || url.username || url.password || !Number.isFinite(expires)) throw { code: 'INVALID_RESPONSE' };
+    attempt.deadline = Math.min(attempt.deadline, expires);
+    if (Date.now() >= attempt.deadline) { oauthFailure(attempt, 'OAUTH_EXPIRED'); return; }
+    clearTimeout(attempt.deadlineTimer); attempt.deadlineTimer = setTimeout(() => oauthFailure(attempt, 'OAUTH_EXPIRED'), attempt.deadline - Date.now());
+    let navigated = false;
+    try { if (popup && !popup.closed) { popup.location.replace(url.href); navigated = true; } } catch { /* Never inspect the Google window; expose a fallback only if navigation failed. */ }
+    if (!navigated) {
+      attempt.fallback = el('a', { id: 'oauth-open', class: 'button primary', href: url.href, target: '_blank', rel: 'noopener noreferrer', referrerpolicy: 'no-referrer' }, 'Open Google sign-in in a new tab');
+      attempt.details.append(notice('The sign-in tab could not open. Use this link; completion will still be detected automatically.', 'amber'), attempt.fallback);
+    }
+    attempt.details.append(el('p', { class: 'help' }, 'Expires ' + date(attempt.deadline)));
+    void pollOAuth(attempt);
+  } catch (error) { if (!attempt.stopped && attempt.epoch === S.epoch) oauthFailure(attempt, error.name === 'AbortError' ? 'OAUTH_START_TIMEOUT' : error.code, safeError(error)); }
+  finally { clearTimeout(timeout); }
+}
+function createKey() {
+  labelDialog('Create an API key', 'Name the client or tool that will use this key (for example: OpenCode, Pi Agent, or Cursor).', '', 'Create key', async label => {
+    const epoch = S.epoch; const result = await api('/keys', { method: 'POST', data: { label } }); if (epoch !== S.epoch || !S.authenticated) return false;
+    if (!result.key || !result.id) throw { code: 'INVALID_RESPONSE' };
+    const secret = String(result.key);
+    const secretNode = el('pre', { id: 'created-key-secret', tabindex: '0', 'aria-label': 'API key secret' }, secret);
+    openDialog('API key ready', 'Copy this key into your client. You can also copy or reveal it anytime from API keys on this gateway; it is not written to browser storage, diagnostics, URLs or examples.', el('div', { class: 'form-stack' }, DEMO && badge('SYNTHETIC DEMO KEY · NOT VALID', 'amber'), el('div', { class: 'dialog-context' }, el('strong', {}, label)), secretNode, btn([icon('copy'), 'Copy API key'], () => copy(secret), { id: 'copy-created-key' }), btn('Continue to client setup', () => { closeDialog(); goto('models'); }, { id: 'continue-key-setup', class: 'primary' })), null);
+    D.cleanup = () => { secretNode.textContent = ''; }; toast('API key created.');
+    await refresh(); return false;
+  });
+}
+function revokeKey(key) {
+  confirmDialog('Revoke this API key?', 'Clients using this key will lose access. This cannot be undone. Create a replacement first if uninterrupted access is needed.', key.preview ? `${key.label} · ${key.preview}` : key.label, async () => { revealedKeys.delete(key.id); await api(`/keys/${encodeURIComponent(key.id)}`, { method: 'DELETE' }); await mutationDone('API key revoked.'); }, 'Revoke key', true);
+}
+function reviewPlayground() {
+  if (S.testBusy || !S.prompt.trim() || !S.testModel || !modelOptions().some(([m]) => m === S.testModel)) return;
+  const model = S.testModel, prompt = S.prompt;
+  confirmDialog('Send a model request?', DEMO ? 'This demo returns a clearly labelled synthetic response. No network or provider request will occur.' : 'Your message will be sent to the selected model and may consume provider quota. This is a real non-streaming request. Canceling locally does not guarantee that usage is avoided.', el('div', {}, mono(model), el('p', { class: 'help' }, `${prompt.length} characters · thinking_level: 2 · no tools`)), () => { closeDialog(); runPlayground(model, prompt); }, DEMO ? 'Run synthetic demo' : 'Confirm & send request');
+}
+async function runPlayground(model, prompt) {
+  if (S.testBusy) return; S.testBusy = true; S.output = ''; S.testError = ''; S.testResult = null; const epoch = S.epoch, started = Date.now();
+  const metadata = { model, at: new Date().toISOString(), status: null, mode: null, thinking: null, durationMs: null };
+  const controller = new AbortController(); S.testController = controller; updateContent();
+  try {
+    const result = await api('/playground', { method: 'POST', data: { model, messages: [{ role: 'user', content: prompt }], thinking_level: 2 }, signal: controller.signal, onResponse: response => {
+      metadata.status = response.status;
+      const integerHeader = (name, max) => { const value = response.headers.get(name); return /^(?:0|[1-9][0-9]?)$/.test(value || '') && Number(value) <= max ? Number(value) : null; };
+      metadata.mode = integerHeader('X-Native-Mode', 32); metadata.thinking = integerHeader('X-Thinking-Level', 4);
+    } });
+    if (epoch !== S.epoch) return;
+    if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    const message = result.choices?.[0]?.message;
+    if (typeof message?.content !== 'string' || !message.content.trim()) throw { code: 'INVALID_RESPONSE' };
+    S.output = `${DEMO ? '[Synthetic demo response — no provider contacted]\n\n' : ''}${message.content}`;
+    if (result.model && result.model !== model) S.testError = `Model mismatch: requested ${model}; response reports ${result.model}. Do not treat this as verification of the requested model.`;
+  } catch (error) { if (epoch === S.epoch) S.testError = error.name === 'AbortError' ? 'Canceled locally. Provider usage may already have occurred.' : safeError(error); }
+  finally { S.testBusy = false; S.testController = null; if (epoch === S.epoch && S.authenticated) { metadata.durationMs = Date.now() - started; S.testResult = metadata; updateContent(); } }
+}
