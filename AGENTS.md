@@ -152,7 +152,7 @@ The policy lives in the root `Cargo.toml` (`[workspace.lints.*]`), `clippy.toml`
 
 - In the PR, name the changed contracts, list each command with its result, and name each skipped check.
 - Separate loopback-mock evidence from live-provider evidence. Keep release and deployment separate from verification.
-- `scripts/release.sh` is the manual fallback for cutting a local SemVer release commit and tag without pushing. Because `dist-workspace.toml` sets `create-release = false` for Release Please, a manual tag push requires creating a matching draft GitHub Release (`gh release create vX.Y.Z --draft --generate-notes`) first so `cargo-dist` can upload artifacts and undraft it. Run it only when the user asks for a release.
+- `scripts/release.sh` is the manual fallback for cutting a local SemVer release commit and tag without pushing. Because `dist-workspace.toml` sets `create-release = false` for Release Please, publish manually in three steps: push `main` first (`git push origin main`), create the draft release targeting that commit (`gh release create vX.Y.Z --draft --target <sha> --generate-notes`), then push the tag (`git push origin vX.Y.Z`) so `cargo-dist` uploads artifacts and undrafts it. Run it only when the user asks for a release.
 
 ## Important Development Notes
 
