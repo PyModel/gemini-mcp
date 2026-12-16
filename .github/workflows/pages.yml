@@ -44,6 +44,9 @@ jobs:
           cp assets/*.png assets/banner.svg _site/assets/
           cp scripts/install.sh _site/install.sh
           cp scripts/install-windows.ps1 _site/install.ps1
+          python3 scripts/test-installers.py
+          cmp -s scripts/install.sh _site/install.sh
+          cmp -s scripts/install-windows.ps1 _site/install.ps1
           touch _site/.nojekyll
           ls -lh _site _site/assets
 

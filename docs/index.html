@@ -208,22 +208,22 @@ docker compose up --build -d</code></pre>
           <div id="install-windows" class="tab-panel" role="tabpanel" aria-labelledby="tab-windows" data-tab-group="install" hidden>
             <div class="code-box">
               <div class="code-head">
-                <span>Recommended · PowerShell helper (auto-detects WSL2 or Docker Desktop)</span>
+                <span>Recommended · PowerShell 5.1 / 7 helper (downloads &amp; verifies on Windows; no WSL curl required)</span>
                 <button class="copy-btn" type="button" data-copy="irm https://pymodel.github.io/gemini-mcp/install.ps1 | iex">Copy</button>
               </div>
               <pre><code>irm https://pymodel.github.io/gemini-mcp/install.ps1 | iex</code></pre>
             </div>
             <div class="code-box">
               <div class="code-head">
-                <span>Direct WSL2 one-liner</span>
-                <button class="copy-btn" type="button" data-copy='wsl sh -c "curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh"'>Copy</button>
+                <span>Direct WSL2 one-liner (Ubuntu · supports curl or wget)</span>
+                <button class="copy-btn" type="button" data-copy='wsl -d Ubuntu -e sh -c "if command -v curl >/dev/null; then curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh; elif command -v wget >/dev/null; then wget -qO- https://pymodel.github.io/gemini-mcp/install.sh | sh; else echo Install curl or wget in WSL first >&2; exit 1; fi"'>Copy</button>
               </div>
-              <pre><code>wsl --install -d Ubuntu   # skip if WSL2 is already installed
-wsl sh -c "curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh"</code></pre>
+              <pre><code>wsl --install -d Ubuntu   # skip if Ubuntu is already installed (check with: wsl -l -q)
+wsl -d Ubuntu -e sh -c "if command -v curl >/dev/null; then curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh; elif command -v wget >/dev/null; then wget -qO- https://pymodel.github.io/gemini-mcp/install.sh | sh; else echo Install curl or wget in WSL first >&2; exit 1; fi"</code></pre>
             </div>
             <div class="notice">
               <strong>Why WSL2 or Docker on Windows?</strong>
-              <span>Gemini-mcp enforces POSIX <code>0700</code>/<code>0600</code> secret file modes, <code>flock</code> state locking, and Unix daemon signal handling. WSL2 forwards <code>localhost:47821</code> and <code>localhost:18765</code> directly to your Windows browser.</span>
+              <span>Gemini-mcp enforces POSIX <code>0700</code>/<code>0600</code> secret file modes, <code>flock</code> state locking, and Unix daemon signal handling. The PowerShell helper skips internal container VM distros such as <code>docker-desktop</code>, verifies <code>SHA256SUMS.txt</code> on Windows, and installs directly into your glibc WSL2 distro (or prepares Docker Compose). WSL2 forwards <code>localhost:47821</code> and <code>localhost:18765</code> directly to your Windows browser.</span>
             </div>
           </div>
 
