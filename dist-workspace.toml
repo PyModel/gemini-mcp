@@ -33,14 +33,16 @@ precise-builds = true
 include = [".env.example"]
 
 [dist.github-custom-runners]
-global = "ubuntu-24.04"
-aarch64-apple-darwin = "macos-15"
-x86_64-apple-darwin = "macos-15"
-x86_64-unknown-linux-musl = "ubuntu-24.04"
-aarch64-unknown-linux-musl = "ubuntu-24.04-arm"
+global = "ubuntu-26.04"
+aarch64-apple-darwin = "macos-26"
+x86_64-apple-darwin = "macos-26"
+x86_64-unknown-linux-musl = "ubuntu-26.04"
+aarch64-unknown-linux-musl = "ubuntu-26.04-arm"
+# Keep linux-gnu release builds on Ubuntu 24.04 LTS (supported GA) so
+# dynamically linked binaries remain compatible with glibc 2.39+ (Ubuntu 24.04+).
 x86_64-unknown-linux-gnu = "ubuntu-24.04"
 aarch64-unknown-linux-gnu = "ubuntu-24.04-arm"
-x86_64-pc-windows-msvc = "windows-2022"
+x86_64-pc-windows-msvc = "windows-2025"
 
 [dist.github-action-commits]
 "actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
