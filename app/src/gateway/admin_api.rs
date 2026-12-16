@@ -645,10 +645,7 @@ impl GatewayApp {
             if !configure_pi && !configure_opencode {
                 return Err(GatewayFault::bad_request("INVALID_REQUEST"));
             }
-            let home_dir = std::env::var("HOME")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+            let home_dir = crate::gateway::environment::user_home_dir()
                 .map(std::path::PathBuf::from)
                 .ok_or_else(|| GatewayFault::bad_request("HOME_DIRECTORY_REQUIRED"))?;
             let origin = self.public_origin.clone().unwrap_or_else(|| {

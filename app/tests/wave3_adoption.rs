@@ -497,6 +497,7 @@ fn g10_g12_g16_g18_client_setup_launch_daemon_env_and_chat_attachments() {
     .unwrap();
     assert_eq!(read_pid_record(&data_dir).unwrap().unwrap().pid, 99999);
     let env_p = write_gateway_env_file(&data_dir, "http://127.0.0.1:47821", 47821).unwrap();
+    assert!(env_p.is_file());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -546,4 +547,128 @@ fn g10_g12_g16_g18_client_setup_launch_daemon_env_and_chat_attachments() {
     assert_eq!(user_parts.len(), 4);
     assert_eq!(user_parts[2]["type"], json!("image_url"));
     assert_eq!(user_parts[3]["type"], json!("file"));
+}
+
+#[tokio::test]
+async fn daemon_start_is_idempotent_preserves_log_and_fails_fast_on_early_exit() {
+    use std::process::Command;
+    use std::time::Instant;
+
+    struct StopGuard<'a> {
+        bin: &'a str,
+        dir: PathBuf,
+    }
+    impl Drop for StopGuard<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new(self.bin)
+                .arg("stop")
+                .env("GATEWAY_DATA_DIR", &self.dir)
+                .output();
+        }
+    }
+
+    let bin = env!("CARGO_BIN_EXE_gemini-gateway");
+    let tmp = TempDir::new("daemon-idempotent");
+    let data_dir = tmp.path().join("data");
+
+    let init_out = Command::new(bin)
+        .arg("init")
+        .env("GATEWAY_DATA_DIR", &data_dir)
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    let _guard = StopGuard {
+        bin,
+        dir: data_dir.clone(),
+    };
+
+    // 1. First `start --daemon --auto-port` starts cleanly.
+    let first = Command::new(bin)
+        .args(["start", "--daemon", "--auto-port"])
+        .env("GATEWAY_DATA_DIR", &data_dir)
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "first start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_json: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(first_json["started"], json!(true));
+    assert_eq!(first_json["alreadyRunning"], json!(false));
+    let first_pid = first_json["pid"].as_u64().unwrap();
+    let first_url = first_json["url"].as_str().unwrap().to_string();
+    let log_path = data_dir.join("gateway.log");
+    let log_before = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log_before.contains("gateway.started"),
+        "expected startup log entry before second start: {log_before}"
+    );
+
+    // 2. Second `start --daemon` detects the already-running daemon quickly without truncating gateway.log.
+    let started_second = Instant::now();
+    let second = Command::new(bin)
+        .args(["start", "--daemon", "--auto-port"])
+        .env("GATEWAY_DATA_DIR", &data_dir)
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "second start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(
+        started_second.elapsed() < Duration::from_secs(2),
+        "idempotent second start must not wait the full 4s poll window"
+    );
+    let second_json: Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(second_json["started"], json!(false));
+    assert_eq!(second_json["alreadyRunning"], json!(true));
+    assert_eq!(second_json["pid"], json!(first_pid));
+    assert_eq!(second_json["url"], json!(first_url));
+    let log_after = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log_after.contains("gateway.started"),
+        "second start must not truncate the running daemon's gateway.log"
+    );
+
+    // 3. Stop cleans up cleanly.
+    let stop = Command::new(bin)
+        .arg("stop")
+        .env("GATEWAY_DATA_DIR", &data_dir)
+        .output()
+        .unwrap();
+    assert!(stop.status.success());
+    let stop_json: Value = serde_json::from_slice(&stop.stdout).unwrap();
+    assert_eq!(stop_json["stopped"], json!(true));
+
+    // 4. Early child exit (occupied port without --auto-port) fails fast with non-zero exit code.
+    let blocker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blocked_port = blocker.local_addr().unwrap().port();
+    let started_fail = Instant::now();
+    let failed = Command::new(bin)
+        .args(["start", "--daemon"])
+        .env("GATEWAY_DATA_DIR", &data_dir)
+        .env("PORT", blocked_port.to_string())
+        .output()
+        .unwrap();
+    drop(blocker);
+    assert!(
+        !failed.status.success(),
+        "occupied-port daemon start must exit non-zero, got stdout={}",
+        String::from_utf8_lossy(&failed.stdout)
+    );
+    assert!(
+        started_fail.elapsed() < Duration::from_secs(2),
+        "early child exit must fail fast instead of sleeping 4s"
+    );
+    let err_json: Value = serde_json::from_slice(&failed.stderr).unwrap();
+    assert_eq!(err_json["error"]["code"], json!("DAEMON_START_FAILED"));
 }

@@ -732,7 +732,58 @@ esac
                 f"Case S8 (musl detection) failed:\nstderr={res.stderr}"
             )
 
-    print("PASS: install.sh curl, GNU wget, BusyBox fail-closed, real python3 heredocs, SHA-256, and syntax checks")
+        # Case S9: cargo-dist v0.2.0+ layout (sha256.sum + gemini-gateway-<target>.tar.gz)
+        dist_version = "v0.2.0"
+        dist_archive_name = f"gemini-gateway-{target}.tar.gz"
+        dist_stage_dir = tmp_path / "dist_stage" / f"gemini-gateway-{target}"
+        dist_stage_dir.mkdir(parents=True)
+        make_exec(dist_stage_dir / "gemini-gateway", "#!/bin/sh\necho 'gemini-gateway 0.2.0-dist'\n")
+        dist_archive_path = tmp_path / dist_archive_name
+        with tarfile.open(dist_archive_path, "w:gz") as tf:
+            tf.add(dist_stage_dir, arcname=f"gemini-gateway-{target}")
+        dist_digest = hashlib.sha256(dist_archive_path.read_bytes()).hexdigest()
+        dist_sums_path = tmp_path / "sha256.sum"
+        dist_sums_path.write_text(f"{dist_digest}  {dist_archive_name}\n", encoding="utf-8")
+
+        s9_bin = tmp_path / "s9_bin"
+        setup_base_tools(s9_bin)
+        make_exec(
+            s9_bin / "curl",
+            """#!/bin/sh
+set -eu
+out=""; url=""
+for arg in "$@"; do case "$arg" in https://*) url="$arg" ;; esac; done
+while [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
+case "$url" in
+  "https://github.com/"*"/releases/download/${TEST_DIST_VERSION}/sha256.sum")
+    cp "$TEST_DIST_SUMS_PATH" "$out"
+    ;;
+  "https://github.com/"*"/releases/download/${TEST_DIST_VERSION}/${TEST_DIST_ARCHIVE_NAME}")
+    cp "$TEST_DIST_ARCHIVE_PATH" "$out"
+    ;;
+  *)
+    echo "unexpected curl url: $url" >&2
+    exit 1
+    ;;
+esac
+""",
+        )
+        s9_install = tmp_path / "s9_out"
+        res = run(
+            ["/bin/sh", str(SH_PATH), "--version", dist_version, "--dir", str(s9_install)],
+            env={
+                "HOME": str(tmp_path),
+                "PATH": str(s9_bin),
+                "TEST_DIST_VERSION": dist_version,
+                "TEST_DIST_ARCHIVE_NAME": dist_archive_name,
+                "TEST_DIST_ARCHIVE_PATH": str(dist_archive_path),
+                "TEST_DIST_SUMS_PATH": str(dist_sums_path),
+            },
+        )
+        assert res.returncode == 0, f"Case S9 (cargo-dist sha256.sum) failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+        assert "gemini-gateway 0.2.0-dist" in res.stdout
+
+    print("PASS: install.sh curl, GNU wget, BusyBox fail-closed, real python3 heredocs, SHA-256, cargo-dist, and syntax checks")
 
 
 def main() -> int:

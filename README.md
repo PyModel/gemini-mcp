@@ -110,7 +110,7 @@ The binary embeds a local web console at `http://127.0.0.1:47821/admin/` (previe
 
 ## Quick Install
 
-Prebuilt binaries are published on [GitHub Releases](https://github.com/PyModel/gemini-mcp/releases) with `SHA256SUMS.txt` and SLSA build provenance attestations. No Rust toolchain is required.
+Prebuilt binaries are published on [GitHub Releases](https://github.com/PyModel/gemini-mcp/releases) with SHA-256 checksums (`sha256.sum` for `v0.2.0+` via `cargo-dist`; `SHA256SUMS.txt` for `v0.1.0`) and SLSA build provenance attestations. No Rust toolchain is required.
 
 ### macOS & Linux
 
@@ -144,11 +144,16 @@ To pass options with the one-liner, use a scriptblock or environment variables (
 & ([scriptblock]::Create((irm https://pymodel.github.io/gemini-mcp/install.ps1))) -Mode wsl -Distro Ubuntu
 ```
 
-WSL2 gives you proper POSIX `0700`/`0600` secret permissions, `flock` state locking, daemon signals, and automatic `localhost:47821` and `localhost:18765` forwarding to your Windows browser.
+WSL2 gives you POSIX `0700`/`0600` secret permissions, `flock` state locking, Unix daemon signals, and automatic `localhost:47821` and `localhost:18765` forwarding to your Windows browser. Starting with `v0.2.0`, `cargo-dist` also publishes native Windows (`x86_64-pc-windows-msvc`) archives and a PowerShell installer (`gemini-gateway-installer.ps1`) on GitHub Releases.
 
 ### Verify Release Downloads
 
 ```bash
+# v0.2.0+ (cargo-dist)
+sha256sum -c sha256.sum --ignore-missing
+gh attestation verify gemini-gateway-*.tar.gz --repo PyModel/gemini-mcp
+
+# v0.1.0
 sha256sum -c SHA256SUMS.txt --ignore-missing
 gh attestation verify gemini-gateway-v0.1.0-*.tar.gz --repo PyModel/gemini-mcp
 ```
@@ -214,7 +219,7 @@ docker compose up --build -d
 
 Then open `http://127.0.0.1:47821/admin/` or sign in via `docker compose exec gateway gemini-gateway login --url http://127.0.0.1:47821`.
 
-> **Native Windows note:** Building natively on Win32 without WSL2 or Docker currently hits three Unix-only paths (`fs_guard.rs` directory lock, `HOME` lookup, and Unix PID termination in `cli_daemon.rs`). Use WSL2 or Docker on Windows.
+> **Native Windows note:** `gemini-gateway` also compiles and tests natively on `x86_64-pc-windows-msvc` using `USERPROFILE` home resolution, safe Rust `File::try_lock` (`LockFileEx`) state locking, and detached Win32 daemon spawning. For strict POSIX `0700`/`0600` secret permissions, use WSL2 or Docker on Windows.
 
 ---
 
@@ -457,9 +462,12 @@ The workspace forbids `unsafe` code (`#![forbid(unsafe_code)]`), uses `rustls` +
 
 ## Release Cadence & Development
 
-Releases advance in `0.Y.0` steps (`0.1.0` → `0.2.0` → `0.3.0` ...). Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml` to verify `./scripts/check.sh`, build Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`, `lipo` universal) tarballs, write `SHA256SUMS.txt` and `gemini-gateway.rb`, sign SLSA provenance, and publish the GitHub Release.
+Releases advance in `0.Y.0` steps (`0.1.0` → `0.2.0` → `0.3.0` ...). Multi-platform CI runs in `.github/workflows/ci.yml` across `ubuntu-24.04`, `macos-15`, and `windows-latest` with `dtolnay/rust-toolchain` and `Swatinem/rust-cache`. Pushing a `vX.Y.Z` tag runs the `cargo-dist`-generated `.github/workflows/release.yml` (`dist-workspace.toml`) to build macOS (`aarch64`/`x86_64`), static Linux `musl` and `gnu` (`x86_64`/`aarch64`), and native Windows (`x86_64-pc-windows-msvc`) archives, generate shell/PowerShell/Homebrew installers and `sha256.sum`, sign GitHub SLSA attestations, and publish the GitHub Release.
 
 ```bash
+# Preview the cargo-dist release plan locally
+dist plan
+
 # Preview or cut the next local release commit + tag
 ./scripts/release.sh --dry-run
 ./scripts/release.sh --next
@@ -471,7 +479,7 @@ Run the full local gate (identical to CI):
 ```bash
 rustup toolchain install 1.88.0 1.89.0 --profile minimal
 ./scripts/check.sh
-cargo build --release --locked --bin gemini-gateway
+cargo build --profile dist --locked --bin gemini-gateway
 ```
 
 `./scripts/check.sh` enforces the 1,000-line file cap, `rustfmt`, Clippy (`-D warnings` on default and `--all-features`), `cargo-deny`, rustdoc, workspace tests across default/`--no-default-features`/`--all-features`, and MSRV `1.88.0`/`1.89.0`. See [AGENTS.md](AGENTS.md) for targeted test commands.

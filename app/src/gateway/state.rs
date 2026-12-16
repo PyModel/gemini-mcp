@@ -22,10 +22,9 @@ use crate::wire::oauth::OAuthProfile;
 
 mod fs_guard;
 
-use fs_guard::{
-    FileIdentity, check_private_path, ensure_private_dir, file_identity, meta_identity,
-    verify_and_remove_stale_pid_file,
-};
+#[cfg(unix)]
+use fs_guard::{FileIdentity, file_identity, meta_identity};
+use fs_guard::{check_private_path, ensure_private_dir, verify_and_remove_stale_pid_file};
 
 const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
 const LEGACY_DEFAULT_MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
@@ -308,6 +307,7 @@ pub struct StateStore {
     pub queue_max_pending_default: Option<u64>,
     pub downgrade_backoff_retries_default: Option<u64>,
     lock_file: Option<File>,
+    #[cfg(unix)]
     pid_identity: Option<FileIdentity>,
     closed: bool,
 }
@@ -333,7 +333,7 @@ impl StateStore {
         {
             return PathBuf::from(dir);
         }
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        let home = crate::gateway::environment::user_home_dir().unwrap_or_else(|| ".".to_string());
         PathBuf::from(home).join(".gemini-mcp")
     }
 
@@ -379,6 +379,7 @@ impl StateStore {
             queue_max_pending_default: None,
             downgrade_backoff_retries_default: None,
             lock_file: None,
+            #[cfg(unix)]
             pid_identity: None,
             closed: false,
         };
@@ -724,6 +725,7 @@ impl StateStore {
             GatewayFault::new("INTERNAL_ERROR", 500)
         })?;
         // Rename committed the new state. Returning an error here would roll back only memory.
+        #[cfg(unix)]
         if let Err(err) = File::open(&self.directory).and_then(|dir| dir.sync_all()) {
             eprintln!("state.directory_sync_failed {}", err.kind());
         }
@@ -760,7 +762,10 @@ impl StateStore {
                 let _ = fs::remove_file(&pid_path);
                 GatewayFault::new("STATE_IN_USE", 503)
             })?;
-        self.pid_identity = file_identity(&f);
+        #[cfg(unix)]
+        {
+            self.pid_identity = file_identity(&f);
+        }
         self.lock_file = Some(dir_file);
         self.closed = false;
         Ok(())
@@ -769,9 +774,14 @@ impl StateStore {
     pub fn unlock(&mut self) {
         if let Some(f) = self.lock_file.take() {
             let pid_path = self.directory.join("runtime.lock");
+            #[cfg(unix)]
             if let Some(expected) = self.pid_identity.take()
                 && let Ok(meta) = fs::symlink_metadata(&pid_path)
-                && meta_identity(&meta) == Some(expected)
+                && meta_identity(&meta) == expected
+            {
+                let _ = fs::remove_file(&pid_path);
+            }
+            #[cfg(not(unix))]
             {
                 let _ = fs::remove_file(&pid_path);
             }

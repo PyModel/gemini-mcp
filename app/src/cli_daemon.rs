@@ -156,6 +156,57 @@ pub fn remove_pid_record(data_dir: &Path) {
     let _ = fs::remove_file(pid_file_path(data_dir));
 }
 
+/// Removes `gateway.pid` only when it still points to `expected_pid`, so a shutting-down
+/// process cannot delete a newer daemon's PID record.
+pub fn remove_pid_record_if_pid(data_dir: &Path, expected_pid: u32) {
+    if let Ok(Some(rec)) = read_pid_record(data_dir)
+        && rec.pid == expected_pid
+    {
+        remove_pid_record(data_dir);
+    }
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+async fn probe_daemon_health(url: &str, env: &EnvSnapshot) -> bool {
+    let Ok(u) = Url::parse(&format!("{}/health", url.trim_end_matches('/'))) else {
+        return false;
+    };
+    let Ok(resp) = send_http1_request(
+        &u,
+        Method::GET,
+        HeaderMap::new(),
+        Bytes::new(),
+        Duration::from_millis(400),
+        16 * 1024,
+        env,
+    )
+    .await
+    else {
+        return false;
+    };
+    resp.status.is_success()
+        && serde_json::from_slice::<Value>(&resp.body).is_ok_and(|v| is_health_ok(&v))
+}
+
 /// Formats and optionally writes `0600` `<data_dir>/gateway.env` (`G-16`).
 #[must_use]
 pub fn format_gateway_env_shell(origin: &str, port: u16) -> String {
@@ -239,6 +290,24 @@ pub async fn run_daemon_start(
     env: &EnvSnapshot,
     data_dir: &Path,
 ) -> Result<CliOutcome, GatewayFault> {
+    if let Ok(Some(rec)) = read_pid_record(data_dir) {
+        if is_pid_alive(rec.pid) {
+            if probe_daemon_health(&rec.url, env).await {
+                write_cli_output(json!({
+                    "started": false,
+                    "alreadyRunning": true,
+                    "pid": rec.pid,
+                    "url": rec.url,
+                    "port": rec.port,
+                    "logFile": rec.log_file,
+                }))?;
+                return Ok(CliOutcome::ExitOk);
+            }
+            return Err(GatewayFault::new("DAEMON_ALREADY_RUNNING", 409));
+        }
+        remove_pid_record(data_dir);
+    }
+
     let exe = std::env::current_exe().map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
     let log_path = log_file_path(data_dir);
     write_private_file(&log_path, "")?;
@@ -262,32 +331,32 @@ pub async fn run_daemon_start(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(DETACHED_PROCESS);
+    }
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|_| GatewayFault::new("DAEMON_SPAWN_FAILED", 500))?;
     let pid = child.id();
 
-    // Poll up to 4s for the child to write gateway.pid and respond on /health.
+    // Poll up to 4s for the child to write gateway.pid and respond on /health, failing fast
+    // if the spawned child exits early.
     for _ in 0..40 {
+        if child.try_wait().ok().flatten().is_some() {
+            return Err(GatewayFault::new("DAEMON_START_FAILED", 500));
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
         if let Ok(Some(rec)) = read_pid_record(data_dir)
             && rec.pid == pid
-            && let Ok(u) = Url::parse(&format!("{}/health", rec.url.trim_end_matches('/')))
-            && send_http1_request(
-                &u,
-                Method::GET,
-                HeaderMap::new(),
-                Bytes::new(),
-                Duration::from_millis(400),
-                16 * 1024,
-                env,
-            )
-            .await
-            .is_ok_and(|r| r.status.is_success())
+            && probe_daemon_health(&rec.url, env).await
         {
             write_cli_output(json!({
                 "started": true,
+                "alreadyRunning": false,
                 "pid": rec.pid,
                 "url": rec.url,
                 "port": rec.port,
@@ -296,13 +365,10 @@ pub async fn run_daemon_start(
             return Ok(CliOutcome::ExitOk);
         }
     }
-    write_cli_output(json!({
-        "started": true,
-        "pid": pid,
-        "logFile": log_path.display().to_string(),
-        "ready": false,
-    }))?;
-    Ok(CliOutcome::ExitOk)
+    if child.try_wait().ok().flatten().is_some() {
+        return Err(GatewayFault::new("DAEMON_START_FAILED", 500));
+    }
+    Err(GatewayFault::new("DAEMON_START_TIMEOUT", 504))
 }
 
 pub async fn run_daemon_stop(data_dir: &Path) -> Result<CliOutcome, GatewayFault> {
@@ -317,13 +383,7 @@ pub async fn run_daemon_stop(data_dir: &Path) -> Result<CliOutcome, GatewayFault
     let pid_str = rec.pid.to_string();
     #[cfg(unix)]
     {
-        let was_alive = Command::new("kill")
-            .args(["-0", &pid_str])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !was_alive {
+        if !is_pid_alive(rec.pid) {
             remove_pid_record(data_dir);
             write_cli_output(json!({
                 "stopped": false,
@@ -339,13 +399,47 @@ pub async fn run_daemon_stop(data_dir: &Path) -> Result<CliOutcome, GatewayFault
             .status();
         let mut exited = false;
         for _ in 0..100 {
-            let alive = Command::new("kill")
-                .args(["-0", &pid_str])
-                .stdout(Stdio::null())
+            if !is_pid_alive(rec.pid) {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !exited {
+            return Err(GatewayFault::new("DAEMON_STOP_TIMEOUT", 504));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let alive_now = || {
+            Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid_str}"), "/FO", "CSV", "/NH"])
+                .stdout(Stdio::piped())
                 .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            if !alive {
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .is_some_and(|o| {
+                    String::from_utf8_lossy(&o.stdout).contains(&format!(",\"{pid_str}\","))
+                })
+        };
+        if !alive_now() {
+            remove_pid_record(data_dir);
+            write_cli_output(json!({
+                "stopped": false,
+                "reason": "STALE_PID_REMOVED",
+                "pid": rec.pid,
+            }))?;
+            return Ok(CliOutcome::ExitOk);
+        }
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid_str, "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let mut exited = false;
+        for _ in 0..100 {
+            if !alive_now() {
                 exited = true;
                 break;
             }

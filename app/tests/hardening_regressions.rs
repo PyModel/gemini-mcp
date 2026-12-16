@@ -16,8 +16,10 @@ use axum::routing::any;
 use bytes::Bytes;
 use gemini_gateway::cli::run_cli;
 use gemini_gateway::gateway::accounts::AccountManager;
+use gemini_gateway::gateway::environment::EnvSnapshot;
+#[cfg(unix)]
 use gemini_gateway::gateway::environment::{
-    EnvFileMode, EnvSnapshot, check_no_symlink_ancestors, load_env_file_at,
+    EnvFileMode, check_no_symlink_ancestors, load_env_file_at,
 };
 use gemini_gateway::gateway::http::GatewayApp;
 use gemini_gateway::gateway::mcp::{YoutubeToolMode, handle_mcp_message};

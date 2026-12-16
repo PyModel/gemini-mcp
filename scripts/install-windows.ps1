@@ -513,25 +513,48 @@ param(
     }
 
     $target = $wslTarget.Target
-    $archive = "gemini-gateway-$Version-$target.tar.gz"
     $baseUrl = "https://github.com/$Repo/releases/download/$Version"
     $distroLabel = if ($wslTarget.Distro) { "WSL2 ($($wslTarget.Distro))" } else { 'WSL2' }
 
     $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('gemini-gateway-install-' + [System.Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
     try {
-      $archivePath = Join-Path $tmpDir $archive
-      $sumsPath = Join-Path $tmpDir 'SHA256SUMS.txt'
+      $sumsPath = Join-Path $tmpDir 'checksums.txt'
+      $sumsName = ''
+      $archive = ''
+      $extractName = ''
+      $expectedSha = $null
 
+      $distSumsLoaded = $false
+      try {
+        Invoke-WebRequest -Uri "$baseUrl/sha256.sum" -OutFile $sumsPath -UserAgent $UserAgent -UseBasicParsing
+        $distSumsLoaded = $true
+      } catch {
+        $distSumsLoaded = $false
+      }
+
+      if ($distSumsLoaded) {
+        $sumsName = 'sha256.sum'
+        $archive = "gemini-gateway-$target.tar.gz"
+        $extractName = "gemini-gateway-$target"
+        $sumsText = [System.IO.File]::ReadAllText($sumsPath)
+        $expectedSha = Get-ExpectedSha256 -SumsContent $sumsText -ArchiveName $archive
+      } else {
+        $sumsName = 'SHA256SUMS.txt'
+        $archive = "gemini-gateway-$Version-$target.tar.gz"
+        $extractName = "gemini-gateway-$Version-$target"
+        Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsPath -UserAgent $UserAgent -UseBasicParsing
+        $sumsText = [System.IO.File]::ReadAllText($sumsPath)
+        $expectedSha = Get-ExpectedSha256 -SumsContent $sumsText -ArchiveName $archive
+      }
+      if (-not $expectedSha) {
+        throw "Checksum entry for $archive was not found in $sumsName."
+      }
+
+      $archivePath = Join-Path $tmpDir $archive
       Write-Host "Downloading $archive from $Repo ($Version) on Windows..." -ForegroundColor Cyan
       Invoke-WebRequest -Uri "$baseUrl/$archive" -OutFile $archivePath -UserAgent $UserAgent -UseBasicParsing
-      Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsPath -UserAgent $UserAgent -UseBasicParsing
 
-      $sumsText = [System.IO.File]::ReadAllText($sumsPath)
-      $expectedSha = Get-ExpectedSha256 -SumsContent $sumsText -ArchiveName $archive
-      if (-not $expectedSha) {
-        throw "Checksum entry for $archive was not found in SHA256SUMS.txt."
-      }
       $actualSha = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
       if ($actualSha -ne $expectedSha) {
         throw "SHA-256 verification failed for $archive (expected $expectedSha, actual $actualSha)."
@@ -542,7 +565,7 @@ param(
       $wslPrefixArgs = if ($wslTarget.Distro) { @('-d', $wslTarget.Distro) } else { @() }
 
       if ($wslTarget.TarOk) {
-        $relBin = "gemini-gateway-$Version-$target/gemini-gateway"
+        $relBin = "$extractName/gemini-gateway"
         $installSh = 'tmp=$(mktemp -d "${TMPDIR:-/tmp}/gemini-gateway-install.XXXXXXXX"); ' +
           'trap ''rm -rf "$tmp"'' EXIT INT TERM; ' +
           'tar -xzf - -C "$tmp"; ' +
@@ -564,7 +587,7 @@ param(
         if ($tarRes.ExitCode -ne 0) {
           throw "Windows tar.exe failed to extract $archive (exit $($tarRes.ExitCode)): $($tarRes.Stderr)"
         }
-        $binPath = Join-Path (Join-Path $extractDir "gemini-gateway-$Version-$target") 'gemini-gateway'
+        $binPath = Join-Path (Join-Path $extractDir $extractName) 'gemini-gateway'
         if (-not (Test-Path -LiteralPath $binPath)) {
           throw "Extracted archive did not contain expected binary: $binPath"
         }

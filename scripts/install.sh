@@ -1,7 +1,8 @@
 #!/usr/bin/env sh
 # Gemini-mcp installer for macOS (Apple Silicon / Intel) and Linux (x86_64 / ARM64).
 # Downloads the matching prebuilt release archive, verifies its SHA-256 digest against
-# SHA256SUMS.txt, and installs `gemini-gateway` into ~/.local/bin (or --dir DIR).
+# sha256.sum (cargo-dist v0.2.0+) or SHA256SUMS.txt (v0.1.0), and installs
+# `gemini-gateway` into ~/.local/bin (or --dir DIR).
 set -eu
 
 REPO="${GEMINI_GATEWAY_REPO:-PyModel/gemini-mcp}"
@@ -227,20 +228,24 @@ PY
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
+IS_MUSL=0
+FALLBACK_TARGET=""
 
 case "$OS" in
   Darwin)
+    case "$ARCH" in
+      arm64|aarch64) NATIVE_MAC_TARGET="aarch64-apple-darwin" ;;
+      x86_64)        NATIVE_MAC_TARGET="x86_64-apple-darwin" ;;
+      *)
+        echo "error: unsupported macOS architecture: $ARCH" >&2
+        exit 1
+        ;;
+    esac
     if [ "$UNIVERSAL" -eq 1 ]; then
       TARGET="universal-apple-darwin"
+      FALLBACK_TARGET="$NATIVE_MAC_TARGET"
     else
-      case "$ARCH" in
-        arm64|aarch64) TARGET="aarch64-apple-darwin" ;;
-        x86_64)        TARGET="x86_64-apple-darwin" ;;
-        *)
-          echo "error: unsupported macOS architecture: $ARCH" >&2
-          exit 1
-          ;;
-      esac
+      TARGET="$NATIVE_MAC_TARGET"
     fi
     ;;
   Linux)
@@ -251,13 +256,25 @@ case "$OS" in
       && ! (command -v getconf >/dev/null 2>&1 && getconf GNU_LIBC_VERSION >/dev/null 2>&1) \
       && command -v ldd >/dev/null 2>&1 \
       && ldd --version 2>&1 | grep -qi 'musl'; then
-      echo "error: prebuilt Linux binaries require glibc (for example Ubuntu or Debian); detected musl libc." >&2
-      echo "On Windows WSL2, target a glibc Linux distro (for example: wsl -d Ubuntu) instead of docker-desktop, or build from source." >&2
-      exit 1
+      IS_MUSL=1
     fi
     case "$ARCH" in
-      x86_64|amd64)  TARGET="x86_64-unknown-linux-gnu" ;;
-      aarch64|arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+      x86_64|amd64)
+        if [ "$IS_MUSL" -eq 1 ]; then
+          TARGET="x86_64-unknown-linux-musl"
+        else
+          TARGET="x86_64-unknown-linux-gnu"
+          FALLBACK_TARGET="x86_64-unknown-linux-musl"
+        fi
+        ;;
+      aarch64|arm64)
+        if [ "$IS_MUSL" -eq 1 ]; then
+          TARGET="aarch64-unknown-linux-musl"
+        else
+          TARGET="aarch64-unknown-linux-gnu"
+          FALLBACK_TARGET="aarch64-unknown-linux-musl"
+        fi
+        ;;
       *)
         echo "error: unsupported Linux architecture: $ARCH" >&2
         exit 1
@@ -293,7 +310,6 @@ if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-
   exit 1
 fi
 
-ARCHIVE="gemini-gateway-${VERSION}-${TARGET}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gemini-gateway-install.XXXXXXXX")"
@@ -302,15 +318,48 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "Downloading ${ARCHIVE} from ${REPO} (${VERSION}) via ${DOWNLOADER}..."
-fetch_file "${BASE_URL}/${ARCHIVE}" "${TMP_DIR}/${ARCHIVE}"
-fetch_file "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"
+lookup_sha256() {
+  sums_file="$1"
+  archive_name="$2"
+  awk -v file="$archive_name" '{ f = $2; sub(/^\*/, "", f); if (f == file) { print tolower($1); exit } }' "$sums_file"
+}
 
-EXPECTED_SHA="$(awk -v file="$ARCHIVE" '{ f = $2; sub(/^\*/, "", f); if (f == file) { print tolower($1); exit } }' "${TMP_DIR}/SHA256SUMS.txt")"
+SUMS_FILE="${TMP_DIR}/checksums.txt"
+SUMS_NAME=""
+ARCHIVE=""
+EXTRACT_DIR=""
+EXPECTED_SHA=""
+
+if fetch_file "${BASE_URL}/sha256.sum" "$SUMS_FILE" 2>/dev/null; then
+  SUMS_NAME="sha256.sum"
+  ARCHIVE="gemini-gateway-${TARGET}.tar.gz"
+  EXTRACT_DIR="gemini-gateway-${TARGET}"
+  EXPECTED_SHA="$(lookup_sha256 "$SUMS_FILE" "$ARCHIVE")"
+  if [ -z "$EXPECTED_SHA" ] && [ -n "$FALLBACK_TARGET" ]; then
+    ARCHIVE="gemini-gateway-${FALLBACK_TARGET}.tar.gz"
+    EXTRACT_DIR="gemini-gateway-${FALLBACK_TARGET}"
+    EXPECTED_SHA="$(lookup_sha256 "$SUMS_FILE" "$ARCHIVE")"
+  fi
+else
+  if [ "$IS_MUSL" -eq 1 ]; then
+    echo "error: prebuilt Linux binaries for ${VERSION} require glibc (for example Ubuntu or Debian); detected musl libc." >&2
+    echo "Use a newer release with static musl builds (v0.2.0+), target a glibc WSL2 distro (for example: wsl -d Ubuntu), or build from source." >&2
+    exit 1
+  fi
+  SUMS_NAME="SHA256SUMS.txt"
+  ARCHIVE="gemini-gateway-${VERSION}-${TARGET}.tar.gz"
+  EXTRACT_DIR="gemini-gateway-${VERSION}-${TARGET}"
+  fetch_file "${BASE_URL}/SHA256SUMS.txt" "$SUMS_FILE"
+  EXPECTED_SHA="$(lookup_sha256 "$SUMS_FILE" "$ARCHIVE")"
+fi
+
 if [ -z "$EXPECTED_SHA" ]; then
-  echo "error: checksum entry for ${ARCHIVE} not found in SHA256SUMS.txt" >&2
+  echo "error: checksum entry for ${ARCHIVE} not found in ${SUMS_NAME}" >&2
   exit 1
 fi
+
+echo "Downloading ${ARCHIVE} from ${REPO} (${VERSION}) via ${DOWNLOADER}..."
+fetch_file "${BASE_URL}/${ARCHIVE}" "${TMP_DIR}/${ARCHIVE}"
 
 ACTUAL_SHA="$(compute_sha256 "${TMP_DIR}/${ARCHIVE}")"
 if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
@@ -322,7 +371,7 @@ fi
 echo "Verified SHA-256: ${ACTUAL_SHA}"
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
-BIN_SRC="${TMP_DIR}/gemini-gateway-${VERSION}-${TARGET}/gemini-gateway"
+BIN_SRC="${TMP_DIR}/${EXTRACT_DIR}/gemini-gateway"
 if [ ! -f "$BIN_SRC" ]; then
   echo "error: extracted archive did not contain expected binary ${BIN_SRC}" >&2
   exit 1

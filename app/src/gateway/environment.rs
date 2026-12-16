@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::OnceLock;
 
 use crate::gateway::error::GatewayFault;
@@ -14,6 +15,25 @@ const MAX_ENV_FILE_BYTES: u64 = 64 * 1024;
 pub enum EnvFileMode {
     Optional,
     Required,
+}
+
+/// Resolves the current user's home directory (`HOME`, falling back to `USERPROFILE` on Windows).
+#[must_use]
+pub fn user_home_dir() -> Option<String> {
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let trimmed = profile.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
 }
 
 /// Returns the current effective Unix UID (cached once, zero `unsafe`).
