@@ -151,6 +151,19 @@ button, input { font: inherit; }
 }
 .btn-icon:hover { color: var(--text); }
 .btn svg { width: 17px; height: 17px; flex-shrink: 0; }
+.gh-star-btn {
+  min-height: 38px; padding: 6px 12px; gap: 7px; border-radius: 11px;
+  font-size: 0.8125rem; font-variant-numeric: tabular-nums;
+}
+.gh-icon {
+  width: 17px; height: 17px; display: inline-block; flex-shrink: 0;
+  background-color: currentColor;
+  -webkit-mask: url('./assets/github.svg') center / contain no-repeat;
+  mask: url('./assets/github.svg') center / contain no-repeat;
+}
+.gh-star-sep { width: 1px; height: 14px; background: var(--border-strong); flex-shrink: 0; }
+.gh-star-glyph { width: 14px !important; height: 14px !important; color: var(--amber); }
+.gh-star-count { font-weight: 650; color: var(--text); }
 
 .pill {
   display: inline-flex; align-items: center; gap: 6px;
