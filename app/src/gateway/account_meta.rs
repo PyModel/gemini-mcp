@@ -1,0 +1,638 @@
+//! Live Google account metadata lookups: OIDC verified email (`userinfo`),
+//! `GetUserStatus` subscription tier (`free`/`plus`/`pro`/`ultra`/`ultra_neon`),
+//! and `GetUsageInfo` live quota windows (`Current usage`, `Weekly limit`, unit budgets).
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+use url::Url;
+
+use crate::gateway::accounts::{
+    AccountManager, clear_failure_state, persist_account_edit, require_account,
+};
+use crate::gateway::environment::EnvSnapshot;
+use crate::gateway::error::GatewayFault;
+use crate::gateway::provider::{
+    CandidateAccount, UpstreamEndpoints, resolve_access_token, send_h2_with_token_retry,
+};
+use crate::gateway::state::{StateStore, now_ms};
+use crate::gateway::telemetry::{format_unix_secs_iso, now_iso};
+use crate::wire::oauth::OAuthProfile;
+use crate::wire::robin::{
+    NATIVE_USAGE_INFO_PATH, NATIVE_USER_STATUS_PATH, build_usage_info_wire, build_user_status_wire,
+    decode_grpc_frames, decode_usage_info, decode_user_status,
+};
+
+#[derive(Debug, Clone)]
+pub struct QuotaRefreshJob {
+    pub id: String,
+    pub status: String,
+    pub started_at: u64,
+    pub finished_at: Option<u64>,
+    pub total: usize,
+    pub completed: usize,
+    pub refreshed: usize,
+    pub failed: usize,
+    pub results: Vec<Value>,
+}
+
+impl QuotaRefreshJob {
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "status": self.status,
+            "startedAt": self.started_at,
+            "finishedAt": self.finished_at,
+            "total": self.total,
+            "completed": self.completed,
+            "updated": self.refreshed,
+            "missing": 0,
+            "refreshed": self.refreshed,
+            "failed": self.failed,
+            "skipped": self.completed.saturating_sub(self.refreshed + self.failed),
+            "results": self.results,
+        })
+    }
+}
+
+/// Fetches verified Google OIDC identity with empty-refresh guard (`409 LOGIN_REQUIRED`)
+/// and one `401` token-eviction retry.
+pub async fn refresh_account_identity(
+    store_mu: &Mutex<StateStore>,
+    accounts_mu: &Mutex<AccountManager>,
+    endpoints: &UpstreamEndpoints,
+    env: &EnvSnapshot,
+    id: &str,
+) -> Result<(String, String), GatewayFault> {
+    let (candidate, profile) = load_account_candidate(store_mu, id)?;
+    let mut last_err = GatewayFault::new("GOOGLE_IDENTITY_UNAVAILABLE", 502);
+    for force_refresh in [false, true] {
+        let token = resolve_access_token(
+            accounts_mu,
+            profile.as_ref(),
+            &candidate,
+            &endpoints.token_endpoint,
+            force_refresh,
+            Duration::from_secs(15),
+            env,
+        )
+        .await?;
+        match AccountManager::fetch_google_identity(&token, env).await {
+            Ok((email, sub)) => {
+                let mut store = store_mu.lock()?;
+                let accts = accounts_mu.lock()?;
+                accts.record_identity(&mut store, id, &email, &sub)?;
+                return Ok((email, sub));
+            }
+            Err(err) => {
+                last_err = err;
+                if !force_refresh {
+                    accounts_mu.lock()?.evict_access_token(id);
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Calls live Google `GetUserStatus` to detect subscription tier (`free`/`plus`/`pro`/`ultra`/`ultra_neon`)
+/// and persists the verified snapshot into `state.json`.
+pub async fn fetch_account_subscription(
+    store_mu: &Mutex<StateStore>,
+    accounts_mu: &Mutex<AccountManager>,
+    endpoints: &UpstreamEndpoints,
+    env: &EnvSnapshot,
+    id: &str,
+) -> Result<Value, GatewayFault> {
+    let (candidate, profile) = load_account_candidate(store_mu, id)?;
+    let wire = build_user_status_wire()
+        .map_err(|_| GatewayFault::new("SUBSCRIPTION_FETCH_FAILED", 502))?;
+    let rpc_url = Url::parse(&format!(
+        "{}{}",
+        endpoints.native_origin.trim_end_matches('/'),
+        NATIVE_USER_STATUS_PATH
+    ))
+    .map_err(|_| GatewayFault::new("SUBSCRIPTION_FETCH_FAILED", 502))?;
+    let resp = send_h2_with_token_retry(
+        accounts_mu,
+        profile.as_ref(),
+        &candidate,
+        &endpoints.token_endpoint,
+        &rpc_url,
+        &wire,
+        Duration::from_secs(15),
+        env,
+    )
+    .await?;
+    let mut body = resp.body;
+    let frames = decode_grpc_frames(&mut body)
+        .map_err(|_| GatewayFault::new("SUBSCRIPTION_FETCH_FAILED", 502))?;
+    let first = frames
+        .first()
+        .ok_or_else(|| GatewayFault::new("SUBSCRIPTION_FETCH_FAILED", 502))?;
+    let decoded = decode_user_status(first)
+        .map_err(|_| GatewayFault::new("SUBSCRIPTION_FETCH_FAILED", 502))?;
+    let now = now_iso();
+    let now_epoch_ms = now_ms();
+    let sub_val = json!({
+        "source": "official",
+        "provider": "google-robin",
+        "rpc": "GetUserStatus",
+        "status": if decoded.tier == "unknown" { "missing" } else { "ok" },
+        "tier": decoded.tier,
+        "nativeTier": decoded.native_tier,
+        "nativeTierName": decoded.native_tier_name,
+        "isForced": decoded.is_forced,
+        "policy": decoded.policy,
+        "updatedAt": now,
+        "updatedAtMs": now_epoch_ms,
+    });
+    let mut store = store_mu.lock()?;
+    let accts = accounts_mu.lock()?;
+    accts.record_subscription(&mut store, id, sub_val)
+}
+
+/// Calls live Google `GetUsageInfo` to retrieve current 5-hour & weekly usage percentages,
+/// refresh window timestamps, and unit budgets, persisting the snapshot into `state.json`.
+pub async fn fetch_account_quota(
+    store_mu: &Mutex<StateStore>,
+    accounts_mu: &Mutex<AccountManager>,
+    endpoints: &UpstreamEndpoints,
+    env: &EnvSnapshot,
+    id: &str,
+) -> Result<Value, GatewayFault> {
+    let (candidate, profile) = load_account_candidate(store_mu, id)?;
+    let wire = build_usage_info_wire().map_err(|_| GatewayFault::new("QUOTA_FETCH_FAILED", 502))?;
+    let rpc_url = Url::parse(&format!(
+        "{}{}",
+        endpoints.native_origin.trim_end_matches('/'),
+        NATIVE_USAGE_INFO_PATH
+    ))
+    .map_err(|_| GatewayFault::new("QUOTA_FETCH_FAILED", 502))?;
+    let resp = send_h2_with_token_retry(
+        accounts_mu,
+        profile.as_ref(),
+        &candidate,
+        &endpoints.token_endpoint,
+        &rpc_url,
+        &wire,
+        Duration::from_secs(15),
+        env,
+    )
+    .await?;
+    let mut body = resp.body;
+    let frames =
+        decode_grpc_frames(&mut body).map_err(|_| GatewayFault::new("QUOTA_FETCH_FAILED", 502))?;
+    let first = frames
+        .first()
+        .ok_or_else(|| GatewayFault::new("QUOTA_FETCH_FAILED", 502))?;
+    let decoded =
+        decode_usage_info(first).map_err(|_| GatewayFault::new("QUOTA_FETCH_FAILED", 502))?;
+    let now = now_iso();
+    let usage_rows: Vec<Value> = decoded
+        .rows
+        .iter()
+        .map(|row| {
+            let ts = row.window_refresh_secs.map(format_unix_secs_iso);
+            json!({
+                "label": row.label,
+                "percentMeaning": "used",
+                "providerPercent": row.used_percent,
+                "timestampMeaning": "window_refresh",
+                "providerTimestamp": ts,
+                "observedAt": now,
+            })
+        })
+        .collect();
+    let budgets: Vec<Value> = decoded
+        .rows
+        .iter()
+        .filter(|r| r.remaining.is_some() || r.max_units.is_some())
+        .map(|row| {
+            let rem_pct = (100.0 - row.used_percent).clamp(0.0, 100.0);
+            json!({
+                "available": row.remaining,
+                "max": row.max_units,
+                "remainingPercent": (rem_pct * 10.0).round() / 10.0,
+            })
+        })
+        .collect();
+    let primary_remaining = decoded
+        .rows
+        .first()
+        .map(|r| ((100.0 - r.used_percent).clamp(0.0, 100.0) * 10.0).round() / 10.0);
+    let quota_val = json!({
+        "source": "official",
+        "provider": "google-robin",
+        "status": "ok",
+        "remainingPercent": primary_remaining,
+        "updatedAt": now,
+        "usageUpdatedAt": now,
+        "lastAttemptAt": now,
+        "usageRows": usage_rows,
+        "budgets": budgets,
+        "refills": [],
+    });
+    let mut store = store_mu.lock()?;
+    let accts = accounts_mu.lock()?;
+    // GetUsageInfo.user_tier is untrusted (reports TIER1 even for Free accounts);
+    // only GetUserStatus may populate official subscription tier.
+    accts.record_quota(&mut store, id, quota_val)
+}
+
+/// Calls live Google `GetTermsOfServiceVersion` + `AcceptTermsOfService` for `id`,
+/// retrying once on `TOS_AUTH_REJECTED` (401/403) with a forced OAuth refresh, and persists
+/// either the accepted receipt or structured `terms` error + `termsEvidence`.
+pub async fn accept_account_terms_live(
+    store_mu: &Mutex<StateStore>,
+    accounts_mu: &Mutex<AccountManager>,
+    endpoints: &UpstreamEndpoints,
+    env: &EnvSnapshot,
+    id: &str,
+) -> Result<Value, GatewayFault> {
+    let (candidate, profile) = load_account_candidate(store_mu, id)?;
+    let overall_deadline =
+        std::time::Instant::now() + crate::wire::terms::DEFAULT_TERMS_OVERALL_TIMEOUT;
+    let mut last_err: Option<GatewayFault> = None;
+    let mut attempted_rpc = false;
+    for force_refresh in [false, true] {
+        let now = std::time::Instant::now();
+        if now >= overall_deadline {
+            last_err = Some(GatewayFault::new("TOS_TIMEOUT", 504));
+            break;
+        }
+        let budget = overall_deadline - now;
+        let token = match resolve_access_token(
+            accounts_mu,
+            profile.as_ref(),
+            &candidate,
+            &endpoints.token_endpoint,
+            force_refresh,
+            budget,
+            env,
+        )
+        .await
+        {
+            Ok(tok) => tok,
+            Err(err) => {
+                if err.code == "OAUTH_TOKEN_REVOKED"
+                    && let (Ok(mut st), Ok(mut accts)) = (store_mu.lock(), accounts_mu.lock())
+                {
+                    accts.mark_account_auth_error(&mut st, id, "OAUTH_TOKEN_REVOKED");
+                }
+                let mapped = if err.code == "NATIVE_TURN_TIMEOUT" {
+                    GatewayFault::new("TOS_TIMEOUT", 504)
+                } else {
+                    err
+                };
+                last_err = Some(mapped);
+                break;
+            }
+        };
+        let rem = overall_deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            last_err = Some(GatewayFault::new("TOS_TIMEOUT", 504));
+            break;
+        }
+        attempted_rpc = true;
+        match crate::wire::terms::accept_google_main_terms(
+            &endpoints.native_origin,
+            &token,
+            "en",
+            rem,
+            env,
+        )
+        .await
+        {
+            Ok(accepted) => {
+                let terms_val = accepted.to_state_json();
+                let mut store = store_mu.lock()?;
+                let accts = accounts_mu.lock()?;
+                return accts.record_terms_result(&mut store, id, terms_val);
+            }
+            Err(err) => {
+                if err.code == "TOS_AUTH_REJECTED" && !force_refresh {
+                    accounts_mu.lock()?.evict_access_token(&candidate.id);
+                    continue;
+                }
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    let err = last_err.unwrap_or_else(|| GatewayFault::new("TOS_COMPLETION_FAILED", 502));
+    if !attempted_rpc {
+        return Err(err);
+    }
+    let safe_code = crate::wire::terms::terms_failure_code(&err.code);
+    let evidence = err.terms_evidence().cloned();
+    if let (Ok(mut store), Ok(accts)) = (store_mu.lock(), accounts_mu.lock()) {
+        let _ = accts.record_terms_error(&mut store, id, safe_code, evidence.as_ref());
+    }
+    let mut out = GatewayFault::new(safe_code, err.http_status());
+    if let Some(ev) = evidence {
+        out = out.with_terms_evidence(ev);
+    }
+    Err(out)
+}
+
+/// Refreshes live Google quota + subscription (and missing email) across all eligible accounts.
+pub async fn refresh_all_accounts_metadata(
+    store_mu: &Mutex<StateStore>,
+    accounts_mu: &Mutex<AccountManager>,
+    endpoints: &UpstreamEndpoints,
+    env: &EnvSnapshot,
+) -> (usize, usize, Vec<Value>) {
+    let items: Vec<(String, bool)> = {
+        let store = match store_mu.lock() {
+            Ok(store) => store,
+            Err(err) => {
+                let fault = GatewayFault::from(err);
+                let failure = json!({"status": "failed", "reason": fault.code, "code": fault.code});
+                return (0, 1, vec![failure]);
+            }
+        };
+        store
+            .data
+            .accounts
+            .iter()
+            .filter_map(|acc| {
+                let id = acc.get("id").and_then(Value::as_str)?;
+                let enabled = acc.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let has_rt = acc
+                    .get("refreshToken")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                if !enabled || !has_rt {
+                    return None;
+                }
+                let missing_email = acc
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty);
+                Some((id.to_string(), missing_email))
+            })
+            .collect()
+    };
+    let mut refreshed = 0usize;
+    let mut failed = 0usize;
+    let mut results = Vec::new();
+    for (id, missing_email) in items {
+        let refreshed_email = if missing_email && endpoints.token_endpoint.starts_with("https://") {
+            refresh_account_identity(store_mu, accounts_mu, endpoints, env, &id)
+                .await
+                .ok()
+                .map(|(email, _)| email)
+        } else {
+            None
+        };
+        let refreshed_sub = fetch_account_subscription(store_mu, accounts_mu, endpoints, env, &id)
+            .await
+            .ok();
+        match fetch_account_quota(store_mu, accounts_mu, endpoints, env, &id).await {
+            Ok(quota) => {
+                refreshed += 1;
+                results.push(json!({
+                    "accountId": id,
+                    "status": "updated",
+                    "quota": quota,
+                    "subscription": refreshed_sub,
+                    "email": refreshed_email,
+                }));
+            }
+            Err(err) => {
+                failed += 1;
+                results.push(json!({
+                    "accountId": id,
+                    "status": "failed",
+                    "reason": err.code,
+                    "code": err.code,
+                }));
+            }
+        }
+    }
+    (refreshed, failed, results)
+}
+
+fn load_account_candidate(
+    store_mu: &Mutex<StateStore>,
+    id: &str,
+) -> Result<(CandidateAccount, Option<OAuthProfile>), GatewayFault> {
+    let store = store_mu.lock()?;
+    let acc = store
+        .data
+        .accounts
+        .iter()
+        .find(|a| a.get("id").and_then(Value::as_str) == Some(id))
+        .ok_or_else(|| GatewayFault::new("ACCOUNT_NOT_FOUND", 404))?;
+    let rt = acc
+        .get("refreshToken")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let direct = acc
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if rt.is_empty() && direct.is_none() {
+        return Err(GatewayFault::new("LOGIN_REQUIRED", 409));
+    }
+    let prof = AccountManager::profile_from_store(&store).ok();
+    Ok((
+        CandidateAccount {
+            id: id.to_string(),
+            refresh_token: rt,
+            direct_access_token: direct,
+            priority: 0,
+            cooldown_until: 0,
+        },
+        prof,
+    ))
+}
+
+impl AccountManager {
+    /// Persists bounded cooldown / failure metadata on transient quota, upstream, or auth faults (`G-05`).
+    pub fn record_account_failure(
+        &self,
+        store: &mut StateStore,
+        id: &str,
+        fault: &GatewayFault,
+    ) -> Result<(), GatewayFault> {
+        let is_quota = matches!(
+            fault.code.as_str(),
+            "NATIVE_QUOTA_EXHAUSTED" | "NATIVE_QUOTA_INSUFFICIENT"
+        );
+        let is_auth = fault.code == "NATIVE_PERMISSION_OR_AUTH";
+        let is_terms = fault.code == "NATIVE_TERMS_REQUIRED";
+        let is_transient = fault.code == "NATIVE_UPSTREAM_UNAVAILABLE";
+        if !is_quota && !is_auth && !is_terms && !is_transient {
+            return Ok(());
+        }
+        let now = now_ms();
+        persist_account_edit(store, id, |acc| {
+            let prev_fails = acc.get("failCount").and_then(Value::as_u64).unwrap_or(0);
+            let next_fails = prev_fails.saturating_add(1);
+            acc.insert("failCount".into(), Value::from(next_fails));
+            let err_msg = fault.to_string();
+            let mut last_err = json!({
+                "code": fault.code,
+                "status": fault.http_status(),
+                "at": now_iso(),
+            });
+            if is_terms {
+                let evidence = json!({
+                    "operation": "accept",
+                    "upstreamHttpStatus": 200,
+                    "grpcStatus": 9,
+                    "upstreamMessage": err_msg,
+                });
+                if let Some(obj) = last_err.as_object_mut() {
+                    obj.insert("nativeEvidence".into(), evidence.clone());
+                }
+                acc.insert(
+                    "terms".into(),
+                    json!({
+                        "status": "error",
+                        "accepted": false,
+                        "message": err_msg,
+                        "evidence": evidence,
+                        "updatedAt": now_iso(),
+                    }),
+                );
+            }
+            acc.insert("lastError".into(), last_err);
+            if is_auth {
+                acc.insert("status".into(), Value::String("auth_error".into()));
+                acc.remove("cooldownUntil");
+            } else if is_terms {
+                acc.insert(
+                    "cooldownUntil".into(),
+                    Value::from(now.saturating_add(300_000)),
+                );
+            } else {
+                let shift = u32::try_from(prev_fails.min(4)).unwrap_or(4);
+                let base_ms: u64 = if is_quota { 15_000 } else { 10_000 };
+                let cap_ms: u64 = if is_quota { 300_000 } else { 60_000 };
+                let wait_ms = base_ms.saturating_mul(1u64 << shift).min(cap_ms);
+                acc.insert(
+                    "cooldownUntil".into(),
+                    Value::from(now.saturating_add(wait_ms)),
+                );
+            }
+            acc.insert("updatedAt".into(), Value::from(now));
+        })?;
+        Ok(())
+    }
+
+    /// Clears cooldown and failure counters after a successful upstream turn (no-op write if clean, `G-05`).
+    pub fn record_account_success(
+        &self,
+        store: &mut StateStore,
+        id: &str,
+    ) -> Result<(), GatewayFault> {
+        let needs_clear = store
+            .data
+            .accounts
+            .iter()
+            .find(|a| a.get("id").and_then(Value::as_str) == Some(id))
+            .and_then(Value::as_object)
+            .is_some_and(|acc| {
+                acc.contains_key("cooldownUntil")
+                    || acc.get("failCount").and_then(Value::as_u64).unwrap_or(0) > 0
+                    || acc.contains_key("lastError")
+                    || acc
+                        .get("terms")
+                        .and_then(|t| t.get("status"))
+                        .and_then(Value::as_str)
+                        == Some("error")
+            });
+        if needs_clear {
+            persist_account_edit(store, id, |acc| {
+                clear_failure_state(acc);
+                if acc
+                    .get("terms")
+                    .and_then(|t| t.get("status"))
+                    .and_then(Value::as_str)
+                    == Some("error")
+                {
+                    acc.insert(
+                        "terms".into(),
+                        json!({
+                            "status": "accepted",
+                            "accepted": true,
+                            "confirmedAt": now_ms(),
+                            "source": "upstream_verified",
+                        }),
+                    );
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Explicitly clears cooldown state for an operator-selected account (`G-05`).
+    pub fn clear_account_cooldown(
+        &self,
+        store: &mut StateStore,
+        id: &str,
+    ) -> Result<(), GatewayFault> {
+        require_account(persist_account_edit(store, id, clear_failure_state)?)
+    }
+
+    pub fn mark_model_verified(
+        &self,
+        store: &mut StateStore,
+        account_id: &str,
+        model: &str,
+    ) -> Result<(), GatewayFault> {
+        persist_account_edit(store, account_id, |acc| {
+            let states = acc
+                .entry("modelStates")
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(ms) = states.as_object_mut() {
+                ms.insert(
+                    model.to_string(),
+                    json!({ "state": "verified", "checkedAt": now_ms() }),
+                );
+            }
+        })?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gateway::state::{OpenMode, random_hex};
+
+    #[tokio::test]
+    async fn poisoned_store_reports_failed_refresh_without_reading_accounts() {
+        let directory = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(random_hex(16));
+        let store = Mutex::new(StateStore::open(&directory, None, OpenMode::OpenExisting).unwrap());
+        let poisoned = std::panic::catch_unwind(|| {
+            let _guard = store.lock().unwrap();
+            panic!("simulate an interrupted state update");
+        });
+        assert!(poisoned.is_err() && store.is_poisoned());
+
+        let (updated, failed, results) = refresh_all_accounts_metadata(
+            &store,
+            &Mutex::new(AccountManager::default()),
+            &UpstreamEndpoints::default(),
+            &EnvSnapshot::default(),
+        )
+        .await;
+
+        assert_eq!((updated, failed), (0, 1));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["status"], "failed");
+        assert_eq!(results[0]["code"], "INTERNAL_ERROR");
+        assert!(store.is_poisoned());
+    }
+}

@@ -1,0 +1,367 @@
+//! Operator-owned `.env` loader and `GATEWAY_*` environment variable parsers.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use crate::gateway::error::GatewayFault;
+
+const MAX_ENV_FILE_BYTES: u64 = 64 * 1024;
+
+/// Whether a `.env` file path must exist on disk when loading local configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvFileMode {
+    Optional,
+    Required,
+}
+
+/// Returns the current effective Unix UID (cached once, zero `unsafe`).
+/// Reads `/proc/self/status` directly on Linux (no external binary required in minimal containers)
+/// and falls back to `/usr/bin/id -u` on macOS / other Unix systems.
+#[cfg(unix)]
+pub fn current_euid() -> Option<u32> {
+    static EUID: OnceLock<Option<u32>> = OnceLock::new();
+    *EUID.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        if let Ok(status) = fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Uid:")
+                    && let Some(euid) = rest.split_whitespace().nth(1)
+                    && let Ok(parsed) = euid.parse::<u32>()
+                {
+                    return Some(parsed);
+                }
+            }
+        }
+        let out = std::process::Command::new("/usr/bin/id")
+            .arg("-u")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8(out.stdout)
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()
+    })
+}
+
+/// Environment lookup combining process environment (highest precedence) with `.env` overrides.
+#[derive(Debug, Clone, Default)]
+pub struct EnvSnapshot {
+    dotenv: BTreeMap<String, String>,
+}
+
+impl EnvSnapshot {
+    /// Builds an isolated `EnvSnapshot` from explicit key/value overrides (primarily for testing).
+    #[must_use]
+    pub fn from_pairs<I, K, V>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let mut dotenv = BTreeMap::new();
+        for (k, v) in pairs {
+            dotenv.insert(k.into(), v.into());
+        }
+        Self { dotenv }
+    }
+
+    /// Returns process env value if present (even empty), otherwise `.env` value.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<String> {
+        if let Ok(val) = std::env::var(key) {
+            return Some(val);
+        }
+        self.dotenv.get(key).cloned()
+    }
+}
+
+/// Loads an optional operator-owned `.env` file (`GATEWAY_ENV_FILE` or `./.env`),
+/// verifying no symlink ancestors, regular file, single link, owner UID, and `0600` mode.
+pub fn load_local_environment() -> Result<EnvSnapshot, GatewayFault> {
+    let env_file = std::env::var("GATEWAY_ENV_FILE").ok();
+    let mode = if env_file.as_deref().is_some_and(|s| !s.is_empty()) {
+        EnvFileMode::Required
+    } else {
+        EnvFileMode::Optional
+    };
+    let path = match env_file.filter(|s| !s.is_empty()) {
+        Some(p) => resolve_abs(Path::new(&p), "UNSAFE_ENV_FILE")?,
+        None => resolve_abs(Path::new(".env"), "UNSAFE_ENV_FILE")?,
+    };
+    load_env_file_at(&path, mode)
+}
+
+pub fn load_env_file_at(path: &Path, mode: EnvFileMode) -> Result<EnvSnapshot, GatewayFault> {
+    let abs = resolve_abs(path, "UNSAFE_ENV_FILE")?;
+    let clean = strip_trailing_and_cur(&abs);
+    let meta = match fs::symlink_metadata(&clean) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if mode == EnvFileMode::Required {
+                if let Some(parent) = clean.parent() {
+                    check_no_symlink_ancestors(parent, "UNSAFE_ENV_FILE")?;
+                }
+                return Err(GatewayFault::new("ENV_FILE_NOT_FOUND", 503));
+            }
+            return Ok(EnvSnapshot::default());
+        }
+        Err(_) => return Err(GatewayFault::new("UNSAFE_ENV_FILE", 503)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(GatewayFault::new("UNSAFE_ENV_FILE", 503));
+    }
+    if let Some(parent) = clean.parent() {
+        check_no_symlink_ancestors(parent, "UNSAFE_ENV_FILE")?;
+    }
+    if !meta.is_file() || meta.len() > MAX_ENV_FILE_BYTES {
+        return Err(GatewayFault::new("UNSAFE_ENV_FILE", 503));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 || (meta.mode() & 0o077) != 0 {
+            return Err(GatewayFault::new("UNSAFE_ENV_FILE", 503));
+        }
+        let Some(uid) = current_euid() else {
+            return Err(GatewayFault::new("UNSAFE_ENV_FILE", 503));
+        };
+        if meta.uid() != uid {
+            return Err(GatewayFault::new("UNSAFE_ENV_FILE", 503));
+        }
+    }
+    let text =
+        fs::read_to_string(&clean).map_err(|_| GatewayFault::new("INVALID_ENV_FILE", 503))?;
+    let pairs = parse_dotenv(&text)?;
+    let mut dotenv = BTreeMap::new();
+    for (k, v) in pairs {
+        dotenv.insert(k, v);
+    }
+    Ok(EnvSnapshot { dotenv })
+}
+
+/// Parses `.env` content matching Node `process.loadEnvFile` (preserving `#` in values).
+pub fn parse_dotenv(text: &str) -> Result<Vec<(String, String)>, GatewayFault> {
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+        let Some((k, raw_v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(GatewayFault::new("INVALID_ENV_FILE", 503));
+        }
+        let val = raw_v.trim();
+        let unquoted = ['"', '\'']
+            .into_iter()
+            .find_map(|q| val.strip_prefix(q)?.strip_suffix(q))
+            .unwrap_or(val);
+        out.push((key.to_string(), unquoted.to_string()));
+    }
+    Ok(out)
+}
+
+/// Resolves `dir` against `cwd`, strips trailing separators and `.` components, and checks
+/// every lexical prefix (including dangling symlinks and paths before `..`) via `symlink_metadata`
+/// (`A-001`). Returns the normalized absolute path.
+pub fn check_no_symlink_ancestors(dir: &Path, code: &str) -> Result<PathBuf, GatewayFault> {
+    use std::path::Component;
+
+    let abs = resolve_abs(dir, code)?;
+    let mut cur = PathBuf::new();
+    let mut missing = false;
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if missing || !cur.pop() {
+                    return Err(GatewayFault::new(code, 503));
+                }
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if missing {
+                    continue;
+                }
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(GatewayFault::new(code, 503));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        missing = true;
+                    }
+                    Err(_) => return Err(GatewayFault::new(code, 503)),
+                }
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn resolve_abs(path: &Path, code: &str) -> Result<PathBuf, GatewayFault> {
+    if path.as_os_str().is_empty() {
+        return Err(GatewayFault::new(code, 503));
+    }
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .map_err(|_| GatewayFault::new(code, 503))
+    }
+}
+
+fn strip_trailing_and_cur(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        if !matches!(comp, std::path::Component::CurDir) {
+            out.push(comp.as_os_str());
+        }
+    }
+    out
+}
+
+pub fn parse_bool_env(raw: Option<&str>, code: &str) -> Result<Option<bool>, GatewayFault> {
+    match raw {
+        None | Some("") => Ok(None),
+        Some("1") => Ok(Some(true)),
+        Some("0") => Ok(Some(false)),
+        _ => Err(GatewayFault::bad_request(code)),
+    }
+}
+
+pub fn parse_strict_01_env(raw: Option<&str>, code: &str) -> Result<bool, GatewayFault> {
+    match raw {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        _ => Err(GatewayFault::bad_request(code)),
+    }
+}
+
+fn parse_strict_int(raw: Option<&str>, code: &str) -> Result<Option<u64>, GatewayFault> {
+    let Some(s) = raw.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(GatewayFault::bad_request(code));
+    }
+    s.parse::<u64>()
+        .map(Some)
+        .map_err(|_| GatewayFault::bad_request(code))
+}
+
+pub fn parse_queue_wait_ms_env(raw: Option<&str>) -> Result<Option<u64>, GatewayFault> {
+    let Some(n) = parse_strict_int(raw, "INVALID_QUEUE_WAIT_MS")? else {
+        return Ok(None);
+    };
+    if n != 0 && !(100..=90_000).contains(&n) {
+        return Err(GatewayFault::bad_request("INVALID_QUEUE_WAIT_MS"));
+    }
+    Ok(Some(n))
+}
+
+pub fn parse_queue_max_pending_env(raw: Option<&str>) -> Result<Option<u64>, GatewayFault> {
+    let Some(n) = parse_strict_int(raw, "INVALID_QUEUE_MAX_PENDING")? else {
+        return Ok(None);
+    };
+    if !(1..=32).contains(&n) {
+        return Err(GatewayFault::bad_request("INVALID_QUEUE_MAX_PENDING"));
+    }
+    Ok(Some(n))
+}
+
+pub fn parse_downgrade_backoff_retries_env(raw: Option<&str>) -> Result<Option<u64>, GatewayFault> {
+    let Some(n) = parse_strict_int(raw, "INVALID_DOWNGRADE_BACKOFF_RETRIES")? else {
+        return Ok(None);
+    };
+    if n > 2 {
+        return Err(GatewayFault::bad_request(
+            "INVALID_DOWNGRADE_BACKOFF_RETRIES",
+        ));
+    }
+    Ok(Some(n))
+}
+
+/// Parses the `GATEWAY_ROUTING_ACCOUNT_IDS` JSON array allowlist.
+pub fn parse_routing_account_ids(
+    raw: Option<&str>,
+) -> Result<Option<BTreeSet<String>>, GatewayFault> {
+    const MAX_RAW_BYTES: usize = 16 * 1024;
+    const MAX_IDS: usize = 128;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.len() > MAX_RAW_BYTES {
+        return Err(GatewayFault::bad_request("INVALID_ROUTING_ACCOUNT_IDS"));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(GatewayFault::bad_request("INVALID_ROUTING_ACCOUNT_IDS"));
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|_| GatewayFault::bad_request("INVALID_ROUTING_ACCOUNT_IDS"))?;
+    let Some(arr) = parsed.as_array() else {
+        return Err(GatewayFault::bad_request("INVALID_ROUTING_ACCOUNT_IDS"));
+    };
+    if arr.len() > MAX_IDS {
+        return Err(GatewayFault::bad_request("INVALID_ROUTING_ACCOUNT_IDS"));
+    }
+    let mut set = BTreeSet::new();
+    for item in arr {
+        let Some(id) = item.as_str().filter(|s| {
+            (1..=128).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        }) else {
+            return Err(GatewayFault::bad_request("INVALID_ROUTING_ACCOUNT_IDS"));
+        };
+        if !set.insert(id.to_string()) {
+            return Err(GatewayFault::bad_request("INVALID_ROUTING_ACCOUNT_IDS"));
+        }
+    }
+    Ok(Some(set))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_gateway_env_controls_and_preserves_hash_in_values() {
+        let pairs = parse_dotenv("GATEWAY_ADMIN_PASSWORD=abc#123456789\n# comment\n").unwrap();
+        assert_eq!(
+            pairs,
+            vec![("GATEWAY_ADMIN_PASSWORD".into(), "abc#123456789".into())]
+        );
+        let quoted = parse_dotenv("A=\"é x\"\nB='q'\nC=\"\nD=\"'\nE=''\n").unwrap();
+        let values: Vec<&str> = quoted.iter().map(|(_, v)| v.as_str()).collect();
+        assert_eq!(values, ["é x", "q", "\"", "\"'", ""]);
+        assert!(!parse_strict_01_env(None, "ERR").unwrap());
+        assert!(!parse_strict_01_env(Some("0"), "ERR").unwrap());
+        assert_eq!(parse_bool_env(Some("1"), "ERR").unwrap(), Some(true));
+        assert_eq!(parse_bool_env(Some("0"), "ERR").unwrap(), Some(false));
+        assert_eq!(parse_bool_env(Some(""), "ERR").unwrap(), None);
+        assert!(parse_bool_env(Some("yes"), "ERR").is_err());
+        assert!(parse_strict_01_env(Some("invalid"), "ERR").is_err());
+        assert_eq!(parse_queue_wait_ms_env(Some("500")).unwrap(), Some(500));
+        assert!(parse_queue_wait_ms_env(Some("50")).is_err());
+        assert_eq!(
+            parse_routing_account_ids(Some("[]")).unwrap(),
+            Some(BTreeSet::new())
+        );
+    }
+}
