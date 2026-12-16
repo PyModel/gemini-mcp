@@ -1,0 +1,121 @@
+name: Homebrew Tap
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.2.0; defaults to latest release)"
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: homebrew-tap
+  cancel-in-progress: false
+
+jobs:
+  publish-homebrew:
+    name: Update PyModel/homebrew-tap
+    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease) }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check release bot credentials
+        env:
+          CLIENT_ID: ${{ vars.RELEASE_BOT_CLIENT_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+        run: |
+          if [[ -z "$CLIENT_ID" || -z "$PRIVATE_KEY" ]]; then
+            echo "::error::RELEASE_BOT_CLIENT_ID and RELEASE_BOT_PRIVATE_KEY must be available to publish PyModel/homebrew-tap."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: repo
+
+      - name: Resolve release tag
+        id: resolve_tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ -n "$INPUT_TAG" ]]; then
+              TAG="$INPUT_TAG"
+            else
+              TAG="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+            fi
+          else
+            TAG="$EVENT_TAG"
+          fi
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?)$ ]]; then
+            echo "::error::Invalid release tag: ${TAG}"
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+
+      - name: Download release sha256.sum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve_tag.outputs.tag }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-sums"
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "sha256.sum" \
+            --dir "$RUNNER_TEMP/release-sums" \
+            --clobber
+
+      - name: Mint pymodel-release-bot token for homebrew-tap
+        id: tap_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          owner: PyModel
+          repositories: homebrew-tap
+          permission-contents: write
+
+      - name: Checkout PyModel/homebrew-tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: PyModel/homebrew-tap
+          token: ${{ steps.tap_token.outputs.token }}
+          path: homebrew-tap
+
+      - name: Update and validate Formula/gemini-gateway.rb
+        env:
+          TAG: ${{ steps.resolve_tag.outputs.tag }}
+        run: |
+          python3 repo/scripts/update-homebrew-formula.py \
+            --tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --checksums "$RUNNER_TEMP/release-sums/sha256.sum" \
+            --output homebrew-tap/Formula/gemini-gateway.rb
+          ruby -c homebrew-tap/Formula/gemini-gateway.rb
+
+      - name: Commit and push formula update
+        env:
+          VERSION: ${{ steps.resolve_tag.outputs.version }}
+        run: |
+          cd homebrew-tap
+          if git diff --quiet -- Formula/gemini-gateway.rb; then
+            echo "Formula/gemini-gateway.rb is already up to date for ${VERSION}"
+            exit 0
+          fi
+          git config user.name "pymodel-release-bot[bot]"
+          git config user.email "pymodel-release-bot[bot]@users.noreply.github.com"
+          git add Formula/gemini-gateway.rb
+          git commit -m "gemini-gateway ${VERSION}"
+          git push origin HEAD:main

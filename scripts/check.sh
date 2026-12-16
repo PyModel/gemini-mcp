@@ -15,6 +15,7 @@ find app/src app/tests app/assets docs openai-usage-rs/src prompt-tool-schema-rs
   ' {} +
 
 python3 scripts/test-installers.py
+python3 scripts/test-homebrew-formula.py
 
 cargo fmt --all -- --check
 cargo build --workspace --locked
