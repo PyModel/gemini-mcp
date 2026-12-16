@@ -147,7 +147,7 @@
       <section id="install" class="section" data-title="Quick Install">
         <div class="section-head">
           <h2>Quick Install</h2>
-          <p>Install verified prebuilt binaries in seconds on macOS, Linux, or Windows (WSL2 / Docker), or compile directly from source.</p>
+          <p>Choose your platform. The Windows tab covers native builds, WSL2 and Docker Compose.</p>
         </div>
 
         <div class="card" style="display: grid; gap: 16px;">
@@ -206,43 +206,127 @@ docker compose up --build -d</code></pre>
           </div>
 
           <div id="install-windows" class="tab-panel" role="tabpanel" aria-labelledby="tab-windows" data-tab-group="install" hidden>
-            <div class="code-box">
-              <div class="code-head">
-                <span>Recommended · PowerShell 5.1 / 7 helper (downloads &amp; verifies on Windows; no WSL curl required)</span>
-                <button class="copy-btn" type="button" data-copy="irm https://pymodel.github.io/gemini-mcp/install.ps1 | iex">Copy</button>
-              </div>
-              <pre><code>irm https://pymodel.github.io/gemini-mcp/install.ps1 | iex</code></pre>
-            </div>
-            <div class="code-box">
-              <div class="code-head">
-                <span>Direct WSL2 one-liner (Ubuntu · supports curl or wget)</span>
-                <button class="copy-btn" type="button" data-copy='wsl -d Ubuntu -e sh -c "if command -v curl >/dev/null; then curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh; elif command -v wget >/dev/null; then wget --https-only --secure-protocol=TLSv1_2 -qO- https://pymodel.github.io/gemini-mcp/install.sh | sh; else echo Install curl or GNU wget in WSL first >&2; exit 1; fi"'>Copy</button>
-              </div>
-              <pre><code>wsl --install -d Ubuntu   # skip if Ubuntu is already installed (check with: wsl -l -q)
-wsl -d Ubuntu -e sh -c "if command -v curl >/dev/null; then curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh; elif command -v wget >/dev/null; then wget --https-only --secure-protocol=TLSv1_2 -qO- https://pymodel.github.io/gemini-mcp/install.sh | sh; else echo Install curl or GNU wget in WSL first >&2; exit 1; fi"</code></pre>
-            </div>
             <div class="notice">
-              <strong>WSL2, Docker, or native Windows?</strong>
-              <span>WSL2 gives you strict POSIX <code>0700</code>/<code>0600</code> secret modes, <code>flock</code> state locking, and Unix daemon signals, forwarding <code>localhost:47821</code> and <code>localhost:18765</code> directly to your Windows browser. The PowerShell helper skips internal container VM distros such as <code>docker-desktop</code>, verifies release SHA-256 checksums on Windows, and installs into your glibc WSL2 distro (or prepares Docker Compose). Starting with <code>v0.2.0</code>, <code>cargo-dist</code> also publishes native Windows (<code>x86_64-pc-windows-msvc</code>) builds and <code>gemini-gateway-installer.ps1</code> on GitHub Releases.</span>
+              <strong>Before you install</strong>
+              <span>Ask your OAuth client administrator for a Google client ID and secret authorized for <code>https://www.googleapis.com/auth/flexible-api</code> and a loopback callback (default <code>http://localhost:18765</code>). A Gemini API key cannot replace this client.</span>
+              <span>When the editor opens, save these lines in your private <code>.env</code> file. Replace both placeholders. Keep the values out of PowerShell, chat and Git.</span>
+              <pre><code>GATEWAY_OAUTH_CLIENT_ID=&lt;your-client-id&gt;
+GATEWAY_OAUTH_CLIENT_SECRET=&lt;your-client-secret&gt;</code></pre>
             </div>
+            <h3>1. Choose one installation path</h3>
+            <p>Use Windows PowerShell 5.1 or PowerShell 7. Run one line at a time. Stop if a command fails.</p>
+            <details class="notice" open>
+              <summary><strong>Native Windows x64 · No WSL or Docker</strong></summary>
+              <p>The v0.1.0 release has no Windows executable. Install Git, Rust with MSVC and Visual Studio Build Tools. Select <strong>Desktop development with C++</strong> and the Windows SDK.</p>
+              <div class="code-box">
+                <div class="code-head">
+                  <span>Build and open your private settings file</span>
+                  <button class="copy-btn" type="button" data-copy="git clone https://github.com/PyModel/gemini-mcp.git&#10;Set-Location gemini-mcp&#10;cargo build --release --locked --bin gemini-gateway&#10;.\target\release\gemini-gateway.exe init&#10;notepad.exe &quot;$HOME\.gemini-mcp\.env&quot;">Copy</button>
+                </div>
+                <pre><code>git clone https://github.com/PyModel/gemini-mcp.git
+Set-Location gemini-mcp
+cargo build --release --locked --bin gemini-gateway
+.\target\release\gemini-gateway.exe init
+notepad.exe "$HOME\.gemini-mcp\.env"</code></pre>
+              </div>
+              <p>Enter both OAuth settings. In Notepad, select <strong>All files</strong> and save as UTF-8 without a BOM. Check that the file is named <code>.env</code>, without a <code>.txt</code> extension. Restrict access to your Windows account.</p>
+              <div class="code-box">
+                <div class="code-head">
+                  <span>Start from the repository directory</span>
+                  <button class="copy-btn" type="button" data-copy="$env:GATEWAY_ENV_FILE = &quot;$HOME\.gemini-mcp\.env&quot;&#10;.\target\release\gemini-gateway.exe start">Copy</button>
+                </div>
+                <pre><code>$env:GATEWAY_ENV_FILE = "$HOME\.gemini-mcp\.env"
+.\target\release\gemini-gateway.exe start</code></pre>
+              </div>
+            </details>
+            <details class="notice">
+              <summary><strong>WSL2 with Ubuntu · Verified Linux binary</strong></summary>
+              <div class="code-box">
+                <div class="code-head">
+                  <span>Check for your own distribution with VERSION 2</span>
+                  <button class="copy-btn" type="button" data-copy="wsl.exe -l -v">Copy</button>
+                </div>
+                <pre><code>wsl.exe -l -v</code></pre>
+              </div>
+              <p>Avoid <code>docker-desktop</code> and generated <code>nod-…</code> distributions. If Ubuntu is missing, run this once as Administrator.</p>
+              <div class="code-box">
+                <div class="code-head">
+                  <span>Only if Ubuntu is missing</span>
+                  <button class="copy-btn" type="button" data-copy="wsl.exe --install -d Ubuntu">Copy</button>
+                </div>
+                <pre><code>wsl.exe --install -d Ubuntu</code></pre>
+              </div>
+              <p>Restart if prompted. Open Ubuntu once to create your Linux user. Check the version again. Return to normal PowerShell. Use a glibc distribution and the same Linux user throughout. Replace <code>Ubuntu</code> in every command if needed.</p>
+              <div class="code-box">
+                <div class="code-head">
+                  <span>Install in Ubuntu and open the settings file</span>
+                  <button class="copy-btn" type="button" data-copy="&amp; ([scriptblock]::Create((Invoke-RestMethod https://pymodel.github.io/gemini-mcp/install.ps1))) -Mode wsl -Distro Ubuntu&#10;wsl.exe -d Ubuntu -e sh -c &#x27;~/.local/bin/gemini-gateway init&#x27;&#10;wsl.exe -d Ubuntu -e sh -c &#x27;set -e; umask 077; touch ~/.gemini-mcp/.env; chmod 600 ~/.gemini-mcp/.env; nano ~/.gemini-mcp/.env&#x27;">Copy</button>
+                </div>
+                <pre><code>&amp; ([scriptblock]::Create((Invoke-RestMethod https://pymodel.github.io/gemini-mcp/install.ps1))) -Mode wsl -Distro Ubuntu
+wsl.exe -d Ubuntu -e sh -c '~/.local/bin/gemini-gateway init'
+wsl.exe -d Ubuntu -e sh -c 'set -e; umask 077; touch ~/.gemini-mcp/.env; chmod 600 ~/.gemini-mcp/.env; nano ~/.gemini-mcp/.env'</code></pre>
+              </div>
+              <p>Enter both OAuth settings in nano. Press Ctrl+O, Enter, then Ctrl+X.</p>
+              <div class="code-box">
+                <div class="code-head">
+                  <span>Start in the foreground</span>
+                  <button class="copy-btn" type="button" data-copy="wsl.exe -d Ubuntu -e sh -c &#x27;GATEWAY_ENV_FILE=~/.gemini-mcp/.env ~/.local/bin/gemini-gateway start&#x27;">Copy</button>
+                </div>
+                <pre><code>wsl.exe -d Ubuntu -e sh -c 'GATEWAY_ENV_FILE=~/.gemini-mcp/.env ~/.local/bin/gemini-gateway start'</code></pre>
+              </div>
+              <details>
+                <summary>Alternative to install.ps1 using curl or GNU wget</summary>
+                <p>Replace only the installer line above. Continue with the same initialization and setup commands.</p>
+                <div class="code-box">
+                  <div class="code-head">
+                    <span>Direct WSL2 one-liner (Ubuntu · supports curl or wget)</span>
+                    <button class="copy-btn" type="button" data-copy='wsl -d Ubuntu -e sh -c "if command -v curl >/dev/null; then curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh; elif command -v wget >/dev/null; then wget --https-only --secure-protocol=TLSv1_2 -qO- https://pymodel.github.io/gemini-mcp/install.sh | sh; else echo Install curl or GNU wget in WSL first >&2; exit 1; fi"'>Copy</button>
+                  </div>
+                  <pre><code>wsl -d Ubuntu -e sh -c "if command -v curl >/dev/null; then curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh; elif command -v wget >/dev/null; then wget --https-only --secure-protocol=TLSv1_2 -qO- https://pymodel.github.io/gemini-mcp/install.sh | sh; else echo Install curl or GNU wget in WSL first >&2; exit 1; fi"</code></pre>
+                </div>
+              </details>
+            </details>
+            <p>Using Docker Desktop? Follow the <a href="https://github.com/PyModel/gemini-mcp#docker-compose-windows-linux-macos">Docker Compose instructions</a>. Docker also requires an admin password.</p>
+            <h3>2. Check Windows access</h3>
+            <p>Leave the gateway window open. Run this check in a second PowerShell window.</p>
+            <div class="code-box">
+              <div class="code-head">
+                <span>Wait for status to show ok</span>
+                <button class="copy-btn" type="button" data-copy="Invoke-RestMethod http://127.0.0.1:47821/health">Copy</button>
+              </div>
+              <pre><code>Invoke-RestMethod http://127.0.0.1:47821/health</code></pre>
+            </div>
+            <h3>3. Connect your MCP client</h3>
+            <p>Open <a href="http://127.0.0.1:47821/admin/">http://127.0.0.1:47821/admin/</a>. Select <strong>+ Add account</strong>, complete Google sign-in and select <strong>Test model</strong>.</p>
+            <p>Select <strong>API keys → Create key</strong>. In your client, select <strong>Streamable HTTP</strong>. Use <code>http://127.0.0.1:47821/mcp</code> with the new gateway key as the bearer token.</p>
+            <details class="notice">
+              <summary><strong>Troubleshoot Windows setup</strong></summary>
+              <p><code>InvalidEndOfLine</code> · PowerShell 5.1 rejects <code>&amp;&amp;</code>. Run one command per line.</p>
+              <p><code>ERR_CONNECTION_REFUSED</code> · Check the first window for errors. WSL shutdown stops the gateway. Start it again in the same distribution and repeat the Windows health check.</p>
+              <p><code>OAUTH_PROFILE_REQUIRED</code> (HTTP 409) · Google sign-in has not started. Press Ctrl+C in the gateway window. Check both settings in the file named by <code>GATEWAY_ENV_FILE</code>. Run the start commands again before you add an account.</p>
+            </details>
           </div>
 
           <div id="install-source" class="tab-panel" role="tabpanel" aria-labelledby="tab-source" data-tab-group="install" hidden>
             <div class="code-box">
               <div class="code-head">
                 <span>Compile from source (Rust 1.89+, pinned toolchain 1.100.1)</span>
-                <button class="copy-btn" type="button" data-copy="git clone https://github.com/PyModel/gemini-mcp.git && cd gemini-mcp && cargo build --release --locked --bin gemini-gateway">Copy</button>
+                <button class="copy-btn" type="button" data-copy="git clone https://github.com/PyModel/gemini-mcp.git&#10;cd gemini-mcp&#10;cargo build --release --locked --bin gemini-gateway&#10;./target/release/gemini-gateway --version">Copy</button>
               </div>
               <pre><code>git clone https://github.com/PyModel/gemini-mcp.git
 cd gemini-mcp
 cargo build --release --locked --bin gemini-gateway
 ./target/release/gemini-gateway --version</code></pre>
             </div>
+            <div class="notice">
+              <strong>Native Windows x64</strong>
+              <span>Use the Windows tab for PowerShell prerequisites, OAuth configuration and startup. Set up your client profile before adding an account.</span>
+            </div>
           </div>
 
           <div class="code-box">
             <div class="code-head">
-              <span>Supply-chain verification · SHA-256 &amp; GitHub SLSA Build Provenance</span>
+              <span>Optional release verification · Bash with GNU tools</span>
               <button class="copy-btn" type="button" data-copy="sha256sum -c sha256.sum --ignore-missing && gh attestation verify gemini-gateway-*.tar.gz --repo PyModel/gemini-mcp">Copy</button>
             </div>
             <pre><code># v0.2.0+ (cargo-dist) · for v0.1.0 use SHA256SUMS.txt
@@ -262,13 +346,13 @@ gh attestation verify gemini-gateway-*.tar.gz --repo PyModel/gemini-mcp</code></
         <div class="steps-grid">
           <div class="step-card">
             <span class="step-num">1</span>
-            <h3>Configure OAuth Profile</h3>
-            <p>Copy <code>.env.example</code> to <code>.env</code> (<code>chmod 600 .env</code>) and set <code>GATEWAY_OAUTH_CLIENT_ID</code> and <code>GATEWAY_OAUTH_CLIENT_SECRET</code>, or pipe JSON into <code>gemini-gateway import-profile</code>.</p>
+            <h3>Initialize the gateway</h3>
+            <p>Run <code>gemini-gateway init</code> once. If you followed the Windows guide, setup is complete.</p>
           </div>
           <div class="step-card">
             <span class="step-num">2</span>
-            <h3>Initialize &amp; Start</h3>
-            <p>Run <code>gemini-gateway init</code> to create <code>~/.gemini-mcp</code> (<code>0700</code>), then launch with <code>gemini-gateway start --daemon</code>.</p>
+            <h3>Configure OAuth and start</h3>
+            <p>Set <code>GATEWAY_OAUTH_CLIENT_ID</code> and <code>GATEWAY_OAUTH_CLIENT_SECRET</code> in a private <code>.env</code> in the working directory (mode <code>0600</code> on Unix), or use <code>gemini-gateway import-profile</code>. Run <code>gemini-gateway start</code>.</p>
           </div>
           <div class="step-card">
             <span class="step-num">3</span>

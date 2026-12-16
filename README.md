@@ -47,16 +47,18 @@ Every connected account is exposed locally over **OpenAI** (`/v1/chat/completion
 ```text
 1. Install      Download a verified binary (Homebrew, install.sh, install.ps1) or build with Cargo
                     │
-2. Configure    Set GATEWAY_OAUTH_CLIENT_ID & GATEWAY_OAUTH_CLIENT_SECRET in a 0600 .env file
+2. Initialize   gemini-gateway init
+                    │
+3. Configure    Set GATEWAY_OAUTH_CLIENT_ID and GATEWAY_OAUTH_CLIENT_SECRET in a private .env file
                 (or pipe a profile JSON into `gemini-gateway import-profile`)
                     │
-3. Start        gemini-gateway init && gemini-gateway start --daemon
+4. Start        gemini-gateway start  (leave this window open)
                     │
-4. Sign in      Open http://127.0.0.1:47821/admin/ → click "+ Add account"
+5. Sign in      Open http://127.0.0.1:47821/admin/ → click "+ Add account"
                     │
-5. Create key   Go to API keys → Create key → copy gsk_...
+6. Create key   Go to API keys → Create key → copy gsk_...
                     │
-6. Connect      Run `gemini-gateway setup-clients --all`, `launch <client>`, or point any SDK at :47821
+7. Connect      Run `gemini-gateway setup-clients --all`, `launch <client>`, or point any SDK at :47821
 ```
 
 ---
@@ -113,7 +115,7 @@ The binary embeds a local web console at `http://127.0.0.1:47821/admin/` (previe
 
 ## Quick Install
 
-Prebuilt binaries are published on [GitHub Releases](https://github.com/PyModel/gemini-mcp/releases) with SHA-256 checksums (`sha256.sum` for `v0.2.0+` via `cargo-dist`; `SHA256SUMS.txt` for `v0.1.0`) and SLSA build provenance attestations. No Rust toolchain is required.
+Prebuilt binaries are published on [GitHub Releases](https://github.com/PyModel/gemini-mcp/releases) with SHA-256 checksums (`sha256.sum` for `v0.2.0+` via `cargo-dist`; `SHA256SUMS.txt` for `v0.1.0`) and SLSA build provenance attestations. Only source builds require Rust. [Windows setup](#windows) covers native builds, WSL2 and Docker.
 
 ### macOS & Linux
 
@@ -134,22 +136,99 @@ brew install gemini-gateway
 
 ### Windows
 
-```powershell
-# Works in Windows PowerShell 5.1 and PowerShell 7+.
-# Auto-selects a glibc WSL2 distro (skipping docker-desktop) or prepares Docker Compose.
-# Downloads and SHA-256 verifies on Windows, so WSL does not need curl.
-irm https://pymodel.github.io/gemini-mcp/install.ps1 | iex
+Choose **one** path in Windows PowerShell 5.1 or PowerShell 7. Run each line separately. Stop if a command fails.
+
+- [Native Windows x64](#native-windows-x64) builds an executable without WSL or Docker. The v0.1.0 release has no Windows executable.
+- [WSL2 with Ubuntu](#wsl2-with-ubuntu) installs a verified Linux binary without Rust. The PowerShell installer supports WSL2 and Docker only.
+- [Docker Compose](#docker-compose-windows-linux-macos) requires Docker Desktop and an admin password.
+
+**Before you start**, obtain a Google OAuth client ID and secret from the operator who manages your OAuth client.
+The client must support `https://www.googleapis.com/auth/flexible-api` and a loopback callback (default `http://localhost:18765`).
+The installer and `init` supply no credentials. A Gemini API key cannot replace this client.
+
+When the editor opens, put these two lines in the private `.env` file. Replace both placeholders. Keep the values out of PowerShell, chat and Git.
+
+```dotenv
+GATEWAY_OAUTH_CLIENT_ID=<your-client-id>
+GATEWAY_OAUTH_CLIENT_SECRET=<your-client-secret>
 ```
 
-To pass options with the one-liner, use a scriptblock or environment variables (`GEMINI_GATEWAY_INSTALL_MODE`, `GEMINI_GATEWAY_WSL_DISTRO`, `GEMINI_GATEWAY_VERSION`):
+#### Native Windows x64
+
+Install Git, Rust with the MSVC toolchain and Visual Studio Build Tools. Select **Desktop development with C++** and the Windows SDK.
+Use a normal PowerShell window in a directory you own.
 
 ```powershell
-& ([scriptblock]::Create((irm https://pymodel.github.io/gemini-mcp/install.ps1))) -Mode wsl -Distro Ubuntu
+git clone https://github.com/PyModel/gemini-mcp.git
+Set-Location gemini-mcp
+cargo build --release --locked --bin gemini-gateway
+.\target\release\gemini-gateway.exe init
+notepad.exe "$HOME\.gemini-mcp\.env"
 ```
 
-WSL2 gives you POSIX `0700`/`0600` secret permissions, `flock` state locking, Unix daemon signals, and automatic `localhost:47821` and `localhost:18765` forwarding to your Windows browser. Starting with `v0.2.0`, `cargo-dist` also publishes native Windows (`x86_64-pc-windows-msvc`) archives and a PowerShell installer (`gemini-gateway-installer.ps1`) on GitHub Releases.
+Save the two OAuth settings as UTF-8 without a BOM. Select **All files** to keep the name `.env` instead of `.env.txt`.
+Restrict access to your Windows account. Run both lines from the repository directory each time you start the gateway.
+
+```powershell
+$env:GATEWAY_ENV_FILE = "$HOME\.gemini-mcp\.env"
+.\target\release\gemini-gateway.exe start
+```
+
+Keep this window open. Continue with [Check Windows access and connect MCP](#check-windows-access-and-connect-mcp).
+
+#### WSL2 with Ubuntu
+
+List the distributions on your PC.
+
+```powershell
+wsl.exe -l -v
+```
+
+Use your own glibc distribution with **VERSION 2**, such as Ubuntu or Debian. Avoid `docker-desktop` and generated `nod-…` distributions.
+If Ubuntu is missing, run this once in **PowerShell as Administrator**.
+
+```powershell
+wsl.exe --install -d Ubuntu
+```
+
+Restart Windows if prompted. Open Ubuntu once to create your Linux user. Check the version again.
+Return to normal PowerShell. Use the same distribution and Linux user throughout. Replace `Ubuntu` in every command if needed.
+
+```powershell
+& ([scriptblock]::Create((Invoke-RestMethod https://pymodel.github.io/gemini-mcp/install.ps1))) -Mode wsl -Distro Ubuntu
+wsl.exe -d Ubuntu -e sh -c '~/.local/bin/gemini-gateway init'
+wsl.exe -d Ubuntu -e sh -c 'set -e; umask 077; touch ~/.gemini-mcp/.env; chmod 600 ~/.gemini-mcp/.env; nano ~/.gemini-mcp/.env'
+```
+
+Enter the two OAuth settings in Ubuntu. In nano, press Ctrl+O, Enter, then Ctrl+X.
+Start the gateway in the foreground. Keep this window open.
+
+```powershell
+wsl.exe -d Ubuntu -e sh -c 'GATEWAY_ENV_FILE=~/.gemini-mcp/.env ~/.local/bin/gemini-gateway start'
+```
+
+#### Check Windows access and connect MCP
+
+Open a **second PowerShell window** on Windows.
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:47821/health
+```
+
+1. Wait for `status` to show `ok`. Open <http://127.0.0.1:47821/admin/>.
+2. Select **+ Add account**. Complete Google sign-in, then select **Test model**.
+3. Select **API keys → Create key**. Save the gateway key privately.
+4. In your MCP client, select **Streamable HTTP**. Set the URL to `http://127.0.0.1:47821/mcp` and use the gateway key as the bearer token.
+
+| Symptom | What to do |
+| --- | --- |
+| `InvalidEndOfLine` | PowerShell 5.1 rejects `&&`. Run the commands above on separate lines. |
+| `ERR_CONNECTION_REFUSED` | Check the first window for errors. A WSL shutdown stops the gateway. Run the foreground start command again in the same distribution and repeat the Windows health check. A daemon startup message only confirms the initial check inside Linux. |
+| `OAUTH_PROFILE_REQUIRED` (HTTP 409) | Google sign-in has not started. Stop the foreground gateway with Ctrl+C. Check both settings in the file named by `GATEWAY_ENV_FILE`. Restart with the commands for your path before adding the account again. |
 
 ### Verify Release Downloads
+
+These optional commands use a Unix shell with GNU tools.
 
 ```bash
 # v0.2.0+ (cargo-dist)
@@ -212,15 +291,29 @@ systemctl --user enable --now gemini-gateway
 
 ### Docker Compose (Windows, Linux, macOS)
 
-The included `Dockerfile` and `compose.yaml` run read-only with `cap_drop: [ALL]`:
+Start in the repository root. If you need a fresh copy on Windows, run these commands from the parent directory.
 
-```bash
-cp .env.example .env && chmod 600 .env
-# Set GATEWAY_ADMIN_PASSWORD (12-256 chars), GATEWAY_OAUTH_CLIENT_ID, and GATEWAY_OAUTH_CLIENT_SECRET
+```powershell
+git clone https://github.com/PyModel/gemini-mcp.git
+Set-Location gemini-mcp
+```
+
+The included `Dockerfile` and `compose.yaml` run read-only with `cap_drop: [ALL]`.
+Create a private `.env` file next to `compose.yaml`. Preserve any existing settings.
+
+- **Windows PowerShell** — Run `notepad.exe .env`. Save as UTF-8 without a BOM using **All files**.
+- **Linux and macOS** — Run `touch .env && chmod 600 .env`, then open it in your editor.
+
+Set `GATEWAY_ADMIN_PASSWORD` (12–256 characters) and both OAuth settings from the [Windows guide](#windows).
+Start the container from the same directory.
+
+```sh
 docker compose up --build -d
 ```
 
-Then open `http://127.0.0.1:47821/admin/` or sign in via `docker compose exec gateway gemini-gateway login --url http://127.0.0.1:47821`.
+On Windows, [check access and connect MCP](#check-windows-access-and-connect-mcp). For later configuration changes, run `docker compose up --build -d` again.
+
+You can also sign in via `docker compose exec gateway gemini-gateway login --url http://127.0.0.1:47821`.
 
 > **Native Windows note:** `gemini-gateway` also compiles and tests natively on `x86_64-pc-windows-msvc` using `USERPROFILE` home resolution, safe Rust `File::try_lock` (`LockFileEx`) state locking, and detached Win32 daemon spawning. For strict POSIX `0700`/`0600` secret permissions, use WSL2 or Docker on Windows.
 
@@ -228,11 +321,16 @@ Then open `http://127.0.0.1:47821/admin/` or sign in via `docker compose exec ga
 
 ## OAuth Setup & Multi-Account Pool
 
-No OAuth credentials are embedded in the repository or binary.
+The installer and `init` do not provision an OAuth client. If the gateway returns `OAUTH_PROFILE_REQUIRED` (HTTP 409), it has not started Google sign-in. Use a client authorized for the gateway’s `https://www.googleapis.com/auth/flexible-api` scope and loopback callback. A Gemini API key cannot replace this profile.
 
-1. Configure your Google OAuth client profile in one of two ways:
-   - **Environment / `.env`:** Copy `.env.example` to `.env`, run `chmod 600 .env`, set `GATEWAY_OAUTH_CLIENT_ID` and `GATEWAY_OAUTH_CLIENT_SECRET` (plus optional `GATEWAY_OAUTH_SCOPES`), and start or restart the gateway. Runtime env credentials stay in memory and are never written to `state.json`.
-   - **Persisted state JSON (server stopped):** Pipe a profile JSON (`context: 2`, `enableFst: true`, `clientId`, `clientSecret`, `scopes`) into `gemini-gateway import-profile < profile.json`.
+On Windows, follow the [native or WSL2 instructions](#windows) to set the file path and start the gateway.
+Without `GATEWAY_ENV_FILE`, the gateway looks for `.env` in its working directory. Keep credentials out of shell commands and chat.
+
+Other ways to configure the gateway are listed below.
+
+1. Choose one OAuth profile source:
+   - **Environment / `.env`:** Create a private `.env` file (mode `0600` on Unix) and set `GATEWAY_OAUTH_CLIENT_ID` and `GATEWAY_OAUTH_CLIENT_SECRET` (plus optional `GATEWAY_OAUTH_SCOPES`), and start or restart the gateway. Runtime env credentials stay in memory and are never written to `state.json`.
+   - **Persisted state JSON (after `init`, server stopped, no accounts):** Pipe a profile JSON (`context: 2`, `enableFst: true`, `clientId`, `clientSecret`, `scopes`) into `gemini-gateway import-profile < profile.json`.
 2. Open `http://127.0.0.1:47821/admin/` and click **+ Add account** to complete Google sign-in and MFA.
 3. Click **Test model** on the account card (or open **Details** to check live quota windows). If Google returns `403 NATIVE_TERMS_REQUIRED` (`grpc-status: 9`), accept Gemini Terms from the account card or on `https://gemini.google.com/` and test again.
 4. Add as many accounts as you want. Healthy accounts with the same priority split concurrent traffic automatically using live `inFlight` counts. Confirmed Free and Plus accounts stay out of `gemini-neon` and `gemini-carbon` routing while remaining available for `gemini-hydrogen` and `gemini-flash-lite`. Quota errors, auth errors, and transient upstream failures trigger automatic failover and persisted cooldowns.
@@ -469,7 +567,7 @@ Multi-platform CI runs in `.github/workflows/ci.yml` across `ubuntu-24.04`, `mac
 
 1. Merging Conventional Commits (`feat:`, `fix:`, etc.) into `main` opens or updates a **Release PR** that bumps `app/Cargo.toml`, `openai-usage-rs/Cargo.toml`, `prompt-tool-schema-rs/Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, and `README.md`.
 2. Merging the Release PR creates a draft GitHub Release and pushes the `vX.Y.Z` tag.
-3. With repository secret `RELEASE_PLEASE_TOKEN` set (fine-grained PAT with `Contents: Read and write` and `Pull requests: Read and write`), that tag automatically triggers `cargo-dist` (`.github/workflows/release.yml`) to build macOS (`aarch64`/`x86_64`), static Linux `musl` and `gnu` (`x86_64`/`aarch64`), and native Windows (`x86_64-pc-windows-msvc`) archives, generate shell/PowerShell/Homebrew installers and `sha256.sum`, sign GitHub SLSA attestations, upload artifacts to the draft release, and publish it.
+3. With the `pymodel-release-bot` GitHub App enabled on the repository (`RELEASE_BOT_CLIENT_ID` variable and `RELEASE_BOT_PRIVATE_KEY` secret), Release PRs trigger CI and the `vX.Y.Z` tag automatically triggers `cargo-dist` (`.github/workflows/release.yml`) to build macOS (`aarch64`/`x86_64`), static Linux `musl` and `gnu` (`x86_64`/`aarch64`), and native Windows (`x86_64-pc-windows-msvc`) archives, generate shell/PowerShell/Homebrew installers and `sha256.sum`, sign GitHub SLSA attestations, upload artifacts to the draft release, and publish it.
 
 ```bash
 # Preview the cargo-dist release plan locally
