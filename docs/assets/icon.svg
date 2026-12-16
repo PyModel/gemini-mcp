@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <title>gemini-mcp icon</title>
+  <defs>
+    <linearGradient id="bg-obsidian" x1="128" y1="64" x2="896" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#070B16"/>
+      <stop offset="52%" stop-color="#0E1629"/>
+      <stop offset="100%" stop-color="#16203D"/>
+    </linearGradient>
+    <radialGradient id="ambient-glow" cx="512" cy="512" r="440" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#070B16" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim-border" x1="96" y1="96" x2="928" y2="928" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#818CF8" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#C084FC" stop-opacity="0.26"/>
+    </linearGradient>
+    <linearGradient id="star-grad" x1="256" y1="220" x2="780" y2="790" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="48%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#C084FC"/>
+    </linearGradient>
+    <radialGradient id="star-core" cx="512" cy="512" r="160" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#E0F2FE" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mcp-grad" x1="220" y1="804" x2="804" y2="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="50%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#F472B6"/>
+    </linearGradient>
+  </defs>
+  <g id="background">
+    <path d="M 271.87 0.00 L 752.13 0.00 C 889.55 0.00, 1024.00 134.45, 1024.00 271.87 L 1024.00 752.13 C 1024.00 889.55, 889.55 1024.00, 752.13 1024.00 L 271.87 1024.00 C 134.45 1024.00, 0.00 889.55, 0.00 752.13 L 0.00 271.87 C 0.00 134.45, 134.45 0.00, 271.87 0.00 Z" fill="url(#bg-obsidian)"/>
+    <path d="M 271.87 0.00 L 752.13 0.00 C 889.55 0.00, 1024.00 134.45, 1024.00 271.87 L 1024.00 752.13 C 1024.00 889.55, 889.55 1024.00, 752.13 1024.00 L 271.87 1024.00 C 134.45 1024.00, 0.00 889.55, 0.00 752.13 L 0.00 271.87 C 0.00 134.45, 134.45 0.00, 271.87 0.00 Z" fill="url(#ambient-glow)"/>
+    <path d="M 272.30 6.00 L 751.70 6.00 C 886.31 6.00, 1018.00 137.69, 1018.00 272.30 L 1018.00 751.70 C 1018.00 886.31, 886.31 1018.00, 751.70 1018.00 L 272.30 1018.00 C 137.69 1018.00, 6.00 886.31, 6.00 751.70 L 6.00 272.30 C 6.00 137.69, 137.69 6.00, 272.30 6.00 Z" stroke="url(#rim-border)" stroke-width="10"/>
+  </g>
+  <g id="mcp-protocol-orbit">
+    <path d="M 786.92 590.83 A 286.00 286.00 0 0 1 590.83 786.92" stroke="url(#mcp-grad)" stroke-width="32.00" stroke-linecap="round" opacity="0.92"/>
+    <path d="M 237.08 433.17 A 286.00 286.00 0 0 1 433.17 237.08" stroke="url(#mcp-grad)" stroke-width="32.00" stroke-linecap="round" opacity="0.92"/>
+    <line x1="592.61" y1="431.39" x2="681.78" y2="342.22" stroke="url(#mcp-grad)" stroke-width="28.00" stroke-linecap="round"/>
+    <line x1="431.39" y1="592.61" x2="342.22" y2="681.78" stroke="url(#mcp-grad)" stroke-width="28.00" stroke-linecap="round"/>
+    <circle cx="714.23" cy="309.77" r="38.50" stroke="url(#mcp-grad)" stroke-width="31.00"/>
+    <circle cx="309.77" cy="714.23" r="38.50" stroke="url(#mcp-grad)" stroke-width="31.00"/>
+  </g>
+  <g id="gemini-spark">
+    <path d="M 512.00 254.00 C 525.64 419.12, 604.88 498.36, 770.00 512.00 C 604.88 525.64, 525.64 604.88, 512.00 770.00 C 498.36 604.88, 419.12 525.64, 254.00 512.00 C 419.12 498.36, 498.36 419.12, 512.00 254.00 Z" fill="url(#star-grad)"/>
+    <path d="M 512.00 383.00 C 517.73 465.56, 558.44 506.27, 641.00 512.00 C 558.44 517.73, 517.73 558.44, 512.00 641.00 C 506.27 558.44, 465.56 517.73, 383.00 512.00 C 465.56 506.27, 506.27 465.56, 512.00 383.00 Z" fill="url(#star-core)" opacity="0.55"/>
+  </g>
+</svg>

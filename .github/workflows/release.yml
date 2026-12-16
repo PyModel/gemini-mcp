@@ -208,12 +208,73 @@ jobs:
           pattern: dist-*
           merge-multiple: true
 
-      - name: Generate and verify SHA-256 checksums
+      - name: Generate and verify SHA-256 checksums and Homebrew formula
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           cd dist
           LC_ALL=C sha256sum gemini-gateway-*.tar.gz > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
+          cd ..
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          repo = os.environ["REPO"]
+          ver = tag.removeprefix("v")
+          sums = {}
+          for line in Path("dist/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+              digest, name = line.split(None, 1)
+              sums[name.strip()] = digest.strip()
+
+          def need(target: str) -> str:
+              key = f"gemini-gateway-{tag}-{target}.tar.gz"
+              if key not in sums:
+                  raise SystemExit(f"missing checksum for {key}")
+              return sums[key]
+
+          formula = f'''class GeminiGateway < Formula
+            desc "Pure Rust HTTP/2 Gemini gateway, OpenAI/Anthropic/Vertex API, and MCP server"
+            homepage "https://pymodel.github.io/gemini-mcp/"
+            version "{ver}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/{repo}/releases/download/{tag}/gemini-gateway-{tag}-aarch64-apple-darwin.tar.gz"
+                sha256 "{need('aarch64-apple-darwin')}"
+              else
+                url "https://github.com/{repo}/releases/download/{tag}/gemini-gateway-{tag}-x86_64-apple-darwin.tar.gz"
+                sha256 "{need('x86_64-apple-darwin')}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/{repo}/releases/download/{tag}/gemini-gateway-{tag}-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "{need('aarch64-unknown-linux-gnu')}"
+              else
+                url "https://github.com/{repo}/releases/download/{tag}/gemini-gateway-{tag}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "{need('x86_64-unknown-linux-gnu')}"
+              end
+            end
+
+            def install
+              bin.install "gemini-gateway"
+              doc.install "README.md", "CHANGELOG.md", "LICENSE", ".env.example"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{{bin}}/gemini-gateway --version")
+            end
+          end
+          '''
+          import textwrap
+          Path("dist/gemini-gateway.rb").write_text(textwrap.dedent(formula), encoding="utf-8")
+          PY
 
       - name: Attest SLSA build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -270,3 +331,25 @@ jobs:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           make_latest: ${{ !contains(github.ref_name, '-') }}
+
+      - name: Sync formula to PyModel/homebrew-tap (optional)
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "${TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN is not configured; skipping PyModel/homebrew-tap sync."
+            exit 0
+          fi
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/PyModel/homebrew-tap.git" tap-repo
+          mkdir -p tap-repo/Formula
+          cp dist/gemini-gateway.rb tap-repo/Formula/gemini-gateway.rb
+          cd tap-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/gemini-gateway.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(formula): update gemini-gateway to ${RELEASE_TAG}"
+            git push origin HEAD
+          fi

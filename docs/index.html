@@ -1,0 +1,641 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f5f5f7">
+  <meta name="description" content="Gemini-mcp documentation — standalone pure Rust HTTP/2 Gemini gateway for OpenAI, Anthropic, Vertex AI, native Image/Music/Video/GIF generation, Streamable & Stdio MCP 2025-11-25, and embedded Operations Console.">
+  <title>Gemini-mcp · Pure Rust HTTP/2 Gateway &amp; MCP Docs</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/icon.svg">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to documentation</a>
+
+  <header class="site-top" role="banner">
+    <div class="site-top-inner">
+      <div class="top-leading">
+        <button id="nav-toggle" class="btn btn-icon nav-toggle" type="button" aria-label="Toggle documentation menu" aria-expanded="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+        <a class="brand-link" href="#overview">
+          <img class="brand-icon" src="./assets/icon.svg" alt="" width="32" height="32">
+          <span>Gemini-mcp</span>
+        </a>
+        <span class="pill pill-blue">v0.1.0</span>
+        <div class="top-crumb" aria-label="Current section">
+          <span>Docs</span>
+          <span aria-hidden="true">/</span>
+          <strong id="active-section-label">Overview</strong>
+        </div>
+      </div>
+
+      <nav class="top-nav" aria-label="Primary sections">
+        <a href="#install">Install</a>
+        <a href="#dashboard">Dashboard</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#protocols">Protocols</a>
+        <a href="#cli">CLI</a>
+        <a href="#security">Security</a>
+      </nav>
+
+      <div class="top-actions">
+        <button id="theme-toggle" class="btn btn-icon" type="button" aria-label="Switch appearance theme" title="Toggle light/dark theme">
+          <svg id="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" hidden><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
+          <svg id="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+        <a class="btn" href="https://github.com/PyModel/gemini-mcp/releases/tag/v0.1.0" target="_blank" rel="noopener">Releases</a>
+        <a class="btn btn-primary" href="https://github.com/PyModel/gemini-mcp" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation table of contents">
+      <div class="toc-group">
+        <div class="toc-label">Getting Started</div>
+        <a class="toc-link" href="#overview" aria-current="location">Overview</a>
+        <a class="toc-link" href="#install">Quick Install</a>
+        <a class="toc-link" href="#oauth-setup">OAuth &amp; Setup</a>
+      </div>
+      <div class="toc-group">
+        <div class="toc-label">Operations Console</div>
+        <a class="toc-link" href="#dashboard">Operations Console</a>
+      </div>
+      <div class="toc-group">
+        <div class="toc-label">Architecture &amp; APIs</div>
+        <a class="toc-link" href="#architecture">System Architecture</a>
+        <a class="toc-link" href="#protocols">Protocols &amp; Examples</a>
+        <a class="toc-link" href="#models">Models &amp; Endpoints</a>
+      </div>
+      <div class="toc-group">
+        <div class="toc-label">Reference</div>
+        <a class="toc-link" href="#cli">CLI Reference</a>
+        <a class="toc-link" href="#security">Security &amp; Supply Chain</a>
+        <a class="toc-link" href="#disclaimer">Disclaimer</a>
+      </div>
+      <div class="sidebar-foot">
+        <div class="sidebar-meta-card">
+          <strong>Default Gateway</strong>
+          <span>http://127.0.0.1:47821</span>
+        </div>
+        <div class="sidebar-meta-card">
+          <strong>Runtime Contract</strong>
+          <span>Rust 1.89+ · MIT</span>
+        </div>
+      </div>
+    </aside>
+
+    <main id="main" class="main" tabindex="-1">
+      <!-- Hero / Overview -->
+      <section id="overview" class="hero" data-title="Overview">
+        <div class="hero-badges">
+          <span class="pill pill-blue">Neon · Argon · Carbon</span>
+          <span class="pill pill-teal">Hydrogen · Flash Lite</span>
+          <span class="pill pill-violet">Nano Banana · Lyria 3.5 · Veo</span>
+          <span class="pill pill-amber">Pure Rust · 0 unsafe · MCP 2025-11-25</span>
+        </div>
+
+        <div class="hero-copy">
+          <h1>Use Your Gemini Web App Quota Down to the Last Bit</h1>
+          <p>
+            Your Google AI Plus, Pro, or Ultra subscription includes a separate <strong>Gemini web app quota</strong> outside Antigravity and API limits.
+            <strong>Gemini-mcp</strong> compiles into one Rust binary (<code>gemini-gateway</code>) with no Node.js and no OpenSSL, turning one or more Google accounts into local OpenAI, Anthropic, Vertex AI, native media, and MCP endpoints with automatic failover.
+          </p>
+        </div>
+
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="#install">Install v0.1.0</a>
+          <a class="btn" href="#dashboard">Explore Dashboard</a>
+          <a class="btn btn-quiet" href="https://github.com/PyModel/gemini-mcp/releases/tag/v0.1.0" target="_blank" rel="noopener">Download Prebuilt Binaries</a>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label">Single Binary</span>
+            <strong class="kpi-value">~3.7 MB</strong>
+            <span class="kpi-sub">Embedded UI · Zero OpenSSL</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">AI Protocols</span>
+            <strong class="kpi-value">5 Surfaces</strong>
+            <span class="kpi-sub">OpenAI, Anthropic, Vertex, MCP</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Operations Console</span>
+            <strong class="kpi-value">8 Views</strong>
+            <span class="kpi-sub">Frosted header, Light &amp; Dark</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Safety &amp; MSRV</span>
+            <strong class="kpi-value">0 unsafe</strong>
+            <span class="kpi-sub">MSRV 1.88 / 1.89 · cargo-deny</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Quick Install -->
+      <section id="install" class="section" data-title="Quick Install">
+        <div class="section-head">
+          <h2>Quick Install</h2>
+          <p>Install verified prebuilt binaries in seconds on macOS, Linux, or Windows (WSL2 / Docker), or compile directly from source.</p>
+        </div>
+
+        <div class="card" style="display: grid; gap: 16px;">
+          <div class="tabs" role="tablist" aria-label="Installation platform">
+            <button class="tab-btn" role="tab" aria-selected="true" aria-controls="install-macos" id="tab-macos" data-tab-group="install">macOS</button>
+            <button class="tab-btn" role="tab" aria-selected="false" aria-controls="install-linux" id="tab-linux" data-tab-group="install">Linux</button>
+            <button class="tab-btn" role="tab" aria-selected="false" aria-controls="install-windows" id="tab-windows" data-tab-group="install">Windows</button>
+            <button class="tab-btn" role="tab" aria-selected="false" aria-controls="install-source" id="tab-source" data-tab-group="install">Build from Source</button>
+          </div>
+
+          <div id="install-macos" class="tab-panel" role="tabpanel" aria-labelledby="tab-macos" data-tab-group="install">
+            <div class="code-box">
+              <div class="code-head">
+                <span>Recommended · Verified shell installer (Apple Silicon &amp; Intel)</span>
+                <button class="copy-btn" type="button" data-copy="curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh">Copy</button>
+              </div>
+              <pre><code>curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh
+
+# Or install the combined arm64 + x86_64 universal binary:
+curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh -s -- --universal</code></pre>
+            </div>
+            <div class="code-box">
+              <div class="code-head">
+                <span>Homebrew Tap (macOS &amp; Linuxbrew)</span>
+                <button class="copy-btn" type="button" data-copy="brew tap PyModel/tap && brew install gemini-gateway">Copy</button>
+              </div>
+              <pre><code>brew tap PyModel/tap
+brew install gemini-gateway</code></pre>
+            </div>
+            <p style="font-size: 0.84rem; color: var(--muted);">
+              The installer checks <code>SHA256SUMS.txt</code> automatically and installs into <code>~/.local/bin/gemini-gateway</code>. Pass <code>--dir /usr/local/bin</code> for system-wide placement.
+            </p>
+          </div>
+
+          <div id="install-linux" class="tab-panel" role="tabpanel" aria-labelledby="tab-linux" data-tab-group="install" hidden>
+            <div class="code-box">
+              <div class="code-head">
+                <span>Recommended · Verified shell installer (x86_64 &amp; ARM64)</span>
+                <button class="copy-btn" type="button" data-copy="curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh">Copy</button>
+              </div>
+              <pre><code>curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh</code></pre>
+            </div>
+            <div class="code-box">
+              <div class="code-head">
+                <span>Homebrew on Linux or hardened Docker Compose</span>
+                <button class="copy-btn" type="button" data-copy="brew install pymodel/tap/gemini-gateway">Copy</button>
+              </div>
+              <pre><code># Option A — Homebrew on Linux
+brew install pymodel/tap/gemini-gateway
+
+# Option B — Hardened Docker Compose (read_only, cap_drop: ALL)
+git clone https://github.com/PyModel/gemini-mcp.git &amp;&amp; cd gemini-mcp
+cp .env.example .env &amp;&amp; chmod 600 .env
+docker compose up --build -d</code></pre>
+            </div>
+          </div>
+
+          <div id="install-windows" class="tab-panel" role="tabpanel" aria-labelledby="tab-windows" data-tab-group="install" hidden>
+            <div class="code-box">
+              <div class="code-head">
+                <span>Recommended · PowerShell helper (auto-detects WSL2 or Docker Desktop)</span>
+                <button class="copy-btn" type="button" data-copy="irm https://pymodel.github.io/gemini-mcp/install.ps1 | iex">Copy</button>
+              </div>
+              <pre><code>irm https://pymodel.github.io/gemini-mcp/install.ps1 | iex</code></pre>
+            </div>
+            <div class="code-box">
+              <div class="code-head">
+                <span>Direct WSL2 one-liner</span>
+                <button class="copy-btn" type="button" data-copy='wsl sh -c "curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh"'>Copy</button>
+              </div>
+              <pre><code>wsl --install -d Ubuntu   # skip if WSL2 is already installed
+wsl sh -c "curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh"</code></pre>
+            </div>
+            <div class="notice">
+              <strong>Why WSL2 or Docker on Windows?</strong>
+              <span>Gemini-mcp enforces POSIX <code>0700</code>/<code>0600</code> secret file modes, <code>flock</code> state locking, and Unix daemon signal handling. WSL2 forwards <code>localhost:47821</code> and <code>localhost:18765</code> directly to your Windows browser.</span>
+            </div>
+          </div>
+
+          <div id="install-source" class="tab-panel" role="tabpanel" aria-labelledby="tab-source" data-tab-group="install" hidden>
+            <div class="code-box">
+              <div class="code-head">
+                <span>Compile from source (Rust 1.89+, pinned toolchain 1.100.1)</span>
+                <button class="copy-btn" type="button" data-copy="git clone https://github.com/PyModel/gemini-mcp.git && cd gemini-mcp && cargo build --release --locked --bin gemini-gateway">Copy</button>
+              </div>
+              <pre><code>git clone https://github.com/PyModel/gemini-mcp.git
+cd gemini-mcp
+cargo build --release --locked --bin gemini-gateway
+./target/release/gemini-gateway --version</code></pre>
+            </div>
+          </div>
+
+          <div class="code-box">
+            <div class="code-head">
+              <span>Supply-chain verification · SHA-256 &amp; GitHub SLSA Build Provenance</span>
+              <button class="copy-btn" type="button" data-copy="sha256sum -c SHA256SUMS.txt --ignore-missing && gh attestation verify gemini-gateway-v0.1.0-*.tar.gz --repo PyModel/gemini-mcp">Copy</button>
+            </div>
+            <pre><code>sha256sum -c SHA256SUMS.txt --ignore-missing
+gh attestation verify gemini-gateway-v0.1.0-*.tar.gz --repo PyModel/gemini-mcp</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- First-Time OAuth & Setup -->
+      <section id="oauth-setup" class="section" data-title="OAuth &amp; Setup">
+        <div class="section-head">
+          <h2>First-Time OAuth &amp; Multi-Account Setup</h2>
+          <p>Zero OAuth credentials are embedded in source or binaries. Provide your client profile at runtime via <code>.env</code> or <code>import-profile</code>, then sign in through Google PKCE.</p>
+        </div>
+
+        <div class="steps-grid">
+          <div class="step-card">
+            <span class="step-num">1</span>
+            <h3>Configure OAuth Profile</h3>
+            <p>Copy <code>.env.example</code> to <code>.env</code> (<code>chmod 600 .env</code>) and set <code>GATEWAY_OAUTH_CLIENT_ID</code> and <code>GATEWAY_OAUTH_CLIENT_SECRET</code>, or pipe JSON into <code>gemini-gateway import-profile</code>.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-num">2</span>
+            <h3>Initialize &amp; Start</h3>
+            <p>Run <code>gemini-gateway init</code> to create <code>~/.gemini-mcp</code> (<code>0700</code>), then launch with <code>gemini-gateway start --daemon</code>.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-num">3</span>
+            <h3>Add Google Accounts</h3>
+            <p>Open <code>http://127.0.0.1:47821/admin/</code>, click <strong>+ Add account</strong> (or run <code>gemini-gateway login</code> over SSH), and complete Google MFA.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-num">4</span>
+            <h3>Mint Key &amp; Connect</h3>
+            <p>Create a <code>gsk_...</code> key in <strong>API keys</strong>, then run <code>gemini-gateway setup-clients --all</code> or zero-mutation <code>gemini-gateway launch pi</code>.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Interactive Dashboard Showcase -->
+      <section id="dashboard" class="section" data-title="Operations Console">
+        <div class="section-head">
+          <h2>Admin Dashboard</h2>
+          <p>Embedded in the binary at <code>http://127.0.0.1:47821/admin/</code> (and previewable with synthetic data at <code>?demo=1</code>). Click any view to switch or zoom.</p>
+        </div>
+
+        <div class="card" style="display: grid; gap: 14px;">
+          <div id="gallery-thumbs" class="gallery-thumbs" role="group" aria-label="Admin dashboard views"></div>
+
+          <div class="gallery-stage">
+            <button id="gallery-zoom-btn" class="gallery-img-btn" type="button" aria-label="Open full-resolution screenshot">
+              <img id="gallery-main-img" src="./assets/admin-accounts.png" alt="Accounts view" width="1440" height="900">
+            </button>
+            <div class="gallery-caption">
+              <div>
+                <strong id="gallery-title">Accounts</strong>
+                <span id="gallery-desc">Connected Google accounts, plan tiers, live usage windows, and quick model health checks.</span>
+              </div>
+              <button id="gallery-open-lightbox" class="btn btn-quiet" type="button">Full size</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- System Architecture -->
+      <section id="architecture" class="section" data-title="System Architecture">
+        <div class="section-head">
+          <h2>System Architecture &amp; Workspace</h2>
+          <p>Three pure-Rust crates compile into one binary with strict module boundaries between wire codecs, OpenAI/Anthropic/Vertex translation, multi-account routing, and private state persistence.</p>
+        </div>
+
+        <div class="card">
+          <svg class="arch-svg" viewBox="0 0 980 280" role="img" aria-label="Gemini-mcp architecture diagram showing AI clients connecting to the pure Rust HTTP/2 gateway, account pool, and Google upstream services">
+            <defs>
+              <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--primary)"/>
+              </marker>
+            </defs>
+            <!-- Clients box -->
+            <rect x="16" y="34" width="220" height="212" rx="18" fill="var(--inset)" stroke="var(--border-strong)" stroke-width="1.5"/>
+            <text x="34" y="64" fill="var(--subtle)" font-size="11" font-weight="700" letter-spacing="1.1">CALLERS &amp; CLIENTS</text>
+            <rect x="32" y="78" width="188" height="36" rx="10" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="44" y="100" fill="var(--text)" font-size="12.5" font-weight="600">Pi · OpenCode · Codex</text>
+            <rect x="32" y="122" width="188" height="36" rx="10" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="44" y="144" fill="var(--text)" font-size="12.5" font-weight="600">Claude · Cursor · MCP</text>
+            <rect x="32" y="166" width="188" height="36" rx="10" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="44" y="188" fill="var(--text)" font-size="12.5" font-weight="600">OpenAI / Vertex SDKs &amp; CLI</text>
+            <text x="34" y="228" fill="var(--muted)" font-size="11">Bearer gsk_ / gskt1.* · Stdio MCP</text>
+
+            <!-- Arrow 1 -->
+            <line x1="238" y1="140" x2="294" y2="140" stroke="var(--primary)" stroke-width="2" marker-end="url(#arrow)"/>
+
+            <!-- Gateway box -->
+            <rect x="302" y="16" width="388" height="248" rx="22" fill="var(--surface-active)" stroke="var(--primary)" stroke-width="1.7"/>
+            <text x="322" y="44" fill="var(--primary)" font-size="12" font-weight="700" letter-spacing="0.8">GEMINI-GATEWAY (PURE RUST · 0 UNSAFE)</text>
+
+            <rect x="320" y="58" width="170" height="62" rx="12" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="332" y="80" fill="var(--text)" font-size="12" font-weight="700">API &amp; MCP Router</text>
+            <text x="332" y="98" fill="var(--muted)" font-size="10.8">OpenAI · Anthropic · Vertex</text>
+            <text x="332" y="112" fill="var(--muted)" font-size="10.8">MCP 2025-11-25 · /admin/</text>
+
+            <rect x="502" y="58" width="170" height="62" rx="12" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="514" y="80" fill="var(--text)" font-size="12" font-weight="700">Security &amp; State</text>
+            <text x="514" y="98" fill="var(--muted)" font-size="10.8">0700/0600 · flock · scrypt</text>
+            <text x="514" y="112" fill="var(--muted)" font-size="10.8">Fail2Ban · HMAC · SSRF</text>
+
+            <rect x="320" y="132" width="170" height="62" rx="12" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="332" y="154" fill="var(--text)" font-size="12" font-weight="700">Pool &amp; Failover</text>
+            <text x="332" y="172" fill="var(--muted)" font-size="10.8">Live inFlight balancing</text>
+            <text x="332" y="186" fill="var(--muted)" font-size="10.8">Tier gating · Cooldowns</text>
+
+            <rect x="502" y="132" width="170" height="62" rx="12" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="514" y="154" fill="var(--text)" font-size="12" font-weight="700">Media &amp; Codecs</text>
+            <text x="514" y="172" fill="var(--muted)" font-size="10.8">ROBIN gRPC · Nonce tools</text>
+            <text x="514" y="186" fill="var(--muted)" font-size="10.8">Scotty SHA-256 blob cache</text>
+
+            <rect x="320" y="206" width="352" height="42" rx="12" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="334" y="231" fill="var(--teal)" font-size="11.5" font-weight="700">rustls + ring HTTP/2 Transport · openai-usage-rs · prompt-tool-schema-rs</text>
+
+            <!-- Arrow 2 -->
+            <line x1="692" y1="140" x2="746" y2="140" stroke="var(--primary)" stroke-width="2" marker-end="url(#arrow)"/>
+
+            <!-- Upstream box -->
+            <rect x="754" y="34" width="210" height="212" rx="18" fill="var(--inset)" stroke="var(--border-strong)" stroke-width="1.5"/>
+            <text x="772" y="64" fill="var(--subtle)" font-size="11" font-weight="700" letter-spacing="1.1">GOOGLE UPSTREAM</text>
+            <rect x="770" y="78" width="178" height="44" rx="10" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="782" y="98" fill="var(--text)" font-size="12" font-weight="600">Native HTTP/2 gRPC</text>
+            <text x="782" y="113" fill="var(--muted)" font-size="10.5">ProcessQuery · Veo · Lyria</text>
+            <rect x="770" y="130" width="178" height="44" rx="10" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="782" y="150" fill="var(--text)" font-size="12" font-weight="600">Scotty Blob Storage</text>
+            <text x="782" y="165" fill="var(--muted)" font-size="10.5">Images · GIF · PDF · Audio</text>
+            <rect x="770" y="182" width="178" height="44" rx="10" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="782" y="202" fill="var(--text)" font-size="12" font-weight="600">Google OAuth 2.0</text>
+            <text x="782" y="217" fill="var(--muted)" font-size="10.5">PKCE S256 · Refresh</text>
+          </svg>
+        </div>
+
+        <div class="table-card">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Crate</th><th>MSRV</th><th>Responsibility</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>app</code> (<code>gemini-gateway</code>)</td><td class="cell-num">1.89</td><td>HTTP/2 gateway binary, multi-protocol translators, native media pipelines, Streamable/SSE/stdio MCP, CLI, and embedded Operations Console.</td></tr>
+                <tr><td><code>openai-usage-rs</code></td><td class="cell-num">1.88</td><td>Pure-Rust token and image usage accounting library with JavaScript number-formatting parity properties.</td></tr>
+                <tr><td><code>prompt-tool-schema-rs</code></td><td class="cell-num">1.88</td><td>Pure-Rust JSON Schema compiler and strict argument validator for nonce-isolated prompt tools.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Protocols & Interactive Code Examples -->
+      <section id="protocols" class="section" data-title="Protocols &amp; Examples">
+        <div class="section-head">
+          <h2>Multi-Protocol API &amp; Media Examples</h2>
+          <p>Point existing OpenAI, Anthropic, Vertex, or MCP clients at <code>http://127.0.0.1:47821</code> with zero client-side forks.</p>
+        </div>
+
+        <div class="card" style="display: grid; gap: 16px;">
+          <div class="tabs" role="tablist" aria-label="Protocol examples">
+            <button class="tab-btn" role="tab" aria-selected="true" aria-controls="proto-openai" id="tab-openai" data-tab-group="proto">OpenAI</button>
+            <button class="tab-btn" role="tab" aria-selected="false" aria-controls="proto-anthropic" id="tab-anthropic" data-tab-group="proto">Anthropic</button>
+            <button class="tab-btn" role="tab" aria-selected="false" aria-controls="proto-vertex" id="tab-vertex" data-tab-group="proto">Vertex AI</button>
+            <button class="tab-btn" role="tab" aria-selected="false" aria-controls="proto-mcp" id="tab-mcp" data-tab-group="proto">MCP 2025-11-25</button>
+            <button class="tab-btn" role="tab" aria-selected="false" aria-controls="proto-media" id="tab-media" data-tab-group="proto">Native Media CLI</button>
+          </div>
+
+          <div id="proto-openai" class="tab-panel" role="tabpanel" aria-labelledby="tab-openai" data-tab-group="proto">
+            <div class="code-box">
+              <div class="code-head">
+                <span>POST /v1/chat/completions &amp; POST /v1/responses</span>
+                <button class="copy-btn" type="button" data-copy='curl http://127.0.0.1:47821/v1/chat/completions -H "Authorization: Bearer $GEMINI_GATEWAY_API_KEY" -H "Content-Type: application/json" -d '\''{"model":"gemini-neon","thinking_level":2,"messages":[{"role":"user","content":"Summarize HTTP/2 multiplexing."}]}'\'''>Copy</button>
+              </div>
+              <pre><code>curl http://127.0.0.1:47821/v1/chat/completions \
+  -H "Authorization: Bearer $GEMINI_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gemini-neon",
+    "thinking_level": 2,
+    "messages": [{"role": "user", "content": "Summarize HTTP/2 multiplexing."}]
+  }'</code></pre>
+            </div>
+            <p style="font-size: 0.84rem; color: var(--muted);">Supports SSE streaming, structured JSON outputs, nonce-isolated tool calls, <code>native_search: true</code> with remapped citations, and inline PNG/JPEG/WebP/GIF/PDF/audio/short-video attachments.</p>
+          </div>
+
+          <div id="proto-anthropic" class="tab-panel" role="tabpanel" aria-labelledby="tab-anthropic" data-tab-group="proto" hidden>
+            <div class="code-box">
+              <div class="code-head">
+                <span>POST /v1/messages (Anthropic Messages API)</span>
+                <button class="copy-btn" type="button" data-copy='curl http://127.0.0.1:47821/v1/messages -H "x-api-key: $GEMINI_GATEWAY_API_KEY" -H "anthropic-version: 2023-06-01" -H "Content-Type: application/json" -d '\''{"model":"claude-sonnet-4-5","max_tokens":1024,"messages":[{"role":"user","content":"Reply with OK."}]}'\'''>Copy</button>
+              </div>
+              <pre><code>curl http://127.0.0.1:47821/v1/messages \
+  -H "x-api-key: $GEMINI_GATEWAY_API_KEY" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "claude-sonnet-4-5",
+    "max_tokens": 1024,
+    "messages": [{"role": "user", "content": "Reply with OK."}]
+  }'</code></pre>
+            </div>
+            <p style="font-size: 0.84rem; color: var(--muted);">Maps <code>claude-opus*</code> → <code>gemini-carbon</code>, <code>claude-sonnet*</code> → <code>gemini-neon</code>, and <code>claude-haiku*</code> → <code>gemini-hydrogen</code> with SSE thinking deltas, <code>tool_use</code>, and PDF/image document blocks.</p>
+          </div>
+
+          <div id="proto-vertex" class="tab-panel" role="tabpanel" aria-labelledby="tab-vertex" data-tab-group="proto" hidden>
+            <div class="code-box">
+              <div class="code-head">
+                <span>POST /v1beta/models/gemini-hydrogen:generateContent</span>
+                <button class="copy-btn" type="button" data-copy='curl "http://127.0.0.1:47821/v1beta/models/gemini-hydrogen:generateContent" -H "x-goog-api-key: $GEMINI_GATEWAY_API_KEY" -H "Content-Type: application/json" -d '\''{"contents":[{"role":"user","parts":[{"text":"Reply with OK."}]}]}'\'''>Copy</button>
+              </div>
+              <pre><code>curl "http://127.0.0.1:47821/v1beta/models/gemini-hydrogen:generateContent" \
+  -H "x-goog-api-key: $GEMINI_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"contents": [{"role": "user", "parts": [{"text": "Reply with OK."}]}]}'</code></pre>
+            </div>
+            <p style="font-size: 0.84rem; color: var(--muted);">Also serves <code>GET /v1beta/models</code>, <code>:streamGenerateContent?alt=sse</code>, and <code>:countTokens</code>.</p>
+          </div>
+
+          <div id="proto-mcp" class="tab-panel" role="tabpanel" aria-labelledby="tab-mcp" data-tab-group="proto" hidden>
+            <div class="code-box">
+              <div class="code-head">
+                <span>Stdio MCP client config (Claude Desktop, Cursor, Pi, OpenCode)</span>
+                <button class="copy-btn" type="button" data-copy='{"mcpServers":{"gemini-mcp":{"command":"gemini-gateway","args":["mcp"],"env":{"GEMINI_GATEWAY_URL":"http://127.0.0.1:47821","GEMINI_GATEWAY_API_KEY":"gsk_YOUR_KEY"}}}}'>Copy</button>
+              </div>
+              <pre><code>{
+  "mcpServers": {
+    "gemini-mcp": {
+      "command": "gemini-gateway",
+      "args": ["mcp"],
+      "env": {
+        "GEMINI_GATEWAY_URL": "http://127.0.0.1:47821",
+        "GEMINI_GATEWAY_API_KEY": "gsk_YOUR_KEY"
+      }
+    }
+  }
+}</code></pre>
+            </div>
+            <p style="font-size: 0.84rem; color: var(--muted);">Exposes <code>ask_gemini</code>, <code>gemini_search</code>, <code>gemini_youtube</code>, <code>gemini_generate_image</code>, <code>gemini_generate_music</code>, <code>gemini_generate_video</code>, <code>gemini_quota</code>, and async <code>gemini_task_start</code>/<code>status</code>/<code>cancel</code> over Streamable HTTP (<code>2025-11-25</code>) and concurrent stdio.</p>
+          </div>
+
+          <div id="proto-media" class="tab-panel" role="tabpanel" aria-labelledby="tab-media" data-tab-group="proto" hidden>
+            <div class="code-box">
+              <div class="code-head">
+                <span>One-shot chat, Nano Banana image, Lyria 3.5 music &amp; Veo video/GIF</span>
+                <button class="copy-btn" type="button" data-copy='gemini-gateway image "Minimal geometric lighthouse at dawn" -a 16:9 -o lighthouse.png'>Copy</button>
+              </div>
+              <pre><code>gemini-gateway chat "Summarize this report" --pdf quarterly.pdf -m gemini-hydrogen
+gemini-gateway image "Minimal geometric lighthouse at dawn" -a 16:9 -o lighthouse.png
+gemini-gateway music "Ambient synthwave arpeggio" --format mp3 --cover cover.png -o track.mp3
+gemini-gateway video "Ocean waves at golden hour" --format gif -a 16:9 -o waves.gif</code></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Models & Endpoints -->
+      <section id="models" class="section" data-title="Models &amp; Endpoints">
+        <div class="section-head">
+          <h2>Models, Media &amp; HTTP Endpoints</h2>
+          <p>Canonical model IDs, tier-aware routing rules, and native media generation surfaces.</p>
+        </div>
+
+        <div class="table-card">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Model / Family</th><th class="cell-num">Context / Output</th><th>Capabilities &amp; Routing</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>gemini-neon</code></td><td class="cell-num">512K</td><td>Default flagship (<code>gemini-argon</code>, <code>gemini-2.5-pro</code>, effort suffixes <code>-off</code>..<code>-max</code>). Supports <code>native_search</code> (levels 0–2) and <code>native_youtube</code> (level 2).</td></tr>
+                <tr><td><code>gemini-carbon</code></td><td class="cell-num">512K</td><td>Complex reasoning and code (eligible Pro/Ultra accounts; <code>claude-opus*</code> alias).</td></tr>
+                <tr><td><code>gemini-hydrogen</code></td><td class="cell-num">512K</td><td>Fast general model across Plus/Pro/Ultra; default for <code>gemini_search</code> and <code>native_youtube</code> (levels 0–2).</td></tr>
+                <tr><td><code>gemini-flash-lite</code></td><td class="cell-num">128K</td><td>Lightweight low-latency model (<code>gemini-2.5-flash-lite</code>).</td></tr>
+                <tr><td><code>nano-banana</code> / <code>nano-banana-pro</code></td><td class="cell-num">Image / I2I</td><td><code>POST /v1/images/generations</code> &amp; <code>gemini_generate_image</code> — up to 4 reference images, shared blob cache, origin-pinned downloads.</td></tr>
+                <tr><td><code>lyria</code> / <code>lyria-3.5</code></td><td class="cell-num">MP3 / MP4</td><td><code>POST /v1/music/generations</code> &amp; <code>gemini_generate_music</code> — audio or video track plus optional 1024×1024 album cover art.</td></tr>
+                <tr><td><code>veo</code> / <code>veo-3</code></td><td class="cell-num">MP4 / GIF</td><td><code>POST /v1/videos/generations</code> &amp; <code>gemini_generate_video</code> — 16:9 / 9:16 video or animated GIF89a, up to 3 reference images (Plus/Pro/Ultra).</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Filterable CLI Reference -->
+      <section id="cli" class="section" data-title="CLI Reference">
+        <div class="section-head">
+          <h2>CLI Reference</h2>
+          <p>Every operational workflow ships in the single <code>gemini-gateway</code> binary.</p>
+        </div>
+
+        <div class="table-card">
+          <div class="table-toolbar">
+            <strong id="cli-count" style="font-size: 0.84rem;">17 commands</strong>
+            <input id="cli-filter" class="search-input" type="search" placeholder="Filter CLI commands (e.g. login, video, mcp)..." aria-label="Filter CLI commands">
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Command</th><th>Description</th></tr>
+              </thead>
+              <tbody id="cli-tbody">
+                <tr><td><code>gemini-gateway init</code></td><td>Initialize private state directory (<code>~/.gemini-mcp</code>, mode <code>0700</code>).</td></tr>
+                <tr><td><code>gemini-gateway start [--daemon] [--auto-port] [--idle-timeout SECS]</code></td><td>Start HTTP/2 gateway in foreground or background daemon mode.</td></tr>
+                <tr><td><code>gemini-gateway stop</code> / <code>restart</code></td><td>Stop or restart the background daemon cleanly via <code>gateway.pid</code>.</td></tr>
+                <tr><td><code>gemini-gateway login [--label NAME] [--url ORIGIN] [--accept-terms|--no-accept-terms]</code></td><td>Interactive Google OAuth PKCE sign-in (loopback or remote callback URL paste).</td></tr>
+                <tr><td><code>gemini-gateway import-profile</code></td><td>Configure Google OAuth client profile JSON from stdin (server stopped).</td></tr>
+                <tr><td><code>gemini-gateway create-key [LABEL]</code></td><td>Create and print a caller <code>gsk_</code> API key once (server stopped).</td></tr>
+                <tr><td><code>gemini-gateway setup-clients [--pi|--opencode|--codex|--claude|--cursor|--relay|--all] [--remove] [--use-env-ref]</code></td><td>Atomically merge or remove managed client configs without clobbering existing entries.</td></tr>
+                <tr><td><code>gemini-gateway launch &lt;claude|codex|opencode|pi&gt; [--model M] [-- args...]</code></td><td>Zero-mutation single-session client launcher.</td></tr>
+                <tr><td><code>gemini-gateway chat [PROMPT] [-m MODEL] [-f FILE] [-i IMG] [--pdf PDF] [--json]</code></td><td>One-shot chat request supporting stdin, text files, images, and PDFs.</td></tr>
+                <tr><td><code>gemini-gateway image [PROMPT] [-r REF]... [-a RATIO] [-m MODEL] [-o PATH|-] [--json]</code></td><td>Generate or edit images via Nano Banana (<code>/v1/images/generations</code>).</td></tr>
+                <tr><td><code>gemini-gateway music [PROMPT] [--format mp3|mp4] [--cover PATH] [-o PATH|-] [--json]</code></td><td>Generate MP3/MP4 music tracks via Lyria 3.5 (<code>/v1/music/generations</code>).</td></tr>
+                <tr><td><code>gemini-gateway video [PROMPT] [-r REF]... [-a 16:9|9:16] [--format mp4|gif] [-o PATH|-] [--json]</code></td><td>Generate MP4 videos or animated GIFs via Veo (<code>/v1/videos/generations</code>).</td></tr>
+                <tr><td><code>gemini-gateway mcp</code></td><td>Concurrent newline-delimited stdio MCP bridge to <code>POST /mcp</code>.</td></tr>
+                <tr><td><code>gemini-gateway health</code> / <code>status</code></td><td>Probe local <code>/health</code> (Docker HEALTHCHECK) or <code>/ready</code> pool summary.</td></tr>
+                <tr><td><code>gemini-gateway env [--shell|--json|--write]</code></td><td>Print or write <code>0600</code> <code>gateway.env</code> exports.</td></tr>
+                <tr><td><code>gemini-gateway native-youtube [status|on|off|default]</code></td><td>Inspect or toggle Native YouTube analysis.</td></tr>
+                <tr><td><code>gemini-gateway --version</code></td><td>Print package version (<code>0.1.0</code>).</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Security & Supply Chain -->
+      <section id="security" class="section" data-title="Security &amp; Supply Chain">
+        <div class="section-head">
+          <h2>Security &amp; Supply-Chain Hardening</h2>
+          <p>Built with fail-closed defaults, verified release attestations, and strict lint/dependency enforcement in CI.</p>
+        </div>
+
+        <div class="feature-grid">
+          <div class="feature-card">
+            <span class="pill pill-teal">Memory &amp; TLS Safety</span>
+            <h3>Zero <code>unsafe</code> &amp; Pure-Rust TLS</h3>
+            <p><code>#![forbid(unsafe_code)]</code> across all 3 crates, <code>rustls</code> + <code>ring</code> TLS with zero OpenSSL, and release overflow checks enabled.</p>
+          </div>
+          <div class="feature-card">
+            <span class="pill pill-blue">Credential Isolation</span>
+            <h3>Zero Embedded OAuth Secrets</h3>
+            <p>Runtime env profiles stay strictly in memory (never written to <code>state.json</code>); persisted state uses <code>0700</code>/<code>0600</code> permissions, <code>scrypt</code>, and POSIX <code>flock</code>.</p>
+          </div>
+          <div class="feature-card">
+            <span class="pill pill-violet">Boundary Defense</span>
+            <h3>SSRF, Fail2Ban &amp; Scoped HMAC</h3>
+            <p>Strict origin-pinned media downloads, proxy SSRF IP filtering, global IP Fail2Ban, CSRF + Host/Origin checks, and expiring <code>gskt1.*</code> scoped tokens.</p>
+          </div>
+          <div class="feature-card">
+            <span class="pill pill-amber">Release Integrity</span>
+            <h3>CI Gate &amp; SLSA Provenance</h3>
+            <p>Protected <code>main</code> branch, pinned SHA GitHub Actions, <code>cargo-deny</code> advisory checks, MSRV 1.88/1.89 verification, <code>SHA256SUMS.txt</code>, and GitHub SLSA attestations.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Disclaimer -->
+      <section id="disclaimer" class="section" data-title="Disclaimer">
+        <div class="notice notice-amber">
+          <strong>Disclaimer — Use at Your Own Risk</strong>
+          <p>
+            Gemini-mcp is an independent open-source project and is <strong>not affiliated with, endorsed by, or sponsored by Google LLC, OpenAI, or Anthropic</strong>.
+            This software is provided <strong>"AS IS"</strong>, without warranty of any kind, express or implied. <strong>Use it entirely at your own risk.</strong>
+          </p>
+          <p>
+            You are solely responsible for complying with Google's Terms of Service, usage policies, rate limits, privacy obligations, and applicable laws in your jurisdiction.
+            Review all authentication, loopback binding, TLS/reverse-proxy, and API key scoping settings before exposing the gateway beyond localhost.
+          </p>
+        </div>
+      </section>
+
+      <footer class="site-footer">
+        <span>Gemini-mcp · MIT License · Copyright (c) 2024 Elkaix — Org PyModel LLC</span>
+        <div class="footer-links">
+          <a href="https://github.com/PyModel/gemini-mcp" target="_blank" rel="noopener">Repository</a>
+          <a href="https://github.com/PyModel/gemini-mcp/releases" target="_blank" rel="noopener">Releases</a>
+          <a href="https://github.com/PyModel/gemini-mcp/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a>
+          <a href="https://github.com/PyModel/gemini-mcp/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <!-- Accessible full-screen screenshot lightbox -->
+  <dialog id="lightbox" class="lightbox" aria-labelledby="lightbox-title">
+    <div class="lightbox-bar">
+      <strong id="lightbox-title">Operations Console</strong>
+      <div class="lightbox-controls">
+        <button id="lb-prev" class="btn btn-quiet" type="button" aria-label="Previous screenshot">Prev</button>
+        <button id="lb-next" class="btn btn-quiet" type="button" aria-label="Next screenshot">Next</button>
+        <button id="lb-close" class="btn" type="button" aria-label="Close lightbox">Close</button>
+      </div>
+    </div>
+    <div class="lightbox-body">
+      <img id="lb-img" src="./assets/admin-accounts.png" alt="">
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>
