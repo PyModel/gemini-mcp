@@ -70,6 +70,26 @@ def assert_source_copy() -> None:
     assert "cargo build --release --locked --bin gemini-gateway" in copied.splitlines()
 
 
+def windows_setup_commands() -> list[str]:
+    page = DOCS_HTML_PATH.read_text(encoding="utf-8")
+    panel = page.split('id="install-windows"', 1)[1].split('id="install-source"', 1)[0]
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    guide = readme.split("### Windows\n", 1)[1].split("### Verify Release Downloads", 1)[0]
+    for doc in (guide, panel):
+        for setting in ("GATEWAY_OAUTH_CLIENT_ID=", "GATEWAY_OAUTH_CLIENT_SECRET="):
+            assert 0 <= doc.find(setting) < doc.find("GATEWAY_ENV_FILE"), f"Missing setup before startup: {setting}"
+        for step in ("-Mode wsl -Distro Ubuntu", "http://127.0.0.1:47821/health",
+                     "OAUTH_PROFILE_REQUIRED", "ERR_CONNECTION_REFUSED", "http://127.0.0.1:47821/mcp"):
+            assert step in doc, f"Windows instructions omit {step}"
+
+    blocks = re.findall(r"```powershell\n(.*?)\n```", guide, re.S)
+    copied = [html.unescape(value) for value in re.findall(r'data-copy="([^"]+)"', panel)]
+    assert copied == blocks, "Windows Copy commands must match the README PowerShell blocks"
+    for cmd in copied:
+        assert "&&" not in cmd and f"<pre><code>{cmd}</code></pre>" in html.unescape(panel), cmd
+    return blocks
+
+
 def assert_docs_wsl_oneliner() -> None:
     html = DOCS_HTML_PATH.read_text(encoding="utf-8")
     m = re.search(r"data-copy='(wsl [^']+)'", html)
@@ -93,7 +113,7 @@ def assert_docs_wsl_oneliner() -> None:
     print("PASS: docs/index.html direct WSL2 one-liner syntax and Windows quoting safety")
 
 
-def run_powershell_checks(shell_bin: str) -> None:
+def run_powershell_checks(shell_bin: str, commands: list[str]) -> None:
     label = Path(shell_bin).name
     is_win = os.name == "nt"
 
@@ -101,6 +121,7 @@ def run_powershell_checks(shell_bin: str) -> None:
     #    with zero ExitStatementAst nodes and zero assignments to automatic variable $args.
     parse_and_ast_script = r"""
 $ErrorActionPreference = 'Stop'
+[void][scriptblock]::Create($env:TEST_WINDOWS_COMMANDS)
 $bytes = [System.IO.File]::ReadAllBytes($env:TEST_PS1_PATH)
 foreach ($encName in @('ISO-8859-1', 'UTF-8')) {
   $enc = if ($encName -eq 'UTF-8') { [System.Text.Encoding]::UTF8 } else { [System.Text.Encoding]::GetEncoding('ISO-8859-1') }
@@ -128,7 +149,7 @@ foreach ($encName in @('ISO-8859-1', 'UTF-8')) {
 }
 Write-Output 'AST_OK'
 """
-    env = clean_env({"TEST_PS1_PATH": str(PS1_PATH)})
+    env = clean_env({"TEST_PS1_PATH": str(PS1_PATH), "TEST_WINDOWS_COMMANDS": "\n".join(commands)})
     res = run([shell_bin, "-NoProfile", "-Command", parse_and_ast_script], env=env)
     assert res.returncode == 0 and "AST_OK" in res.stdout, (
         f"{label} parse/AST check failed:\nstdout={res.stdout}\nstderr={res.stderr}"
@@ -830,6 +851,7 @@ def main() -> int:
     assert_ps1_bytes_and_static_invariants()
     assert_source_copy()
     assert_docs_wsl_oneliner()
+    commands = windows_setup_commands()
 
     ps_shells: list[str] = []
     if os.name == "nt":
@@ -846,7 +868,7 @@ def main() -> int:
 
     if ps_shells:
         for shell_bin in ps_shells:
-            run_powershell_checks(shell_bin)
+            run_powershell_checks(shell_bin, commands)
     else:
         print("NOTE: pwsh not installed; ran static PowerShell byte/ASCII checks (Windows CI runs PS 5.1 + PS 7)")
 
