@@ -17,7 +17,7 @@ brew install cargo-dist        # optional: preview/regenerate .github/workflows/
 ### Build Commands
 
 - **Full gate**: `./scripts/check.sh`. CI runs the same script. Run it before you submit a Rust change.
-  - **No short timeout**: it runs the workspace three times and the 1.89 MSRV tests in parallel.
+  - **No short timeout**: it runs the workspace three times plus the 1.88 and 1.89 MSRV tests sequentially.
   - The script puts rustup's `cargo` ahead of Homebrew's. Call it from any shell.
   - **Offline**: when `cargo deny` cannot fetch the advisory database and `CI` is unset, the script warns and checks against the cached copy (`--frozen`). In CI a failed fetch fails the gate.
 - **Debug build**: `cargo build --workspace --locked`
@@ -38,7 +38,7 @@ cargo deny --locked check            # advisories, licenses, duplicate versions,
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 cargo test --workspace --locked      # then --no-default-features, then --all-features
 cargo +1.88.0 test --locked -p openai-usage-rs -p prompt-tool-schema-rs
-cargo +1.89.0 test --locked -p gemini-gateway   # own target dir, runs in parallel
+cargo +1.89.0 test --locked -p gemini-gateway   # own target dir
 ```
 
 ### Changes that need a rebuild
