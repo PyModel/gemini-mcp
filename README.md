@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="Gemini-mcp — Standalone Pure Rust HTTP/2 Gateway, OpenAI API, and MCP Server" width="100%">
+  <img src="assets/banner.svg" alt="Gemini-mcp — Standalone Pure Rust HTTP/2 Gateway, Multi-Protocol AI APIs, Native Media, and MCP Server" width="100%">
 </p>
 
 <p align="center">
@@ -7,13 +7,13 @@
   <img src="https://img.shields.io/badge/Rust-1.89%2B-f74c00?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.89+">
   <img src="https://img.shields.io/badge/unsafe__code-forbid-10b981?style=flat-square" alt="unsafe_code = forbid">
   <img src="https://img.shields.io/badge/TLS-rustls%20%2B%20ring%20(Zero%20OpenSSL)-6366f1?style=flat-square" alt="Zero OpenSSL">
-  <img src="https://img.shields.io/badge/Protocol-HTTP%2F2%20%7C%20OpenAI%20%7C%20Anthropic%20%7C%20Vertex%20%7C%20MCP-02b8cc?style=flat-square" alt="HTTP/2 | OpenAI | Anthropic | Vertex | MCP">
+  <img src="https://img.shields.io/badge/Protocol-HTTP%2F2%20%7C%20OpenAI%20%7C%20Anthropic%20%7C%20Vertex%20%7C%20MCP%202025--11--25-02b8cc?style=flat-square" alt="HTTP/2 | OpenAI | Anthropic | Vertex | MCP 2025-11-25">
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License">
 </p>
 
 ---
 
-**Gemini-mcp** is a single-binary pure Rust gateway (`gemini-gateway`) that exposes Google Gemini over **OpenAI-compatible**, **Anthropic Messages**, and **Vertex / Gemini** APIs, a **Streamable HTTP & legacy SSE MCP server**, a **concurrent stdio MCP bridge**, and an **embedded Admin UI** — with zero Node.js runtime and zero OpenSSL C dependencies.
+**Gemini-mcp** is a single-binary pure Rust gateway (`gemini-gateway`) that exposes Google Gemini over **OpenAI-compatible**, **Anthropic Messages**, and **Vertex / Gemini** APIs, native **image / music / video / animated GIF** generation endpoints, a **Streamable HTTP (`2025-11-25`) & legacy SSE MCP server**, a **concurrent stdio MCP bridge**, and an **embedded Operations Console** — with zero Node.js runtime and zero OpenSSL C dependencies.
 
 > **Disclaimer — Use at Your Own Risk**
 >
@@ -28,57 +28,99 @@
 ```text
 1. Build        cargo build --release --locked --bin gemini-gateway
                     │
-2. Initialize   ./target/release/gemini-gateway init
+2. Configure    cp .env.example .env && chmod 600 .env
+                Set GATEWAY_OAUTH_CLIENT_ID & GATEWAY_OAUTH_CLIENT_SECRET (or import-profile)
                     │
-3. Start        ./target/release/gemini-gateway start        (or: start --daemon)
+3. Initialize   ./target/release/gemini-gateway init
                     │
-4. Sign in      Open http://127.0.0.1:47821/admin/  →  Click "Google sign-in"
+4. Start        ./target/release/gemini-gateway start        (or: start --daemon)
                     │
-5. Mint key     API keys → Create key  →  Copy gsk_...
+5. Sign in      Open http://127.0.0.1:47821/admin/  →  Click "+ Add account"
                     │
-6. Connect      Run setup-clients --all, launch <client>, or point any SDK at :47821
+6. Mint key     API keys → Create key  →  Copy gsk_...
+                    │
+7. Connect      Run setup-clients --all, launch <client>, or point any SDK / MCP client at :47821
 ```
 
 ---
 
-## Admin Console Screenshots
+## Operations Console Screenshots
 
-> Real captures from the embedded Operations Console (`http://127.0.0.1:47821/admin/`) with account emails blurred.
+> 2× Retina captures from the embedded Operations Console (`http://127.0.0.1:47821/admin/?demo=1`) using synthetic preview fixtures (zero real account emails or secrets).
+>
+> **UI highlights:** Hover-reveal slim sidebar (`214px` edge dock + header toggle), sticky frosted-glass breadcrumb bar on scroll, keyboard-accessible custom dropdowns, light and dark themes, live quota inspector drawer, and 8 operational views.
 
-### Multi-Account Pool & Live Google Quota Snapshots
+### Multi-Account Pool & Live Quota Bars (Light Theme)
 <p align="center">
-  <img src="assets/admin-accounts.png" alt="Gemini-mcp Admin UI — Multi-account pool, official Ultra tier badges, live quota bars, terms status, and failover banner" width="100%">
+  <img src="assets/admin-accounts.png" alt="Gemini-mcp Operations Console — Multi-account pool with Google AI Pro/Plus badges, live usage bars, custom dropdown filters, and collapsed hover-reveal sidebar hint" width="100%">
 </p>
 
-### Account Inspector Drawer (Live Quota Windows & Unit Budgets)
+### Dark Theme & Sticky Frosted-Glass Breadcrumb Header on Scroll
 <p align="center">
-  <img src="assets/admin-account-drawer.png" alt="Gemini-mcp Admin UI — Account detail drawer with live Google usage windows and remaining budgets" width="100%">
+  <img src="assets/admin-accounts-dark.png" alt="Gemini-mcp Operations Console — Dark mode scrolled view showcasing the sticky frosted-glass breadcrumb bar, collapsed sidebar edge handle, and usage cards" width="100%">
+</p>
+
+### Account Inspector Drawer (Usage Windows & Per-Model Telemetry)
+<p align="center">
+  <img src="assets/admin-account-drawer.png" alt="Gemini-mcp Operations Console — Account detail drawer showing live usage windows, official tier status, routing status, and account controls" width="100%">
 </p>
 
 <details>
-<summary>More Admin UI views (Overview, API Keys, Live Test Request Playground, Settings)</summary>
+<summary>All remaining Operations Console views (Overview, Requests, Sessions, API Keys, Client Setup, Test Request, Settings)</summary>
 
-#### Operations Overview & Per-Model Reliability
+#### Overview & Per-Model Reliability
 <p align="center">
-  <img src="assets/admin-overview.png" alt="Gemini-mcp Admin UI — Operations overview and per-model traffic and reliability cards" width="100%">
+  <img src="assets/admin-overview.png" alt="Gemini-mcp Operations Console — Gateway summary and per-model traffic and reliability cards" width="100%">
 </p>
 
-#### API Keys & Endpoint Copy Bar
+#### Requests & Errors Feed
 <p align="center">
-  <img src="assets/admin-keys.png" alt="Gemini-mcp Admin UI — API keys management and OpenAI / MCP endpoint bar" width="100%">
+  <img src="assets/admin-requests.png" alt="Gemini-mcp Operations Console — Request metadata feed with status, model, and account filters" width="100%">
 </p>
 
-#### Live Test Request Playground
+#### Sessions & Failovers
 <p align="center">
-  <img src="assets/admin-playground.png" alt="Gemini-mcp Admin UI — Live test request playground with gemini-neon HTTP 200 completion" width="100%">
+  <img src="assets/admin-sessions.png" alt="Gemini-mcp Operations Console — Session routing preferences and failover visibility" width="100%">
 </p>
 
-#### Resource Limits & Gateway Settings
+#### API Keys & Copyable Endpoint Bar
 <p align="center">
-  <img src="assets/admin-settings.png" alt="Gemini-mcp Admin UI — Resource limits, queue, and retry settings" width="100%">
+  <img src="assets/admin-keys.png" alt="Gemini-mcp Operations Console — API keys lifecycle management and OpenAI / MCP endpoint bar" width="100%">
+</p>
+
+#### Client Setup Reference
+<p align="center">
+  <img src="assets/admin-clients.png" alt="Gemini-mcp Operations Console — Client setup snippets for cURL, Python, JavaScript, HTTP MCP, and stdio MCP" width="100%">
+</p>
+
+#### Interactive Test Request Playground
+<p align="center">
+  <img src="assets/admin-playground.png" alt="Gemini-mcp Operations Console — Interactive test request runner with completed response card" width="100%">
+</p>
+
+#### Gateway Settings & Traffic Shaping
+<p align="center">
+  <img src="assets/admin-settings.png" alt="Gemini-mcp Operations Console — Resource limits, queue shaping, downgrade backoff, and runtime settings" width="100%">
 </p>
 
 </details>
+
+---
+
+## Current Capabilities & Workspace Status
+
+| Crate | MSRV | Role |
+|---|---|---|
+| `app` (`gemini-gateway`) | `1.89` | Pure Rust HTTP/2 gateway binary, multi-protocol APIs, native media pipelines, Streamable/SSE/stdio MCP, CLI, and embedded Operations Console |
+| `openai-usage-rs` | `1.88` | Pure Rust token and image usage accounting library |
+| `prompt-tool-schema-rs` | `1.88` | Pure Rust prompt-tool JSON Schema compiler and strict argument validator |
+
+**Security & Reliability Guarantees**
+- `#![forbid(unsafe_code)]` workspace-wide, `rustls` + `ring` TLS (zero OpenSSL), and `cargo-deny` license/advisory/source enforcement.
+- Zero hardcoded OAuth credentials in source or binaries; configure credentials at runtime via `GATEWAY_OAUTH_CLIENT_ID` / `GATEWAY_OAUTH_CLIENT_SECRET` (kept in memory, never written to `state.json`) or `gemini-gateway import-profile`.
+- Private `0700` state directory, `0600` `state.json` and audit logs, POSIX `flock` locking, atomic rollback on save failure, global IP Fail2Ban, and scoped expiring HMAC tokens (`gskt1.*`).
+- Zero-dependency structural validation for PNG, JPEG, WebP, GIF87a/GIF89a, PDF (`application/pdf`), 7 audio formats, and 4 short-video formats, paired with per-account SHA-256 Scotty blob caching and SSRF-checked origin-pinned downloads.
+- Grounding span marker stripping with UTF-8 citation offset remapping, unfinished trailing URL preview holds, `complete_grace` / `asset_idle` stalled media stream recovery, and irreversible post-commit retry boundaries (`X-Should-Retry: false`).
 
 ---
 
@@ -97,10 +139,13 @@
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
    source "$HOME/.cargo/env"
    ```
-2. Build, initialize, and start:
+2. Build, configure OAuth in `.env`, initialize, and start:
    ```bash
-   git clone <repo-url> gemini-mcp
+   git clone https://github.com/PyModel/gemini-mcp.git
    cd gemini-mcp
+
+   cp .env.example .env && chmod 600 .env
+   # Set GATEWAY_OAUTH_CLIENT_ID and GATEWAY_OAUTH_CLIENT_SECRET in .env
 
    cargo build --release --locked --bin gemini-gateway
    ./target/release/gemini-gateway init
@@ -133,13 +178,15 @@
    # Arch Linux
    sudo pacman -S --needed base-devel ca-certificates curl
    ```
-2. Install Rust, build, initialize, and start:
+2. Install Rust, configure `.env`, build, initialize, and start:
    ```bash
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
    source "$HOME/.cargo/env"
 
-   git clone <repo-url> gemini-mcp
+   git clone https://github.com/PyModel/gemini-mcp.git
    cd gemini-mcp
+   cp .env.example .env && chmod 600 .env
+   # Set GATEWAY_OAUTH_CLIENT_ID and GATEWAY_OAUTH_CLIENT_SECRET in .env
 
    cargo build --release --locked --bin gemini-gateway
    ./target/release/gemini-gateway init
@@ -150,7 +197,7 @@
      ```bash
      ssh -L 47821:127.0.0.1:47821 -L 18765:127.0.0.1:18765 user@your-linux-host
      ```
-     Then open `http://127.0.0.1:47821/admin/` in your local browser and click **Google sign-in**.
+     Then open `http://127.0.0.1:47821/admin/` in your local browser and click **+ Add account**.
    - **CLI callback URL paste (no tunnel needed):**
      ```bash
      ./target/release/gemini-gateway login --url http://127.0.0.1:47821
@@ -191,8 +238,11 @@ WSL2 provides full POSIX `0700`/`0600` secret file permissions, `flock` state lo
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
    source "$HOME/.cargo/env"
 
-   git clone <repo-url> ~/gemini-mcp
+   git clone https://github.com/PyModel/gemini-mcp.git ~/gemini-mcp
    cd ~/gemini-mcp
+   cp .env.example .env && chmod 600 .env
+   # Set GATEWAY_OAUTH_CLIENT_ID and GATEWAY_OAUTH_CLIENT_SECRET in .env
+
    cargo build --release --locked --bin gemini-gateway
    ./target/release/gemini-gateway init
    ./target/release/gemini-gateway start --daemon
@@ -204,13 +254,15 @@ Use the included `Dockerfile` and hardened `compose.yaml` (`read_only: true`, `c
 
 ```bash
 cp .env.example .env && chmod 600 .env
-# Edit .env and set GATEWAY_ADMIN_PASSWORD (12-256 characters; required for container bind)
+# Edit .env and set:
+#   GATEWAY_ADMIN_PASSWORD (12-256 characters; required for container bind)
+#   GATEWAY_OAUTH_CLIENT_ID and GATEWAY_OAUTH_CLIENT_SECRET
 docker compose up --build -d
 ```
 On Windows PowerShell:
 ```powershell
 Copy-Item .env.example .env
-# Edit .env and set GATEWAY_ADMIN_PASSWORD (12-256 characters)
+# Edit .env and set GATEWAY_ADMIN_PASSWORD, GATEWAY_OAUTH_CLIENT_ID, and GATEWAY_OAUTH_CLIENT_SECRET
 docker compose up --build -d
 ```
 Then open `http://127.0.0.1:47821/admin/` (or run `docker compose exec gateway gemini-gateway login --url http://127.0.0.1:47821`).
@@ -224,13 +276,14 @@ Then open `http://127.0.0.1:47821/admin/` (or run `docker compose exec gateway g
 1. Configure your Google OAuth client profile using either method:
    - **Environment / `.env` (recommended):** copy `.env.example` to `.env`, run `chmod 600 .env`, and set `GATEWAY_OAUTH_CLIENT_ID` and `GATEWAY_OAUTH_CLIENT_SECRET` (optionally `GATEWAY_OAUTH_SCOPES`), then start or restart the gateway.
    - **Persisted state JSON (server stopped):** pipe a validated profile object (`context: 2`, `enableFst: true`, `clientId`, `clientSecret`, `scopes`) into `./target/release/gemini-gateway import-profile < profile.json`.
-2. Open **`http://127.0.0.1:47821/admin/`** and go to **Accounts**.
-3. Click **Google sign-in** and complete Google login/MFA in the browser tab.
-4. Click **Test** on the account card to verify live upstream connectivity.
-   - If Google returns `403 NATIVE_TERMS_REQUIRED` (`grpc-status: 9`), open `https://gemini.google.com/` signed into that Google account, accept Google's Gemini Terms once, and click **Test** again.
-5. Repeat **Google sign-in** to add multiple accounts:
+2. Open **`http://127.0.0.1:47821/admin/`** (opens directly to **Accounts**).
+3. Click **+ Add account** and complete Google login/MFA in the browser tab.
+4. Click **Test model** on the account card (or inspect live usage windows via **Details**) to verify live upstream connectivity.
+   - If Google returns `403 NATIVE_TERMS_REQUIRED` (`grpc-status: 9`), accept Gemini Terms from the account card or open `https://gemini.google.com/` signed into that account, then test again.
+5. Repeat **+ Add account** to add multiple accounts:
    - Equal-priority healthy accounts spread concurrent requests automatically via live `inFlight` tracking.
-   - Quota, terms, auth, and transient upstream failures automatically fail over across both non-streaming and streaming endpoints (OpenAI, Anthropic, Vertex, MCP) and record persisted cooldowns.
+   - Confirmed Free and Plus tiers are kept out of `gemini-neon` and `gemini-carbon` routing while remaining eligible for `gemini-hydrogen` and `gemini-flash-lite`.
+   - Quota, terms, auth, and transient upstream failures fail over cleanly across streaming and non-streaming routes and persist cooldown backoff.
 6. Go to **API keys → Create key** (or run `./target/release/gemini-gateway create-key "My Client"` while stopped) and copy your `gsk_...` caller key.
 
 ---
@@ -381,33 +434,48 @@ curl http://127.0.0.1:47821/v1/chat/completions \
     "messages": [{"role": "user", "content": "Reply with OK."}]
   }'
 
-# Or via the built-in CLI (supports stdin and --file text/image/PDF attachments)
+# Built-in CLI (supports stdin, text files, images, PDFs, and native media generation)
 ./target/release/gemini-gateway chat "Reply with OK." -m gemini-hydrogen
+./target/release/gemini-gateway image "Minimal geometric lighthouse at dawn" -a 16:9 -o lighthouse.png
+./target/release/gemini-gateway music "Ambient synthwave arpeggio" --format mp3 -o track.mp3
+./target/release/gemini-gateway video "Ocean waves at golden hour" --format gif -o waves.gif
 ```
 
 ---
 
-## Models & Endpoints
+## Models, Media & Endpoints
+
+### Chat & Reasoning Models
 
 | Model ID | Context | Notes |
 |---|---:|---|
-| `gemini-neon` | 512K | Default flagship (`gemini-argon` alias and effort suffixes `-off`..`-max` supported) |
-| `gemini-carbon` | 512K | Code & complex tasks (eligible Pro/Ultra accounts) |
-| `gemini-hydrogen` | 512K | Fast general model; supports `native_search` & `native_youtube` |
-| `gemini-flash-lite` | 128K | Lightweight fast model |
+| `gemini-neon` | 512K | Default flagship (`gemini-argon`, `gemini-4-neon`, `gemini-2.5-pro`, `gemini-auto`, `claude-sonnet*`, effort suffixes `-off`..`-max`); supports `native_search` (levels 0–2) and `native_youtube` (level 2) |
+| `gemini-carbon` | 512K | Code & complex tasks (`gemini-4-carbon`, `claude-opus*`; eligible Pro/Ultra accounts) |
+| `gemini-hydrogen` | 512K | Fast general model (`gemini-4-hydrogen`, `gemini-2.5-flash`, `claude-haiku*`); supports `native_search` & `native_youtube` (levels 0–2) |
+| `gemini-flash-lite` | 128K | Lightweight fast model (`gemini-2.5-flash-lite`) |
+
+### Native Media Models
+
+| Endpoint / Tool | Models | Output & Input Capabilities |
+|---|---|---|
+| `POST /v1/images/generations` · `gemini_generate_image` | `nano-banana`, `nano-banana-pro`, `gemini-auto` | Image generation & I2I editing (`b64_json`, aspect ratios / OpenAI sizes, up to 4 reference images, shared blob cache) |
+| `POST /v1/music/generations` · `gemini_generate_music` | `lyria`, `lyria-3.5`, `gemini-auto` | Native music generation (`mp3` audio or `mp4` track + optional `1024×1024` cover art) |
+| `POST /v1/videos/generations` · `gemini_generate_video` | `veo`, `veo-3` | Native MP4 video & animated GIF (`16:9` / `9:16`, optional up to 3 reference images for I2V/R2V, paid Plus/Pro/Ultra accounts) |
+
+### HTTP & MCP Endpoints
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /admin/` | Embedded English-only Operations Console |
-| `POST /v1/chat/completions` | OpenAI Chat Completions (JSON, SSE, structured outputs, nonce-isolated prompt tools, image/GIF/PDF/audio/video attachments) |
-| `POST /v1/responses` | OpenAI Responses API (JSON & SSE, inline image/GIF & PDF `input_file`) |
-| `POST /v1/images/generations` | Native Nano Banana image generation & I2I editing (up to 4 reference images, `b64_json`, origin-pinned downloads) |
-| `POST /v1/music/generations` | Native Lyria 3.5 music generation (`mp3`/`mp4`, optional `1024x1024` cover art) |
-| `POST /v1/videos/generations` | Native Veo MP4 video & animated GIF generation (`16:9`/`9:16`, up to 3 reference images, paid Plus/Pro/Ultra accounts) |
+| `GET /admin/` | Embedded Operations Console (8 views, hover-reveal sidebar, sticky frosted-glass breadcrumb header, light & dark themes, `?demo=1` preview) |
+| `POST /v1/chat/completions` | OpenAI Chat Completions (JSON, SSE, structured outputs, nonce-isolated prompt tools, image/GIF/PDF/audio/short-video attachments) |
+| `POST /v1/responses` | OpenAI Responses API (JSON & SSE, inline image/GIF & PDF `input_file`, `native_search` with citations) |
+| `POST /v1/images/generations` | Native Nano Banana image generation & reference-image editing |
+| `POST /v1/music/generations` | Native Lyria 3.5 music generation (`mp3`/`mp4`) |
+| `POST /v1/videos/generations` | Native Veo MP4 video & animated GIF generation |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Native Anthropic Messages API (`x-api-key`, SSE, `tool_use`, thinking deltas, image/PDF blocks) |
 | `GET /v1beta/models`, `POST /v1beta/models/*:generateContent` | Gemini / Vertex AI REST & `:streamGenerateContent?alt=sse` (`x-goog-api-key`) |
 | `GET /v1/models` | Advertised model catalog |
-| `POST /mcp`, `GET /mcp`, `DELETE /mcp` | Stateful Streamable HTTP MCP (protocol revisions up to `2025-11-25`: `ask_gemini`, `gemini_search`, `gemini_generate_image`, `gemini_generate_music`, `gemini_generate_video`, `gemini_youtube`, `gemini_quota`, `gemini_task_start`/`status`/`cancel`) |
+| `POST /mcp`, `GET /mcp`, `DELETE /mcp` | Stateful Streamable HTTP MCP (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`): `ask_gemini`, `gemini_search`, `gemini_youtube`, `gemini_generate_image`, `gemini_generate_music`, `gemini_generate_video`, `gemini_quota`, `gemini_task_start` / `status` / `cancel` |
 | `GET /sse`, `POST /messages` | Optional legacy MCP SSE transport |
 | `GET /health`, `GET /ready` | Liveness and pool readiness probes |
 
@@ -420,14 +488,14 @@ curl http://127.0.0.1:47821/v1/chat/completions \
 | `gemini-gateway init` | Initialize private state directory (`~/.gemini-mcp`) |
 | `gemini-gateway start [--daemon] [--auto-port] [--idle-timeout SECS]` | Start HTTP/2 gateway in foreground or background daemon mode |
 | `gemini-gateway stop` / `restart` | Stop or restart background daemon via `gateway.pid` |
-| `gemini-gateway login [--label NAME] [--url ORIGIN]` | Interactive Google OAuth sign-in (loopback or remote callback URL paste) |
+| `gemini-gateway login [--label NAME] [--url ORIGIN] [--accept-terms\|--no-accept-terms]` | Interactive Google OAuth sign-in (loopback or remote callback URL paste) |
 | `gemini-gateway create-key [LABEL]` | Create and print a caller `gsk_` API key (server stopped) |
 | `gemini-gateway setup-clients [--pi\|--opencode\|--codex\|--claude\|--cursor\|--relay\|--all] [--remove] [--use-env-ref]` | Auto-configure or clean up client configs atomically |
 | `gemini-gateway launch <claude\|codex\|opencode\|pi> [--model M] [-- args...]` | Zero-mutation single-session client launcher |
-| `gemini-gateway chat [PROMPT] [-m MODEL] [-f FILE] [--json]` | One-shot chat request via the local gateway |
-| `gemini-gateway image [PROMPT] [-r/-i IMAGE]... [-a RATIO] [-o PATH] [--force] [--json]` | Native Nano Banana image generation and editing via `/v1/images/generations` |
-| `gemini-gateway music [PROMPT] [--format mp3\|mp4] [--cover PATH] [-o PATH] [--force] [--json]` | Native Lyria 3.5 music generation via `/v1/music/generations` |
-| `gemini-gateway video [PROMPT] [-r/-i IMAGE]... [-a 16:9\|9:16] [--format mp4\|gif] [--thumbnail PATH] [-o PATH] [--force] [--json]` | Native Veo video and animated GIF generation via `/v1/videos/generations` |
+| `gemini-gateway chat [PROMPT] [-m MODEL] [-f FILE] [-i IMG] [--pdf PDF] [--json]` | One-shot chat request with optional file, image, or PDF attachments |
+| `gemini-gateway image [PROMPT] [-r/-i IMAGE]... [-a RATIO] [-m MODEL] [-o PATH\|-] [--force] [--json]` | Native Nano Banana image generation and editing via `/v1/images/generations` |
+| `gemini-gateway music [PROMPT] [--format mp3\|mp4] [--cover PATH] [-o PATH\|-] [--force] [--json]` | Native Lyria 3.5 music generation via `/v1/music/generations` |
+| `gemini-gateway video [PROMPT] [-r/-i IMAGE]... [-a 16:9\|9:16] [--format mp4\|gif] [--thumbnail PATH] [-o PATH\|-] [--force] [--json]` | Native Veo video and animated GIF generation via `/v1/videos/generations` |
 | `gemini-gateway env [--shell\|--json\|--write]` | Print or write `0600` `gateway.env` |
 | `gemini-gateway health` / `status` | Probe local `/health` (Docker `HEALTHCHECK`) or `/ready` |
 | `gemini-gateway mcp` | Async concurrent stdio MCP bridge (`POST /mcp`, supports `notifications/cancelled`) |
@@ -462,9 +530,8 @@ rustup toolchain install 1.88.0 1.89.0 --profile minimal
 cargo build --release --locked --bin gemini-gateway
 ```
 
-The script checks source size, formatting, compilation and Clippy. It tests default, disabled and all features,
-then tests the helpers on Rust 1.88 and the gateway on Rust 1.89.
-See [AGENTS.md](AGENTS.md) for focused tests and optional Node comparisons.
+The script checks source size (1,000-line cap), formatting, compilation, Clippy (`-D warnings` on default and `--all-features`), `cargo-deny`, rustdoc, and workspace tests across default, `--no-default-features`, and `--all-features`, then verifies MSRV `1.88.0` on the helper crates and `1.89.0` on `gemini-gateway`.
+See [AGENTS.md](AGENTS.md) for focused test targets and development contracts.
 
 ## License
 
