@@ -1,0 +1,419 @@
+//! Pure SSE chunk formatting, backpressure sender, and prefix-hold helpers shared by
+//! `streaming.rs` (`Chat Completions` and `Responses` streaming).
+
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::http::StatusCode;
+use axum::response::Response;
+use bytes::Bytes;
+use futures_core::Stream;
+use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
+
+use crate::gateway::environment::EnvSnapshot;
+use crate::gateway::error::GatewayFault;
+use crate::gateway::provider::ExecutionOutcome;
+use crate::gateway::telemetry::{RequestSample, TelemetryStore, now_iso};
+use crate::openai::response::{
+    UsageInclusion, build_chat_sse_body, build_responses_sse_body, format_responses_event,
+};
+#[cfg(test)]
+use crate::openai::text_filter::safe_streaming_trigger_end;
+
+const DEFAULT_SSE_SEND_TIMEOUT_MS: u64 = 15_000;
+
+pub(crate) fn resolve_sse_send_timeout(env: &EnvSnapshot) -> Duration {
+    let ms = env
+        .get("GATEWAY_SSE_SEND_TIMEOUT_MS")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_SSE_SEND_TIMEOUT_MS, |v| v.clamp(50, 60_000));
+    Duration::from_millis(ms)
+}
+
+/// Owned active-request counter guard that stays alive for the duration of a request/stream
+/// and wakes queued waiters on drop (`A-013`).
+pub(crate) struct OwnedActiveGuard {
+    active: Arc<AtomicU64>,
+    slot_freed: Arc<tokio::sync::Notify>,
+}
+
+impl OwnedActiveGuard {
+    pub fn new(active: Arc<AtomicU64>, slot_freed: Arc<tokio::sync::Notify>) -> Self {
+        Self { active, slot_freed }
+    }
+}
+
+impl Drop for OwnedActiveGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        self.slot_freed.notify_one();
+    }
+}
+
+/// Records `CLIENT_DISCONNECTED` (499) telemetry if a downstream SSE consumer drops mid-stream (`A-022`).
+pub(crate) struct AbortTelemetryGuard {
+    pub telemetry_mu: Arc<Mutex<TelemetryStore>>,
+    pub total_errors: Arc<AtomicU64>,
+    pub request_id: String,
+    pub path: String,
+    pub model: String,
+    pub account_id: String,
+    pub started: Instant,
+    pub recorded: bool,
+}
+
+impl Drop for AbortTelemetryGuard {
+    fn drop(&mut self) {
+        if self.recorded {
+            return;
+        }
+        self.total_errors.fetch_add(1, Ordering::Relaxed);
+        let elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if let Ok(mut telemetry) = self.telemetry_mu.lock() {
+            telemetry.record_request(RequestSample {
+                id: self.request_id.clone(),
+                at: now_iso(),
+                path: self.path.clone(),
+                model: self.model.clone(),
+                account_id: Some(self.account_id.clone()),
+                status: 499,
+                duration_ms: elapsed_ms,
+                error_code: Some("CLIENT_DISCONNECTED".into()),
+            });
+        }
+    }
+}
+
+pub(crate) struct ChannelByteStream(pub mpsc::Receiver<Result<Bytes, std::io::Error>>);
+
+impl Stream for ChannelByteStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+pub(crate) struct SseSender {
+    pub tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
+    pub timeout: Duration,
+}
+
+impl SseSender {
+    pub async fn send(&self, data: Bytes) -> bool {
+        matches!(
+            tokio::time::timeout(self.timeout, self.tx.send(Ok(data))).await,
+            Ok(Ok(()))
+        )
+    }
+}
+
+pub(crate) fn format_stream_error_event(
+    is_chat: bool,
+    resp_id: &str,
+    created: u64,
+    model: &str,
+    parallel_tool_calls: bool,
+    err: &GatewayFault,
+    resp_seq: &mut u64,
+) -> String {
+    let err_obj = err
+        .to_error_payload()
+        .get_mut("error")
+        .map(Value::take)
+        .unwrap_or_default();
+    if is_chat {
+        let line = json!({ "error": err_obj, "incomplete": true });
+        return format!("data: {line}\n\n");
+    }
+    let mut payload = Map::new();
+    payload.insert(
+        "response".into(),
+        json!({
+            "id": resp_id,
+            "object": "response",
+            "created_at": created,
+            "status": "failed",
+            "error": err_obj,
+            "incomplete_details": Value::Null,
+            "model": model,
+            "output": [],
+            "usage": Value::Null,
+            "parallel_tool_calls": parallel_tool_calls,
+        }),
+    );
+    format_responses_event("response.failed", resp_seq, payload)
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal SSE chunk formatter")]
+pub(crate) fn format_chat_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    reasoning_effort: Option<&str>,
+    native_search: Option<&Value>,
+    native_youtube: Option<&Value>,
+    delta: Value,
+    finish_reason: Value,
+    include_usage: bool,
+) -> String {
+    let mut chunk = Map::new();
+    chunk.insert("id".into(), Value::String(id.to_string()));
+    chunk.insert(
+        "object".into(),
+        Value::String("chat.completion.chunk".into()),
+    );
+    chunk.insert("created".into(), Value::from(created));
+    chunk.insert("model".into(), Value::String(model.to_string()));
+    if let Some(eff) = reasoning_effort {
+        chunk.insert("reasoning_effort".into(), Value::String(eff.to_string()));
+    }
+    if !finish_reason.is_null() {
+        if let Some(ns) = native_search {
+            chunk.insert("native_search".into(), ns.clone());
+        }
+        if let Some(ny) = native_youtube {
+            chunk.insert("native_youtube".into(), ny.clone());
+        }
+    }
+    let choice = Map::from_iter([
+        ("index".to_owned(), Value::from(0)),
+        ("delta".to_owned(), delta),
+        ("finish_reason".to_owned(), finish_reason),
+    ]);
+    chunk.insert("choices".into(), Value::Array(vec![Value::Object(choice)]));
+    if include_usage {
+        chunk.insert("usage".into(), Value::Null);
+    }
+    match serde_json::to_string(&Value::Object(chunk)) {
+        Ok(line) => format!("data: {line}\n\n"),
+        Err(_) => String::new(),
+    }
+}
+
+/// Computes the remaining unsent suffix of `final_content` after `emitted` bytes were already
+/// streamed, safely accounting for `extract_tool_calls`'s `visible.trim()` without ever slicing
+/// inside a multibyte UTF-8 sequence (`A-017`).
+pub(crate) fn compute_unsent_suffix<'a>(final_content: &'a str, emitted: &str) -> &'a str {
+    if let Some(rest) = final_content.strip_prefix(emitted) {
+        return rest;
+    }
+    let trimmed = emitted.trim_start();
+    if let Some(rest) = final_content.strip_prefix(trimmed) {
+        return rest;
+    }
+    ""
+}
+
+/// Builds a verified buffered SSE response for `native_search` / `native_youtube` turns so
+/// fail-closed tool diagnostics, citation annotations, and cleanup finish before HTTP 200.
+pub(crate) fn build_buffered_sse_response(
+    route: &str,
+    mode_category: u8,
+    usage_mode: UsageInclusion,
+    out: &ExecutionOutcome,
+) -> Result<Response, GatewayFault> {
+    let body = if route == "responses" {
+        build_responses_sse_body(&out.turn)
+    } else {
+        build_chat_sse_body(&out.turn, usage_mode)
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "text/event-stream; charset=utf-8")
+        .header("Cache-Control", "no-cache")
+        .header("Connection", "keep-alive")
+        .header("X-Accel-Buffering", "no")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Referrer-Policy", "no-referrer")
+        .header("X-Frame-Options", "DENY")
+        .header("X-Request-Id", out.request_id.as_str())
+        .header("X-Native-Mode", mode_category.to_string())
+        .header("X-Thinking-Level", out.turn.thinking_level.to_string())
+        .header("X-Gemini-Failover-Count", out.failovers.to_string())
+        .header("X-Gemini-Provider-Attempts", out.attempts.to_string())
+        .body(Body::from(body))
+        .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))
+}
+
+/// Computes the single-account transient downgrade backoff delay (`4s`, `9s`) when deadline has
+/// at least 5 seconds of headroom beyond the sleep (`A-013`, `A-023`).
+pub(crate) fn downgrade_backoff_delay(
+    backoff_round: usize,
+    max_retries: u64,
+    deadline: Instant,
+) -> Option<Duration> {
+    const SCHEDULE: [u64; 2] = [4, 9];
+    if (backoff_round as u64) >= max_retries {
+        return None;
+    }
+    let [.., max_wait] = SCHEDULE;
+    let wait = Duration::from_secs(SCHEDULE.get(backoff_round).copied().unwrap_or(max_wait));
+    let left = deadline.checked_duration_since(Instant::now())?;
+    (left > wait.saturating_add(Duration::from_secs(5))).then_some(wait)
+}
+
+/// Returns the raw byte offset (`>= already_emitted`) safe to feed into [`StreamingTextFilter`]
+/// while preserving any ```` ```tool_call ```` or `~~~tool_call` fence for structured extraction.
+pub(crate) fn safe_tool_raw_prefix_end(
+    text: &str,
+    already_emitted: usize,
+    hold_for_tools: bool,
+) -> usize {
+    if !hold_for_tools {
+        return text.len();
+    }
+    let Some(tail) = text.get(already_emitted..) else {
+        return already_emitted;
+    };
+    let mut offset = 0usize;
+    let mut stop = text.len();
+    for line in tail.split_inclusive('\n') {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let fence_char = if trimmed.starts_with('`') { '`' } else { '~' };
+            let info = trimmed.trim_start_matches(fence_char).trim();
+            if line.ends_with('\n') && !info.eq_ignore_ascii_case("tool_call") {
+                offset += line.len();
+                continue;
+            }
+            stop = already_emitted + offset;
+            break;
+        }
+        // A-032: hold incomplete whitespace-only or partial-fence trailing lines so leading
+        // indentation before an incoming ```tool_call fence is not prematurely emitted.
+        if !line.ends_with('\n')
+            && !line.is_empty()
+            && (trimmed.is_empty() || trimmed.bytes().all(|b| b == b'`' || b == b'~'))
+        {
+            stop = already_emitted + offset;
+            break;
+        }
+        offset += line.len();
+    }
+    stop
+}
+
+/// Returns the byte offset in `text` (`>= already_emitted`) safe to emit immediately while
+/// preserving any ```` ```tool_call ```` or `~~~tool_call` fence for structured extraction,
+/// unfinished trailing URLs, and partial `[span_N](...)` grounding markers.
+#[cfg(test)]
+pub(crate) fn safe_stream_prefix_end(
+    text: &str,
+    already_emitted: usize,
+    hold_for_tools: bool,
+    strip_grounding_spans: bool,
+) -> usize {
+    let tool_end = safe_tool_raw_prefix_end(text, already_emitted, hold_for_tools);
+    let prefix = text.get(..tool_end).unwrap_or(text);
+    safe_streaming_trigger_end(prefix, already_emitted, strip_grounding_spans).min(tool_end)
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal SSE delta emitter")]
+pub(crate) async fn emit_text_delta(
+    sse: &SseSender,
+    is_chat: bool,
+    chat_id: &str,
+    msg_item_id: &str,
+    created: u64,
+    model_id: &str,
+    requested_effort: Option<&str>,
+    include_usage: bool,
+    resp_seq: &mut u64,
+    resp_msg_opened: &mut bool,
+    delta: &str,
+) -> bool {
+    if is_chat {
+        let evt = format_chat_chunk(
+            chat_id,
+            created,
+            model_id,
+            requested_effort,
+            None,
+            None,
+            json!({ "content": delta }),
+            Value::Null,
+            include_usage,
+        );
+        return sse.send(Bytes::from(evt)).await;
+    }
+    if !*resp_msg_opened {
+        let mut added = Map::new();
+        added.insert("output_index".into(), Value::from(0));
+        added.insert(
+            "item".into(),
+            json!({
+                "id": msg_item_id,
+                "type": "message",
+                "status": "in_progress",
+                "role": "assistant",
+                "content": [{
+                    "type": "output_text",
+                    "text": "",
+                    "annotations": [],
+                    "logprobs": []
+                }]
+            }),
+        );
+        let ev = format_responses_event("response.output_item.added", resp_seq, added);
+        if !sse.send(Bytes::from(ev)).await {
+            return false;
+        }
+        *resp_msg_opened = true;
+    }
+    let mut d = Map::new();
+    d.insert("item_id".into(), Value::String(msg_item_id.to_string()));
+    d.insert("output_index".into(), Value::from(0));
+    d.insert("content_index".into(), Value::from(0));
+    d.insert("delta".into(), Value::String(delta.to_string()));
+    let ev = format_responses_event("response.output_text.delta", resp_seq, d);
+    sse.send(Bytes::from(ev)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_unsent_suffix, safe_stream_prefix_end};
+
+    #[test]
+    fn streams_prose_and_code_blocks_while_holding_tool_call_fences() {
+        let prose = "Hello world! Checking files.";
+        assert_eq!(safe_stream_prefix_end(prose, 0, true, true), prose.len());
+
+        let partial = "Hello\n``";
+        assert_eq!(
+            safe_stream_prefix_end(partial, 0, true, true),
+            "Hello\n".len()
+        );
+
+        let tool_fence = "Checking.\n```tool_call\n{\"name\":\"read\"}\n```";
+        assert_eq!(
+            safe_stream_prefix_end(tool_fence, 0, true, true),
+            "Checking.\n".len()
+        );
+
+        let rust_fence = "Example:\n```rust\nfn main() {}\n```\n";
+        assert_eq!(
+            safe_stream_prefix_end(rust_fence, 0, true, true),
+            rust_fence.len()
+        );
+
+        let trailing_url = "Check https://example.com/path";
+        assert_eq!(
+            safe_stream_prefix_end(trailing_url, 0, false, true),
+            "Check ".len()
+        );
+    }
+
+    #[test]
+    fn handles_trimmed_multibyte_utf8_suffix_without_panicking() {
+        // A-017 regression: leading whitespace trimmed by extract_tool_calls before multibyte UTF-8
+        assert_eq!(compute_unsent_suffix("a\néé", " a\n"), "éé");
+        assert_eq!(compute_unsent_suffix("é!", "a"), "");
+        assert_eq!(compute_unsent_suffix("Hello world", "Hello"), " world");
+    }
+}

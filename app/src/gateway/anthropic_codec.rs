@@ -1,0 +1,705 @@
+//! Pure Anthropic Messages API request translation, response builders, SSE block framing,
+//! and native error envelope formatting (`G-07`).
+
+use axum::http::HeaderMap;
+use axum::response::Response;
+use bytes::Bytes;
+use serde_json::{Map, Value, json};
+
+use crate::gateway::error::GatewayFault;
+use crate::gateway::http::json_response;
+use crate::gateway::security::single_header_str;
+use crate::gateway::state::random_hex;
+use crate::gateway::streaming_format::SseSender;
+use crate::openai::contract::{NormalizedChatRequest, normalize_chat_request};
+use crate::openai::models::{ExternalTier, MODEL_SPECS, resolve_anthropic_model_alias};
+use crate::openai::response::TurnResult;
+use crate::openai::stop_filter::parse_stop_sequences;
+
+pub(crate) const ANTHROPIC_THINKING_SIGNATURE: &str = "gmc-sig-v1";
+
+/// Highest subscription tiers currently routable in the active account pool.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PoolTierCaps {
+    pub has_ultra: bool,
+    pub has_pro: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActiveBlockKind {
+    Thinking,
+    Text,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ActiveBlock {
+    pub kind: ActiveBlockKind,
+    pub index: usize,
+}
+
+pub(crate) struct CompiledAnthropicRequest {
+    pub chat_body: Value,
+    pub normalized: NormalizedChatRequest,
+    pub response_model: String,
+    pub include_thinking: bool,
+    pub input_tokens: u64,
+}
+
+/// Formats a `GatewayFault` into the native Anthropic JSON error envelope (`G-07`).
+#[must_use]
+pub fn anthropic_error_response(fault: &GatewayFault, retry_after_secs: Option<u64>) -> Response {
+    let status = fault.http_status();
+    let err_type = match status {
+        401 => "authentication_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        413 => "request_too_large",
+        429 => "rate_limit_error",
+        503 | 529 => "overloaded_error",
+        s if s >= 500 => "api_error",
+        _ => "invalid_request_error",
+    };
+    let payload = json!({
+        "type": "error",
+        "error": {
+            "type": err_type,
+            "message": fault.to_string(),
+        }
+    });
+    if let Some(secs) = retry_after_secs {
+        let s = secs.to_string();
+        json_response(status, &payload, &[("Retry-After", s.as_str())])
+    } else {
+        json_response(status, &payload, &[])
+    }
+}
+
+pub(crate) fn format_anthropic_sse(event: &str, data: &Value) -> String {
+    match serde_json::to_string(data) {
+        Ok(s) => format!("event: {event}\ndata: {s}\n\n"),
+        Err(_) => String::new(),
+    }
+}
+
+/// Extracts API key from either Anthropic `x-api-key` or standard `Authorization: Bearer`.
+pub(crate) fn extract_anthropic_api_key(headers: &HeaderMap) -> Result<String, GatewayFault> {
+    if let Some(raw) = single_header_str(headers, "x-api-key", "INVALID_API_KEY", 401)? {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    if let Some(raw) = single_header_str(headers, "authorization", "INVALID_API_KEY", 401)? {
+        let mut parts = raw.split_whitespace();
+        if let (Some(scheme), Some(tok), None) = (parts.next(), parts.next(), parts.next())
+            && scheme.eq_ignore_ascii_case("bearer")
+            && !tok.is_empty()
+        {
+            return Ok(tok.to_string());
+        }
+    }
+    Err(GatewayFault::new("API_KEY_REQUIRED", 401))
+}
+
+pub(crate) fn translate_anthropic_request(
+    body: &Value,
+    caps: PoolTierCaps,
+) -> Result<CompiledAnthropicRequest, GatewayFault> {
+    let Some(obj) = body.as_object() else {
+        return Err(GatewayFault::bad_request("INVALID_JSON"));
+    };
+    let raw_model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| GatewayFault::bad_request("MODEL_REQUIRED").with_param("model"))?;
+    let mut resolved = resolve_anthropic_model_alias(raw_model)
+        .ok_or_else(|| GatewayFault::bad_request("UNSUPPORTED_MODEL").with_param("model"))?;
+    // Adaptive flagship degradation: if a Claude client requests Opus/Sonnet and the pool lacks
+    // Ultra/Pro slots, degrade cleanly to the best tier the pool owns (never hard-fail Plus pools).
+    if let Some(tier) = resolved.adaptive_tier {
+        match tier {
+            ExternalTier::Flagship if !caps.has_ultra => {
+                resolved.spec = if caps.has_pro {
+                    MODEL_SPECS[0] // gemini-neon
+                } else {
+                    MODEL_SPECS[2] // gemini-hydrogen
+                };
+            }
+            ExternalTier::Coding if !caps.has_pro && !caps.has_ultra => {
+                resolved.spec = MODEL_SPECS[2]; // gemini-hydrogen
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(mt) = obj.get("max_tokens") {
+        let valid = mt.as_u64().is_some_and(|v| (1..=1_000_000).contains(&v));
+        if !valid {
+            return Err(GatewayFault::bad_request("INVALID_MAX_TOKENS").with_param("max_tokens"));
+        }
+    }
+
+    let stream = match obj.get("stream") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        _ => return Err(GatewayFault::bad_request("INVALID_STREAM")),
+    };
+
+    let (thinking_level, include_thinking) = parse_anthropic_thinking(
+        obj.get("thinking"),
+        resolved.default_thinking_level.unwrap_or(2),
+    )?;
+    let stop_sequences = parse_stop_sequences(obj.get("stop_sequences"))?;
+
+    let mut openai_messages: Vec<Value> = Vec::new();
+    if let Some(sys) = obj.get("system")
+        && !sys.is_null()
+    {
+        let sys_text = flatten_anthropic_text_or_blocks(sys)?;
+        if !sys_text.trim().is_empty() {
+            openai_messages.push(json!({ "role": "system", "content": sys_text }));
+        }
+    }
+
+    let Some(msgs) = obj.get("messages").and_then(Value::as_array) else {
+        return Err(GatewayFault::bad_request("MESSAGES_REQUIRED"));
+    };
+    if msgs.is_empty() {
+        return Err(GatewayFault::bad_request("MESSAGES_REQUIRED"));
+    }
+    for msg in msgs {
+        let Some(mo) = msg.as_object() else {
+            return Err(GatewayFault::bad_request("INVALID_JSON"));
+        };
+        let role = mo.get("role").and_then(Value::as_str).unwrap_or("");
+        if !matches!(role, "user" | "assistant") {
+            return Err(GatewayFault::bad_request("UNSUPPORTED_ROLE"));
+        }
+        let content = mo
+            .get("content")
+            .ok_or_else(|| GatewayFault::bad_request("INVALID_MESSAGE_CONTENT"))?;
+        translate_anthropic_message(role, content, &mut openai_messages)?;
+    }
+
+    let mut openai_tools = Vec::new();
+    if let Some(raw_tools) = obj.get("tools")
+        && !raw_tools.is_null()
+    {
+        let Some(arr) = raw_tools.as_array() else {
+            return Err(GatewayFault::bad_request("INVALID_TOOLS"));
+        };
+        for item in arr {
+            let Some(to) = item.as_object() else {
+                return Err(GatewayFault::bad_request("INVALID_TOOLS"));
+            };
+            let Some(name) = to.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let params = to
+                .get("input_schema")
+                .cloned()
+                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            let mut fn_obj = Map::new();
+            fn_obj.insert("name".into(), Value::String(name.to_string()));
+            if let Some(desc) = to.get("description").and_then(Value::as_str) {
+                fn_obj.insert("description".into(), Value::String(desc.to_string()));
+            }
+            fn_obj.insert("parameters".into(), params);
+            openai_tools.push(json!({ "type": "function", "function": Value::Object(fn_obj) }));
+        }
+    }
+
+    let (openai_tool_choice, parallel_tool_calls) =
+        parse_anthropic_tool_choice(obj.get("tool_choice"))?;
+
+    let mut chat_map = Map::new();
+    chat_map.insert("model".into(), Value::String(resolved.spec.id.into()));
+    chat_map.insert("messages".into(), Value::Array(openai_messages));
+    chat_map.insert("stream".into(), Value::Bool(stream));
+    chat_map.insert("thinking_level".into(), Value::from(thinking_level));
+    chat_map.insert(
+        "parallel_tool_calls".into(),
+        Value::Bool(parallel_tool_calls),
+    );
+    if !openai_tools.is_empty() {
+        chat_map.insert("tools".into(), Value::Array(openai_tools));
+        if let Some(tc) = openai_tool_choice {
+            chat_map.insert("tool_choice".into(), tc);
+        }
+    }
+    if !stop_sequences.is_empty() {
+        chat_map.insert(
+            "stop".into(),
+            Value::Array(stop_sequences.into_iter().map(Value::String).collect()),
+        );
+    }
+    let chat_body = Value::Object(chat_map);
+    let normalized = normalize_chat_request(&chat_body)?;
+
+    let msgs_for_count = crate::openai::tool_protocol::build_turn_messages(&chat_body);
+    let prompt_chars = crate::openai::tool_protocol::flatten_messages(&msgs_for_count, None)
+        .map_or(0, |f| {
+            f.system_text
+                .encode_utf16()
+                .count()
+                .saturating_add(f.user_text.encode_utf16().count())
+        });
+    let input_tokens = openai_usage_rs::port::estimate_usage(&json!({
+        "promptChars": prompt_chars,
+        "imageCount": normalized.image_count,
+        "outputBytes": 0,
+    }))
+    .ok()
+    .and_then(|u| u.get("prompt_tokens").and_then(Value::as_u64))
+    .unwrap_or(1)
+    .max(1);
+
+    Ok(CompiledAnthropicRequest {
+        chat_body,
+        normalized,
+        response_model: raw_model.to_string(),
+        include_thinking,
+        input_tokens,
+    })
+}
+
+fn parse_anthropic_thinking(
+    raw: Option<&Value>,
+    default_level: u8,
+) -> Result<(u8, bool), GatewayFault> {
+    let Some(val) = raw else {
+        return Ok((default_level, false));
+    };
+    if val.is_null() {
+        return Ok((default_level, false));
+    }
+    let Some(obj) = val.as_object() else {
+        return Err(GatewayFault::bad_request("INVALID_THINKING_LEVEL"));
+    };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("disabled") => Ok((0, false)),
+        Some("adaptive") => Ok((2, true)),
+        Some("enabled") => {
+            let level = match obj.get("budget_tokens").and_then(Value::as_u64) {
+                Some(b) if b < 4096 => 1,
+                _ => 2,
+            };
+            Ok((level, true))
+        }
+        _ => Err(GatewayFault::bad_request("INVALID_THINKING_LEVEL")),
+    }
+}
+
+fn parse_anthropic_tool_choice(raw: Option<&Value>) -> Result<(Option<Value>, bool), GatewayFault> {
+    let Some(val) = raw else {
+        return Ok((None, true));
+    };
+    if val.is_null() {
+        return Ok((None, true));
+    }
+    let Some(obj) = val.as_object() else {
+        return Err(GatewayFault::bad_request("INVALID_TOOL_CHOICE"));
+    };
+    let disable_parallel = obj
+        .get("disable_parallel_tool_use")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let parallel = !disable_parallel;
+    let choice = match obj.get("type").and_then(Value::as_str) {
+        Some("auto") => Some(Value::String("auto".into())),
+        Some("any") => Some(Value::String("required".into())),
+        Some("none") => Some(Value::String("none".into())),
+        Some("tool") => {
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| GatewayFault::bad_request("INVALID_TOOL_CHOICE"))?;
+            Some(json!({ "type": "function", "function": { "name": name } }))
+        }
+        _ => return Err(GatewayFault::bad_request("INVALID_TOOL_CHOICE")),
+    };
+    Ok((choice, parallel))
+}
+
+fn flatten_anthropic_text_or_blocks(val: &Value) -> Result<String, GatewayFault> {
+    match val {
+        Value::String(s) => Ok(s.clone()),
+        Value::Array(blocks) => {
+            let mut parts = Vec::new();
+            for blk in blocks {
+                if let Some(s) = blk.as_str() {
+                    parts.push(s.to_string());
+                } else if let Some(bo) = blk.as_object()
+                    && bo.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(t) = bo.get("text").and_then(Value::as_str)
+                {
+                    parts.push(t.to_string());
+                }
+            }
+            Ok(parts.join("\n"))
+        }
+        _ => Err(GatewayFault::bad_request("INVALID_MESSAGE_CONTENT")),
+    }
+}
+
+fn translate_anthropic_message(
+    role: &str,
+    content: &Value,
+    out: &mut Vec<Value>,
+) -> Result<(), GatewayFault> {
+    if let Some(s) = content.as_str() {
+        out.push(json!({ "role": role, "content": s }));
+        return Ok(());
+    }
+    let Some(blocks) = content.as_array() else {
+        return Err(GatewayFault::bad_request("INVALID_MESSAGE_CONTENT"));
+    };
+
+    let mut content_parts: Vec<Value> = Vec::new();
+    let mut assistant_calls: Vec<Value> = Vec::new();
+    let mut tool_results: Vec<Value> = Vec::new();
+
+    for blk in blocks {
+        let Some(bo) = blk.as_object() else {
+            continue;
+        };
+        match bo.get("type").and_then(Value::as_str).unwrap_or("") {
+            "text" => {
+                if let Some(t) = bo.get("text").and_then(Value::as_str) {
+                    content_parts.push(json!({ "type": "text", "text": t }));
+                }
+            }
+            "image" => {
+                if let Some(src) = bo.get("source").and_then(Value::as_object) {
+                    match src.get("type").and_then(Value::as_str) {
+                        Some("base64") => {
+                            if let (Some(mt), Some(data)) = (
+                                src.get("media_type").and_then(Value::as_str),
+                                src.get("data").and_then(Value::as_str),
+                            ) {
+                                content_parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": { "url": format!("data:{mt};base64,{data}") }
+                                }));
+                            }
+                        }
+                        Some("url") => {
+                            if let Some(url) = src.get("url").and_then(Value::as_str) {
+                                content_parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": { "url": url }
+                                }));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "document" => {
+                if let Some(src) = bo.get("source").and_then(Value::as_object)
+                    && src.get("type").and_then(Value::as_str) == Some("base64")
+                    && let (Some(mt), Some(data)) = (
+                        src.get("media_type").and_then(Value::as_str),
+                        src.get("data").and_then(Value::as_str),
+                    )
+                {
+                    let fname = bo
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("document.pdf");
+                    content_parts.push(json!({
+                        "type": "file",
+                        "file": {
+                            "filename": fname,
+                            "file_data": format!("data:{mt};base64,{data}")
+                        }
+                    }));
+                }
+            }
+            "tool_use" if role == "assistant" => {
+                let id = bo
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("toolu_unknown");
+                let name = bo.get("name").and_then(Value::as_str).unwrap_or("");
+                let input = bo.get("input").cloned().unwrap_or_else(|| json!({}));
+                let args_str = serde_json::to_string(&input).unwrap_or_else(|_| "{}".into());
+                assistant_calls.push(json!({
+                    "id": id,
+                    "type": "function",
+                    "function": { "name": name, "arguments": args_str }
+                }));
+            }
+            "tool_result" => {
+                let id = bo
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("toolu_unknown");
+                let is_err = bo.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                // Preserve any nested image blocks inside Anthropic `tool_result.content` arrays (`G-09`).
+                if let Some(arr) = bo.get("content").and_then(Value::as_array) {
+                    for sub in arr {
+                        if let Some(so) = sub.as_object()
+                            && so.get("type").and_then(Value::as_str) == Some("image")
+                            && let Some(src) = so.get("source").and_then(Value::as_object)
+                            && src.get("type").and_then(Value::as_str) == Some("base64")
+                            && let (Some(mt), Some(data)) = (
+                                src.get("media_type").and_then(Value::as_str),
+                                src.get("data").and_then(Value::as_str),
+                            )
+                        {
+                            content_parts.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": format!("data:{mt};base64,{data}") }
+                            }));
+                        }
+                    }
+                }
+                let text = match bo.get("content") {
+                    None => String::new(),
+                    Some(c) => flatten_anthropic_text_or_blocks(c).unwrap_or_default(),
+                };
+                let body = if is_err {
+                    format!("[Tool Error] {text}")
+                } else {
+                    text
+                };
+                tool_results.push(json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": body
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    if role == "assistant" {
+        let mut msg = Map::new();
+        msg.insert("role".into(), Value::String("assistant".into()));
+        let joined_text: String = content_parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        msg.insert("content".into(), Value::String(joined_text));
+        if !assistant_calls.is_empty() {
+            msg.insert("tool_calls".into(), Value::Array(assistant_calls));
+        }
+        out.push(Value::Object(msg));
+        return Ok(());
+    }
+
+    out.extend(tool_results);
+    if !content_parts.is_empty() {
+        let has_media = content_parts.iter().any(|p| {
+            matches!(
+                p.get("type").and_then(Value::as_str),
+                Some("image_url" | "file" | "input_audio" | "video_url")
+            )
+        });
+        if has_media {
+            out.push(json!({ "role": "user", "content": content_parts }));
+        } else {
+            let joined: String = content_parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            out.push(json!({ "role": "user", "content": joined }));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn to_anthropic_tool_id(raw_id: &str) -> String {
+    if raw_id.starts_with("toolu_") {
+        raw_id.to_string()
+    } else if let Some(rest) = raw_id.strip_prefix("call_") {
+        format!("toolu_{rest}")
+    } else {
+        format!("toolu_{}", random_hex(12))
+    }
+}
+
+pub(crate) fn build_anthropic_message_json(
+    msg_id: &str,
+    response_model: &str,
+    turn: &TurnResult,
+    include_thinking: bool,
+    input_tokens: u64,
+) -> Value {
+    let mut blocks: Vec<Value> = Vec::new();
+    if include_thinking
+        && let Some(ref th) = turn.reasoning_content
+        && !th.is_empty()
+    {
+        blocks.push(json!({
+            "type": "thinking",
+            "thinking": th,
+            "signature": ANTHROPIC_THINKING_SIGNATURE,
+        }));
+    }
+    if !turn.content.is_empty() || turn.calls.is_empty() {
+        blocks.push(json!({
+            "type": "text",
+            "text": turn.content,
+        }));
+    }
+    for call in &turn.calls {
+        let cid = to_anthropic_tool_id(call.get("id").and_then(Value::as_str).unwrap_or(""));
+        let name = call
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let input_obj = call
+            .pointer("/function/arguments")
+            .and_then(Value::as_str)
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        blocks.push(json!({
+            "type": "tool_use",
+            "id": cid,
+            "name": name,
+            "input": input_obj,
+        }));
+    }
+
+    let (stop_reason, stop_seq) = if !turn.calls.is_empty() {
+        ("tool_use", Value::Null)
+    } else if let Some(ref seq) = turn.matched_stop_sequence {
+        ("stop_sequence", Value::String(seq.clone()))
+    } else {
+        ("end_turn", Value::Null)
+    };
+    let output_tokens = turn
+        .usage
+        .as_ref()
+        .and_then(|u| u.get("completion_tokens").and_then(Value::as_u64))
+        .unwrap_or(1)
+        .max(1);
+
+    json!({
+        "id": msg_id,
+        "type": "message",
+        "role": "assistant",
+        "model": response_model,
+        "content": blocks,
+        "stop_reason": stop_reason,
+        "stop_sequence": stop_seq,
+        "usage": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+        }
+    })
+}
+
+pub(crate) async fn close_anthropic_block(
+    sse: &SseSender,
+    active_block: &mut Option<ActiveBlock>,
+) -> bool {
+    let Some(blk) = active_block.take() else {
+        return true;
+    };
+    if blk.kind == ActiveBlockKind::Thinking {
+        let sig = format_anthropic_sse(
+            "content_block_delta",
+            &json!({
+                "type": "content_block_delta",
+                "index": blk.index,
+                "delta": { "type": "signature_delta", "signature": ANTHROPIC_THINKING_SIGNATURE }
+            }),
+        );
+        if !sse.send(Bytes::from(sig)).await {
+            return false;
+        }
+    }
+    let stop = format_anthropic_sse(
+        "content_block_stop",
+        &json!({ "type": "content_block_stop", "index": blk.index }),
+    );
+    sse.send(Bytes::from(stop)).await
+}
+
+pub(crate) async fn emit_anthropic_thinking(
+    sse: &SseSender,
+    active_block: &mut Option<ActiveBlock>,
+    next_idx: &mut usize,
+    delta: &str,
+) -> bool {
+    if active_block.map(|b| b.kind) != Some(ActiveBlockKind::Thinking) {
+        if !close_anthropic_block(sse, active_block).await {
+            return false;
+        }
+        let idx = *next_idx;
+        *next_idx += 1;
+        *active_block = Some(ActiveBlock {
+            kind: ActiveBlockKind::Thinking,
+            index: idx,
+        });
+        let start = format_anthropic_sse(
+            "content_block_start",
+            &json!({
+                "type": "content_block_start",
+                "index": idx,
+                "content_block": { "type": "thinking", "thinking": "" }
+            }),
+        );
+        if !sse.send(Bytes::from(start)).await {
+            return false;
+        }
+    }
+    let idx = active_block.map_or(0, |b| b.index);
+    let d = format_anthropic_sse(
+        "content_block_delta",
+        &json!({
+            "type": "content_block_delta",
+            "index": idx,
+            "delta": { "type": "thinking_delta", "thinking": delta }
+        }),
+    );
+    sse.send(Bytes::from(d)).await
+}
+
+pub(crate) async fn emit_anthropic_text(
+    sse: &SseSender,
+    active_block: &mut Option<ActiveBlock>,
+    next_idx: &mut usize,
+    delta: &str,
+) -> bool {
+    if active_block.map(|b| b.kind) != Some(ActiveBlockKind::Text) {
+        if !close_anthropic_block(sse, active_block).await {
+            return false;
+        }
+        let idx = *next_idx;
+        *next_idx += 1;
+        *active_block = Some(ActiveBlock {
+            kind: ActiveBlockKind::Text,
+            index: idx,
+        });
+        let start = format_anthropic_sse(
+            "content_block_start",
+            &json!({
+                "type": "content_block_start",
+                "index": idx,
+                "content_block": { "type": "text", "text": "" }
+            }),
+        );
+        if !sse.send(Bytes::from(start)).await {
+            return false;
+        }
+    }
+    let idx = active_block.map_or(0, |b| b.index);
+    let d = format_anthropic_sse(
+        "content_block_delta",
+        &json!({
+            "type": "content_block_delta",
+            "index": idx,
+            "delta": { "type": "text_delta", "text": delta }
+        }),
+    );
+    sse.send(Bytes::from(d)).await
+}

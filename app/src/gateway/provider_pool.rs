@@ -1,0 +1,850 @@
+//! Candidate account selection (tier-aware + cooldown-aware), OAuth token resolution,
+//! HTTP/2 401 token-eviction retry, and account verification/cooldown persistence (`G-05`).
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http::{HeaderMap, HeaderValue};
+use serde_json::Value;
+use url::Url;
+
+use crate::gateway::accounts::AccountManager;
+use crate::gateway::environment::EnvSnapshot;
+use crate::gateway::error::GatewayFault;
+use crate::gateway::media_upload::{
+    DEFAULT_SCOTTY_UPLOAD_ENDPOINT, ExtractedMediaItem, ResolvedAttachments,
+    is_stale_blob_rejection, resolve_native_image_attachments,
+};
+use crate::gateway::pool::{AccountInFlightGuard, AccountPool, PoolPolicy, account_supports_model};
+use crate::gateway::state::{StateStore, now_ms};
+use crate::gateway::telemetry::TelemetryStore;
+use crate::wire::oauth::OAuthProfile;
+use crate::wire::robin::{NativeAttachment, TurnWireOptions, build_turn_wire};
+use crate::wire::transport::{H2Keepalive, H2Stream, open_h2_stream, send_h2_request};
+
+/// Uploads turn media attachments for a specific candidate account using the shared Scotty
+/// resolver (per-account LRU cache, intra-batch dedupe, `NATIVE_IMAGE_UPLOAD_RESET` retry) (`G-09`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Scotty candidate upload"
+)]
+pub(crate) async fn upload_turn_media_for_candidate_detailed(
+    accounts_mu: &Mutex<AccountManager>,
+    profile: Option<&OAuthProfile>,
+    candidate: &CandidateAccount,
+    token_endpoint: &str,
+    allow_insecure_test_downloads: bool,
+    media_items: &[ExtractedMediaItem],
+    bypass_cache: bool,
+    timeout: Duration,
+    env: &EnvSnapshot,
+) -> Result<ResolvedAttachments, GatewayFault> {
+    if media_items.is_empty() {
+        return Ok(ResolvedAttachments::default());
+    }
+    let deadline = Instant::now() + timeout;
+    let cache = accounts_mu.lock()?.blob_cache();
+    let upload_url = env
+        .get("GATEWAY_SCOTTY_UPLOAD_URL")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_SCOTTY_UPLOAD_ENDPOINT.to_string());
+    for force_refresh in [false, true] {
+        let token = resolve_access_token(
+            accounts_mu,
+            profile,
+            candidate,
+            token_endpoint,
+            force_refresh,
+            remaining_budget(deadline)?,
+            env,
+        )
+        .await?;
+        match resolve_native_image_attachments(
+            &cache,
+            &candidate.id,
+            &token,
+            &upload_url,
+            allow_insecure_test_downloads,
+            media_items,
+            bypass_cache,
+            deadline,
+            env,
+        )
+        .await
+        {
+            Ok(resolved) => return Ok(resolved),
+            Err(e) if e.code == "NATIVE_PERMISSION_OR_AUTH" && !force_refresh => {
+                accounts_mu.lock()?.evict_access_token(&candidate.id);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 403))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CandidateAccount {
+    pub id: String,
+    pub refresh_token: String,
+    pub direct_access_token: Option<String>,
+    pub priority: u64,
+    pub cooldown_until: u64,
+}
+
+pub(crate) fn mark_account_model_verified(
+    store_mu: &Mutex<StateStore>,
+    accounts_mu: &Mutex<AccountManager>,
+    telemetry_mu: Option<&Mutex<TelemetryStore>>,
+    account_id: &str,
+    model_id: &str,
+) {
+    let persist = || {
+        let mut store = store_mu.lock()?;
+        let acct_mgr = accounts_mu.lock()?;
+        acct_mgr.mark_model_verified(&mut store, account_id, model_id)
+    };
+    if let Err(err) = persist() {
+        if let Some(telem) = telemetry_mu
+            && let Ok(mut telemetry) = telem.lock()
+        {
+            telemetry.record_audit(
+                "account.verify_persist_failed",
+                &format!("{account_id}:{model_id}:{}", err.code),
+            );
+        } else {
+            eprintln!("account.verify_persist_failed {}", err.code);
+        }
+    }
+}
+
+pub(crate) fn record_account_turn_failure(
+    store_mu: &Mutex<StateStore>,
+    accounts_mu: &Mutex<AccountManager>,
+    account_id: &str,
+    fault: &GatewayFault,
+) {
+    let persist = || {
+        let mut store = store_mu.lock()?;
+        let mut acct_mgr = accounts_mu.lock()?;
+        if fault.code == "OAUTH_TOKEN_REVOKED" {
+            acct_mgr.mark_account_auth_error(&mut store, account_id, "OAUTH_TOKEN_REVOKED");
+            return Ok(());
+        }
+        acct_mgr.record_account_failure(&mut store, account_id, fault)
+    };
+    if let Err(err) = persist() {
+        eprintln!("account.cooldown_persist_failed {}", err.code);
+    }
+}
+
+pub(crate) fn record_account_turn_success(
+    store_mu: &Mutex<StateStore>,
+    accounts_mu: &Mutex<AccountManager>,
+    account_id: &str,
+) {
+    let persist = || {
+        let mut store = store_mu.lock()?;
+        let acct_mgr = accounts_mu.lock()?;
+        acct_mgr.record_account_success(&mut store, account_id)
+    };
+    if let Err(err) = persist() {
+        eprintln!("account.success_persist_failed {}", err.code);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal H2 stream + 401 retry helper"
+)]
+pub(crate) async fn open_h2_with_token_retry(
+    accounts_mu: &Mutex<AccountManager>,
+    profile: Option<&OAuthProfile>,
+    candidate: &CandidateAccount,
+    token_endpoint: &str,
+    rpc_url: &Url,
+    wire_bytes: &[u8],
+    timeout: Duration,
+    env: &EnvSnapshot,
+) -> Result<H2Stream, GatewayFault> {
+    let deadline = Instant::now() + timeout;
+    for force_refresh in [false, true] {
+        let token = resolve_access_token(
+            accounts_mu,
+            profile,
+            candidate,
+            token_endpoint,
+            force_refresh,
+            remaining_budget(deadline)?,
+            env,
+        )
+        .await?;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| GatewayFault::new("NATIVE_CREDENTIAL_REQUIRED", 503))?,
+        );
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/grpc"),
+        );
+        headers.insert(http::header::TE, HeaderValue::from_static("trailers"));
+        headers.insert(
+            http::header::USER_AGENT,
+            crate::wire::user_agent::outbound_user_agent_header(env),
+        );
+        let budget = remaining_budget(deadline)?;
+        if let Ok(tval) = HeaderValue::from_str(&format!("{}m", budget.as_millis().max(1))) {
+            headers.insert("grpc-timeout", tval);
+        }
+
+        let stream = open_h2_stream(
+            rpc_url,
+            headers,
+            Bytes::from(wire_bytes.to_vec()),
+            budget,
+            H2Keepalive::default(),
+            env,
+        )
+        .await?;
+
+        let grpc_status = extract_grpc_status_strict(&stream.headers, None)?;
+        let is_unauth = stream.status.as_u16() == 401 || grpc_status == Some(16);
+        if is_unauth && !force_refresh {
+            accounts_mu.lock()?.evict_access_token(&candidate.id);
+            continue;
+        }
+        if stream.status.as_u16() == 401 {
+            return Err(GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 401));
+        }
+        if stream.status.as_u16() == 403 {
+            return Err(GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 403));
+        }
+        if stream.status.as_u16() == 429 {
+            return Err(GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429));
+        }
+        if stream.status.as_u16() == 503 {
+            return Err(GatewayFault::new("NATIVE_UPSTREAM_UNAVAILABLE", 503));
+        }
+        if stream.status != http::StatusCode::OK {
+            return Err(GatewayFault::new("NATIVE_HTTP_REJECTED", 502));
+        }
+        if let Some(code) = grpc_status
+            && code != 0
+        {
+            let msg = extract_grpc_message(&stream.headers, None);
+            return Err(map_grpc_status_with_message(code, msg.as_deref()));
+        }
+        return Ok(stream);
+    }
+    Err(GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 403))
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal H2 + 401 retry helper")]
+pub(crate) async fn send_h2_with_token_retry(
+    accounts_mu: &Mutex<AccountManager>,
+    profile: Option<&OAuthProfile>,
+    candidate: &CandidateAccount,
+    token_endpoint: &str,
+    rpc_url: &Url,
+    wire_bytes: &[u8],
+    timeout: Duration,
+    env: &EnvSnapshot,
+) -> Result<crate::wire::transport::H2UnaryResponse, GatewayFault> {
+    let deadline = Instant::now() + timeout;
+    for force_refresh in [false, true] {
+        let token = resolve_access_token(
+            accounts_mu,
+            profile,
+            candidate,
+            token_endpoint,
+            force_refresh,
+            remaining_budget(deadline)?,
+            env,
+        )
+        .await?;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| GatewayFault::new("NATIVE_CREDENTIAL_REQUIRED", 503))?,
+        );
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/grpc"),
+        );
+        headers.insert(http::header::TE, HeaderValue::from_static("trailers"));
+        headers.insert(
+            http::header::USER_AGENT,
+            crate::wire::user_agent::outbound_user_agent_header(env),
+        );
+        let budget = remaining_budget(deadline)?;
+        if let Ok(tval) = HeaderValue::from_str(&format!("{}m", budget.as_millis().max(1))) {
+            headers.insert("grpc-timeout", tval);
+        }
+
+        let resp = send_h2_request(
+            rpc_url,
+            headers,
+            Bytes::from(wire_bytes.to_vec()),
+            budget,
+            env,
+        )
+        .await?;
+
+        let grpc_status = extract_grpc_status_strict(&resp.headers, resp.trailers.as_ref())?;
+        let is_unauth = resp.status.as_u16() == 401 || grpc_status == Some(16);
+        if is_unauth && !force_refresh {
+            accounts_mu.lock()?.evict_access_token(&candidate.id);
+            continue;
+        }
+        if resp.status.as_u16() == 401 {
+            return Err(GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 401));
+        }
+        if resp.status.as_u16() == 403 {
+            return Err(GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 403));
+        }
+        if resp.status.as_u16() == 429 {
+            return Err(GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429));
+        }
+        if resp.status.as_u16() == 503 {
+            return Err(GatewayFault::new("NATIVE_UPSTREAM_UNAVAILABLE", 503));
+        }
+        if resp.status != http::StatusCode::OK {
+            return Err(GatewayFault::new("NATIVE_HTTP_REJECTED", 502));
+        }
+        match grpc_status {
+            Some(0) => return Ok(resp),
+            Some(code) => {
+                let msg = extract_grpc_message(&resp.headers, resp.trailers.as_ref());
+                return Err(map_grpc_status_with_message(code, msg.as_deref()));
+            }
+            None => return Err(GatewayFault::new("NATIVE_INVALID_STATUS", 502)),
+        }
+    }
+    Err(GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 403))
+}
+
+/// Selects routable candidates with subscription-tier filtering, optional confirmed-free
+/// exclusion (for paid-only features such as Veo), healthy-before-cooling ordering,
+/// and ascending numeric `priority` tie-breaking (`A-025`, `G-05`).
+pub(crate) fn eligible_candidates_for_model(
+    store: &StateStore,
+    pool: &AccountPool,
+    model_id: Option<&str>,
+    forced_id: Option<&str>,
+) -> Vec<CandidateAccount> {
+    eligible_candidates_for_model_with_policy(store, pool, model_id, forced_id, false)
+}
+
+pub(crate) fn eligible_candidates_for_model_with_policy(
+    store: &StateStore,
+    pool: &AccountPool,
+    model_id: Option<&str>,
+    forced_id: Option<&str>,
+    exclude_confirmed_free: bool,
+) -> Vec<CandidateAccount> {
+    let now = now_ms();
+    let mut healthy = Vec::new();
+    let mut cooling = Vec::new();
+    for acc in &store.data.accounts {
+        let Some(id) = acc.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(want) = forced_id
+            && id != want
+        {
+            continue;
+        }
+        if !pool.is_account_routable(acc, forced_id.is_some()) {
+            continue;
+        }
+        // G-05: skip accounts whose confirmed official plan tier excludes the requested model.
+        if forced_id.is_none()
+            && let Some(mid) = model_id
+            && !account_supports_model(acc, mid)
+        {
+            continue;
+        }
+        if forced_id.is_none()
+            && exclude_confirmed_free
+            && crate::gateway::pool::is_confirmed_free_subscription(acc)
+        {
+            continue;
+        }
+        let Some(rt) = acc
+            .get("refreshToken")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let direct = acc
+            .get("accessToken")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let priority = acc
+            .get("priority")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::MAX);
+        let cooldown_until = acc
+            .get("cooldownUntil")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let terms_blocked = acc.pointer("/terms/status").and_then(Value::as_str) == Some("error");
+        let cand = CandidateAccount {
+            id: id.to_string(),
+            refresh_token: rt.to_string(),
+            direct_access_token: direct,
+            priority,
+            cooldown_until,
+        };
+        if (cooldown_until > now || terms_blocked) && forced_id.is_none() {
+            cooling.push(cand);
+        } else {
+            healthy.push(cand);
+        }
+    }
+    healthy.sort_by_key(|c| (c.priority, pool.in_flight_count(&c.id)));
+    cooling.sort_by_key(|c| (c.cooldown_until, c.priority, pool.in_flight_count(&c.id)));
+    // Route healthy accounts first; fall back to cooling accounts only if every eligible slot is cooling.
+    healthy.extend(cooling);
+    healthy
+}
+
+pub(crate) struct StreamOpenContext<'a> {
+    pub store_mu: &'a Mutex<StateStore>,
+    pub accounts_mu: &'a Mutex<AccountManager>,
+    pub pool: &'a AccountPool,
+    pub profile: Option<&'a OAuthProfile>,
+    pub token_endpoint: &'a str,
+    pub allow_insecure_test_downloads: bool,
+    pub rpc_url: &'a Url,
+    pub wire_bytes: &'a [u8],
+    pub base_user_text: &'a str,
+    pub media_items: &'a [ExtractedMediaItem],
+    pub mode_category: u8,
+    pub thinking_level: u8,
+    pub allow_native_tools: bool,
+    pub deadline: Instant,
+    pub env: &'a EnvSnapshot,
+}
+
+pub(crate) struct OpenedCandidateStream {
+    pub candidate_idx: usize,
+    pub candidate: CandidateAccount,
+    pub stream: H2Stream,
+    pub uploaded_media: Vec<NativeAttachment>,
+    pub used_cached_keys: Vec<crate::gateway::media_upload::ScottyCacheKey>,
+    pub account_slot: AccountInFlightGuard,
+    pub attempts: usize,
+    pub failover_events: Vec<(String, String, String)>,
+}
+
+/// Opens the first reachable streaming candidate starting at `start_idx`, uploading per-account
+/// Scotty media, recording upstream failures, and holding a live per-account in-flight slot.
+pub(crate) async fn open_streaming_candidate(
+    ctx: &StreamOpenContext<'_>,
+    candidates: &[CandidateAccount],
+    start_idx: usize,
+    initial_prev_failed: Option<(String, String)>,
+) -> Result<OpenedCandidateStream, (GatewayFault, usize, Vec<(String, String, String)>)> {
+    let mut attempts = 0usize;
+    let mut failover_events = Vec::new();
+    let mut prev_failed = initial_prev_failed;
+    let mut last_err = GatewayFault::new("NO_AVAILABLE_ACCOUNTS", 503);
+
+    for (idx, candidate) in candidates.iter().enumerate().skip(start_idx) {
+        // Check deadline before recording a failover or attempt (`A-023`).
+        let budget = match remaining_budget(ctx.deadline) {
+            Ok(b) => b,
+            Err(e) => return Err((e, attempts, failover_events)),
+        };
+        if let Some((from_id, reason)) = prev_failed.take()
+            && from_id != candidate.id
+        {
+            failover_events.push((from_id, candidate.id.clone(), reason));
+        }
+        attempts += 1;
+        let account_slot = ctx.pool.acquire_account_slot(&candidate.id);
+        let mut uploaded_resolved = if ctx.media_items.is_empty() {
+            ResolvedAttachments::default()
+        } else {
+            match upload_turn_media_for_candidate_detailed(
+                ctx.accounts_mu,
+                ctx.profile,
+                candidate,
+                ctx.token_endpoint,
+                ctx.allow_insecure_test_downloads,
+                ctx.media_items,
+                false,
+                budget,
+                ctx.env,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    record_account_turn_failure(ctx.store_mu, ctx.accounts_mu, &candidate.id, &e);
+                    let retryable = should_failover_fault(&ctx.pool.policy, &e);
+                    prev_failed = Some((candidate.id.clone(), e.code.clone()));
+                    last_err = e;
+                    drop(account_slot);
+                    if !retryable {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        };
+        let mut stale_blob_retried = false;
+        let open_res = loop {
+            let wire_owned;
+            let wire_for_cand: &[u8] = if uploaded_resolved.attachments.is_empty() {
+                ctx.wire_bytes
+            } else {
+                match build_turn_wire(&TurnWireOptions {
+                    user_text: ctx.base_user_text.to_string(),
+                    system_text: None,
+                    images: uploaded_resolved.attachments.clone(),
+                    mode_category: ctx.mode_category,
+                    thinking_level: ctx.thinking_level,
+                    temporary_chat: true,
+                    allow_native_tools: ctx.allow_native_tools,
+                    image_generation: false,
+                }) {
+                    Ok(w) => {
+                        wire_owned = w;
+                        &wire_owned
+                    }
+                    Err(_) => {
+                        return Err((
+                            GatewayFault::new("PROMPT_TOO_LARGE", 413),
+                            attempts,
+                            failover_events,
+                        ));
+                    }
+                }
+            };
+            let step_budget = match remaining_budget(ctx.deadline) {
+                Ok(b) => b,
+                Err(e) => break Err(e),
+            };
+            match open_h2_with_token_retry(
+                ctx.accounts_mu,
+                ctx.profile,
+                candidate,
+                ctx.token_endpoint,
+                ctx.rpc_url,
+                wire_for_cand,
+                step_budget,
+                ctx.env,
+            )
+            .await
+            {
+                Ok(stream) => break Ok(stream),
+                Err(e)
+                    if !stale_blob_retried
+                        && !uploaded_resolved.used_cached_keys.is_empty()
+                        && is_stale_blob_rejection(&e.code) =>
+                {
+                    if let Ok(accts) = ctx.accounts_mu.lock() {
+                        accts
+                            .blob_cache()
+                            .evict_keys(&uploaded_resolved.used_cached_keys);
+                    }
+                    stale_blob_retried = true;
+                    let Ok(retry_budget) = remaining_budget(ctx.deadline) else {
+                        break Err(e);
+                    };
+                    match upload_turn_media_for_candidate_detailed(
+                        ctx.accounts_mu,
+                        ctx.profile,
+                        candidate,
+                        ctx.token_endpoint,
+                        ctx.allow_insecure_test_downloads,
+                        ctx.media_items,
+                        true,
+                        retry_budget,
+                        ctx.env,
+                    )
+                    .await
+                    {
+                        Ok(fresh) => uploaded_resolved = fresh,
+                        Err(up_err) => break Err(up_err),
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        match open_res {
+            Ok(stream) => {
+                return Ok(OpenedCandidateStream {
+                    candidate_idx: idx,
+                    candidate: candidate.clone(),
+                    stream,
+                    uploaded_media: uploaded_resolved.attachments,
+                    used_cached_keys: uploaded_resolved.used_cached_keys,
+                    account_slot,
+                    attempts,
+                    failover_events,
+                });
+            }
+            Err(e) => {
+                record_account_turn_failure(ctx.store_mu, ctx.accounts_mu, &candidate.id, &e);
+                let retryable = should_failover_fault(&ctx.pool.policy, &e);
+                prev_failed = Some((candidate.id.clone(), e.code.clone()));
+                last_err = e;
+                drop(account_slot);
+                if !retryable {
+                    break;
+                }
+            }
+        }
+    }
+
+    Err((last_err, attempts, failover_events))
+}
+
+pub(crate) async fn resolve_access_token(
+    accounts_mu: &Mutex<AccountManager>,
+    profile: Option<&OAuthProfile>,
+    candidate: &CandidateAccount,
+    token_endpoint: &str,
+    force_refresh: bool,
+    timeout: Duration,
+    env: &EnvSnapshot,
+) -> Result<String, GatewayFault> {
+    if !force_refresh {
+        if let Some(cached) = accounts_mu.lock()?.cached_access_token(&candidate.id) {
+            return Ok(cached);
+        }
+        if let Some(ref direct) = candidate.direct_access_token {
+            return Ok(direct.clone());
+        }
+    }
+    if candidate.refresh_token.is_empty() {
+        return Err(GatewayFault::new("LOGIN_REQUIRED", 409));
+    }
+    let prof = profile.ok_or_else(|| GatewayFault::new("OAUTH_PROFILE_REQUIRED", 409))?;
+    let deadline = Instant::now() + timeout;
+    let mut last_err = GatewayFault::new("OAUTH_REFRESH_FAILED", 502);
+    for attempt in 0..2 {
+        let rem = remaining_budget(deadline)?;
+        match AccountManager::refresh_token_remote(
+            prof,
+            &candidate.refresh_token,
+            token_endpoint,
+            rem,
+            env,
+        )
+        .await
+        {
+            Ok((token, _rotated_rt, expires_in)) => {
+                accounts_mu.lock()?.cache_access_token(
+                    candidate.id.clone(),
+                    token.clone(),
+                    expires_in,
+                );
+                return Ok(token);
+            }
+            Err(err) if err.code == "NATIVE_TURN_TIMEOUT" || err.code == "OAUTH_TOKEN_REVOKED" => {
+                return Err(err);
+            }
+            Err(err) => {
+                last_err = err;
+                if attempt == 0 {
+                    let delay = Duration::from_millis(150);
+                    if remaining_budget(deadline).is_ok_and(|r| r > delay) {
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+pub(crate) fn extract_grpc_status_strict(
+    headers: &HeaderMap,
+    trailers: Option<&HeaderMap>,
+) -> Result<Option<u32>, GatewayFault> {
+    let raw = trailers
+        .and_then(|t| t.get("grpc-status"))
+        .or_else(|| headers.get("grpc-status"));
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let s = val
+        .to_str()
+        .map(str::trim)
+        .map_err(|_| GatewayFault::new("NATIVE_INVALID_STATUS", 502))?;
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(GatewayFault::new("NATIVE_INVALID_STATUS", 502));
+    }
+    let code = s
+        .parse::<u32>()
+        .ok()
+        .filter(|&c| c <= 16)
+        .ok_or_else(|| GatewayFault::new("NATIVE_INVALID_STATUS", 502))?;
+    Ok(Some(code))
+}
+
+pub(crate) fn extract_grpc_status(
+    headers: &HeaderMap,
+    trailers: Option<&HeaderMap>,
+) -> Option<u32> {
+    extract_grpc_status_strict(headers, trailers).ok().flatten()
+}
+
+pub(crate) fn extract_grpc_message(
+    headers: &HeaderMap,
+    trailers: Option<&HeaderMap>,
+) -> Option<String> {
+    let raw = trailers
+        .and_then(|t| t.get("grpc-message"))
+        .or_else(|| headers.get("grpc-message"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let trimmed: String = raw.chars().take(240).collect();
+    Some(crate::gateway::mcp_tasks::redact_diagnostic(&trimmed))
+}
+
+pub(crate) fn map_grpc_status_with_message(code: u32, message: Option<&str>) -> GatewayFault {
+    let fault = match code {
+        7 | 16 => GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 403),
+        8 => GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429),
+        9 if message.is_some_and(|m| m.to_ascii_lowercase().contains("terms")) => {
+            let mut f = GatewayFault::new("NATIVE_TERMS_REQUIRED", 403);
+            if let Some(m) = message {
+                f = f.with_public_message(m);
+            }
+            f
+        }
+        9 => GatewayFault::new("NATIVE_PRECONDITION_REQUIRED", 400),
+        14 => GatewayFault::new("NATIVE_UPSTREAM_UNAVAILABLE", 503),
+        4 => GatewayFault::new("NATIVE_TURN_TIMEOUT", 504),
+        1 => GatewayFault::new("REQUEST_CANCELLED", 499),
+        _ => GatewayFault::new("NATIVE_TURN_FAILED", 502),
+    };
+    if let Some(m) = message {
+        eprintln!(
+            "upstream.grpc_error grpc_status={code} fault={} msg={m}",
+            fault.code
+        );
+    } else {
+        eprintln!(
+            "upstream.grpc_error grpc_status={code} fault={}",
+            fault.code
+        );
+    }
+    fault
+}
+
+const DEFAULT_POST_TEXT_IDLE_MS: u64 = 8_000;
+
+pub(crate) fn resolve_post_text_idle_timeout(env: &EnvSnapshot) -> Duration {
+    let ms = env
+        .get("GATEWAY_POST_TEXT_IDLE_MS")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_POST_TEXT_IDLE_MS, |v| v.clamp(1_500, 30_000));
+    Duration::from_millis(ms)
+}
+
+pub(crate) fn remaining_budget(deadline: Instant) -> Result<Duration, GatewayFault> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504));
+    }
+    Ok(deadline - now)
+}
+
+/// Centralized retry / failover eligibility across HTTP, streaming, and media paths (`A-011`, `A-023`).
+pub(crate) fn should_failover_fault(policy: &PoolPolicy, fault: &GatewayFault) -> bool {
+    // Post-commit media/generation failures must NEVER replay on another account.
+    if fault.is_generation_committed() {
+        return false;
+    }
+    match fault.code.as_str() {
+        // Global/request-level faults never benefit from switching accounts (`A-023`).
+        "NATIVE_TURN_TIMEOUT"
+        | "NATIVE_TURN_ABORTED"
+        | "REQUEST_CANCELLED"
+        | "OAUTH_PROFILE_REQUIRED"
+        | "PROMPT_TOO_LARGE"
+        | "PROMPT_SIZE_LIMIT"
+        | "NATIVE_SEARCH_PROMPT_TOO_LARGE"
+        | "NATIVE_YOUTUBE_PROMPT_TOO_LARGE"
+        | "UNSUPPORTED_NATIVE_TOOL_REPORT"
+        | "UNSUPPORTED_NATIVE_TOOL_EVENT"
+        | "NATIVE_METADATA_LIMIT"
+        | "NATIVE_TOOL_STATUS_LIMIT"
+        | "NATIVE_SEARCH_NOT_OBSERVED"
+        | "NATIVE_YOUTUBE_NOT_OBSERVED"
+        | "NATIVE_THINKING_MISMATCH"
+        | "INTERNAL_ERROR" => false,
+        "NATIVE_QUOTA_EXHAUSTED" | "NATIVE_QUOTA_INSUFFICIENT" => {
+            policy.allow_quota_failover || policy.allow_failover || policy.allow_automatic_recovery
+        }
+        "EMPTY_NATIVE_RESPONSE" => {
+            policy.allow_empty_response_failover
+                || policy.allow_failover
+                || policy.allow_automatic_recovery
+        }
+        "MALFORMED_TOOL_CALL"
+        | "UNDECLARED_TOOL_CALL"
+        | "TOOL_ARGUMENT_SCHEMA_MISMATCH"
+        | "TOOL_CHOICE_VIOLATION"
+        | "INVALID_STRUCTURED_OUTPUT_JSON"
+        | "STRUCTURED_OUTPUT_SCHEMA_MISMATCH" => policy.allow_automatic_recovery,
+        _ => policy.allow_failover || policy.allow_automatic_recovery,
+    }
+}
+
+/// Enforces resolved upstream mode against explicit flagship mode requests (`A-010`).
+/// Auto / Flash-Lite (`mode_category == 6`) is permitted to route dynamically.
+pub(crate) fn check_resolved_mode(
+    requested_mode: u8,
+    resolved_mode: Option<u64>,
+    downgrade_reason: Option<u64>,
+) -> Result<(), GatewayFault> {
+    if downgrade_reason == Some(8) {
+        return Err(GatewayFault::new("NATIVE_QUOTA_INSUFFICIENT", 429));
+    }
+    if downgrade_reason.is_some_and(|r| matches!(r, 2 | 3 | 6)) {
+        return Err(GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429));
+    }
+    if matches!(requested_mode, 1 | 3 | 8)
+        && let Some(actual) = resolved_mode
+        && actual != 0
+        && actual != u64::from(requested_mode)
+    {
+        return Err(GatewayFault::new("NATIVE_MODEL_MISMATCH", 502));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_grpc_status_with_message;
+
+    #[test]
+    fn maps_grpc_status_9_terms_message_to_native_terms_required() {
+        let fault = map_grpc_status_with_message(
+            9,
+            Some("BardStatusException: Before proceeding, please accept our terms of service."),
+        );
+        assert_eq!(fault.code, "NATIVE_TERMS_REQUIRED");
+        assert_eq!(fault.http_status(), 403);
+        assert!(fault.to_string().contains("terms of service"));
+
+        let other = map_grpc_status_with_message(9, Some("Other precondition"));
+        assert_eq!(other.code, "NATIVE_PRECONDITION_REQUIRED");
+        assert_eq!(other.http_status(), 400);
+    }
+}
