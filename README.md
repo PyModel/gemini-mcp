@@ -4,6 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Version-v0.1.0-3b82f6?style=flat-square" alt="Version v0.1.0">
+  <a href="https://pymodel.github.io/gemini-mcp/"><img src="https://img.shields.io/badge/Docs-GitHub%20Pages-0068df?style=flat-square" alt="Documentation"></a>
   <img src="https://img.shields.io/badge/Rust-1.89%2B-f74c00?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.89+">
   <img src="https://img.shields.io/badge/unsafe__code-forbid-10b981?style=flat-square" alt="unsafe_code = forbid">
   <img src="https://img.shields.io/badge/TLS-rustls%20%2B%20ring%20(Zero%20OpenSSL)-6366f1?style=flat-square" alt="Zero OpenSSL">
@@ -14,6 +15,8 @@
 ---
 
 **Gemini-mcp** is a single-binary pure Rust gateway (`gemini-gateway`) that exposes Google Gemini over **OpenAI-compatible**, **Anthropic Messages**, and **Vertex / Gemini** APIs, native **image / music / video / animated GIF** generation endpoints, a **Streamable HTTP (`2025-11-25`) & legacy SSE MCP server**, a **concurrent stdio MCP bridge**, and an **embedded Operations Console** — with zero Node.js runtime and zero OpenSSL C dependencies.
+
+**Interactive Documentation & Dashboard Tour:** [https://pymodel.github.io/gemini-mcp/](https://pymodel.github.io/gemini-mcp/) · **Prebuilt Releases:** [v0.1.0](https://github.com/PyModel/gemini-mcp/releases/tag/v0.1.0)
 
 > **Disclaimer — Use at Your Own Risk**
 >
@@ -121,6 +124,30 @@
 - Private `0700` state directory, `0600` `state.json` and audit logs, POSIX `flock` locking, atomic rollback on save failure, global IP Fail2Ban, and scoped expiring HMAC tokens (`gskt1.*`).
 - Zero-dependency structural validation for PNG, JPEG, WebP, GIF87a/GIF89a, PDF (`application/pdf`), 7 audio formats, and 4 short-video formats, paired with per-account SHA-256 Scotty blob caching and SSRF-checked origin-pinned downloads.
 - Grounding span marker stripping with UTF-8 citation offset remapping, unfinished trailing URL preview holds, `complete_grace` / `asset_idle` stalled media stream recovery, and irreversible post-commit retry boundaries (`X-Should-Retry: false`).
+
+---
+
+## Quick Install (Prebuilt Binaries)
+
+Download verified standalone binaries with zero Rust toolchain required:
+
+- **macOS & Linux (SHA-256 verified installer):**
+  ```bash
+  curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh
+  # macOS combined arm64 + x86_64 universal binary:
+  curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh -s -- --universal
+  ```
+- **macOS & Linux (Homebrew Tap):**
+  ```bash
+  brew tap PyModel/tap
+  brew install gemini-gateway
+  ```
+- **Windows (PowerShell — auto-detects WSL2 or Docker Desktop):**
+  ```powershell
+  irm https://pymodel.github.io/gemini-mcp/install.ps1 | iex
+  ```
+
+Every archive on [GitHub Releases](https://github.com/PyModel/gemini-mcp/releases) ships with `SHA256SUMS.txt` and GitHub SLSA build provenance attestations (`gh attestation verify`).
 
 ---
 
