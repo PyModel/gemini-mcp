@@ -1,7 +1,7 @@
 # Changelog
 
 All notable changes to `gemini-mcp` (`gemini-gateway`) are documented in this file.
-Releases follow a sequential `0.Y.0` minor cadence (`0.1.0` -> `0.2.0` -> `0.3.0` ...).
+Releases follow Semantic Versioning (`0.Y.Z` pre-1.0) automated via Release Please and `cargo-dist`.
 
 > **Disclaimer:** Independent open-source software provided "AS IS" without warranty. Use at your own risk.
 
