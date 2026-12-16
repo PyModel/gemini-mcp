@@ -567,7 +567,7 @@ Multi-platform CI runs in `.github/workflows/ci.yml` across `ubuntu-24.04`, `mac
 
 1. Merging Conventional Commits (`feat:`, `fix:`, etc.) into `main` opens or updates a **Release PR** that bumps `app/Cargo.toml`, `openai-usage-rs/Cargo.toml`, `prompt-tool-schema-rs/Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, and `README.md`.
 2. Merging the Release PR creates a draft GitHub Release and pushes the `vX.Y.Z` tag.
-3. With repository secret `RELEASE_PLEASE_TOKEN` set (fine-grained PAT with `Contents: Read and write` and `Pull requests: Read and write`), that tag automatically triggers `cargo-dist` (`.github/workflows/release.yml`) to build macOS (`aarch64`/`x86_64`), static Linux `musl` and `gnu` (`x86_64`/`aarch64`), and native Windows (`x86_64-pc-windows-msvc`) archives, generate shell/PowerShell/Homebrew installers and `sha256.sum`, sign GitHub SLSA attestations, upload artifacts to the draft release, and publish it.
+3. With the `pymodel-release-bot` GitHub App enabled on the repository (`RELEASE_BOT_CLIENT_ID` variable and `RELEASE_BOT_PRIVATE_KEY` secret), Release PRs trigger CI and the `vX.Y.Z` tag automatically triggers `cargo-dist` (`.github/workflows/release.yml`) to build macOS (`aarch64`/`x86_64`), static Linux `musl` and `gnu` (`x86_64`/`aarch64`), and native Windows (`x86_64-pc-windows-msvc`) archives, generate shell/PowerShell/Homebrew installers and `sha256.sum`, sign GitHub SLSA attestations, upload artifacts to the draft release, and publish it.
 
 ```bash
 # Preview the cargo-dist release plan locally

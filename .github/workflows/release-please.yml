@@ -5,28 +5,56 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions: {}
+
 concurrency:
   group: release-please
   cancel-in-progress: false
-
-permissions:
-  contents: write
-  pull-requests: write
 
 jobs:
   release-please:
     name: Release Please
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
+      - name: Check release bot credentials
+        id: bot_creds
+        env:
+          CLIENT_ID: ${{ vars.RELEASE_BOT_CLIENT_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+        run: |
+          if [[ -n "$CLIENT_ID" && -n "$PRIVATE_KEY" ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ -n "$CLIENT_ID" ]]; then
+            echo "::warning::RELEASE_BOT_PRIVATE_KEY is not set for this repository, so this job uses GITHUB_TOKEN"
+          elif [[ -n "$PRIVATE_KEY" ]]; then
+            echo "::warning::RELEASE_BOT_CLIENT_ID is not set for this repository, so this job uses GITHUB_TOKEN"
+          else
+            echo "::warning::RELEASE_BOT_CLIENT_ID and RELEASE_BOT_PRIVATE_KEY are not available to this repository, so this job uses GITHUB_TOKEN (Release PRs will not trigger CI and release tags will not trigger release.yml)"
+          fi
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+
+      - name: Mint release bot token (optional GitHub App)
+        id: bot_token
+        if: ${{ steps.bot_creds.outputs.ready == 'true' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
       - name: Run release-please
         id: release
         uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
         with:
-          # Set repository secret RELEASE_PLEASE_TOKEN (fine-grained PAT with
-          # Contents: Read/Write and Pull requests: Read/Write) so Release PRs
-          # trigger CI and merged release tags trigger cargo-dist (release.yml).
-          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          token: ${{ steps.bot_token.outputs.token || github.token }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
@@ -34,10 +62,9 @@ jobs:
         if: ${{ steps.release.outputs.release_created == 'true' }}
         env:
           TAG_NAME: ${{ steps.release.outputs.tag_name }}
-          UPLOAD_URL: ${{ steps.release.outputs.upload_url }}
-          HAS_CUSTOM_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
+          USED_RELEASE_BOT: ${{ steps.bot_creds.outputs.ready == 'true' }}
         run: |
           echo "Created draft release and tag ${TAG_NAME}"
-          if [[ "${HAS_CUSTOM_TOKEN}" != "true" ]]; then
-            echo "::warning::RELEASE_PLEASE_TOKEN secret is not set; GitHub Actions will not auto-trigger release.yml from a GITHUB_TOKEN tag push. Add RELEASE_PLEASE_TOKEN or re-push tag ${TAG_NAME} to run cargo-dist."
+          if [[ "${USED_RELEASE_BOT}" != "true" ]]; then
+            echo "::warning::pymodel-release-bot credentials (RELEASE_BOT_CLIENT_ID / RELEASE_BOT_PRIVATE_KEY) are not available to this repository; GitHub Actions will not auto-trigger release.yml from a GITHUB_TOKEN tag push. Grant this repository access to pymodel-release-bot, RELEASE_BOT_CLIENT_ID, and RELEASE_BOT_PRIVATE_KEY, or re-push tag ${TAG_NAME} to run cargo-dist."
           fi
