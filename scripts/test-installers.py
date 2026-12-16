@@ -445,7 +445,7 @@ def run_posix_install_sh_tests() -> None:
 
         def setup_base_tools(bin_dir: Path, *, include_sha: bool = True) -> None:
             bin_dir.mkdir(parents=True, exist_ok=True)
-            needed = ["sh", "tar", "uname", "mktemp", "awk", "sed", "grep", "head", "mkdir", "cp", "chmod", "mv", "rm"]
+            needed = ["sh", "tar", "gzip", "uname", "mktemp", "awk", "sed", "grep", "head", "mkdir", "cp", "chmod", "mv", "rm"]
             if include_sha:
                 needed.extend(["sha256sum", "shasum"])
             for tool in needed:
