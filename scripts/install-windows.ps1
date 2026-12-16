@@ -200,7 +200,7 @@ param(
 
   function Test-InternalWslDistro {
     param([string]$Name)
-    return ($Name -match '^(docker-desktop(-data)?|rancher-desktop(-data)?|podman-machine(-.*)?)$')
+    return ($Name -match '^(docker-desktop(-data)?|rancher-desktop(-data)?|podman-machine(-.*)?|nod-[0-9a-f]{12})$')
   }
 
   function Get-WslProbe {
@@ -217,7 +217,7 @@ param(
       'elif command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi "musl"; then libc=musl; ' +
       'else libc=unknown; fi; ' +
       'tar_ok=0; if command -v tar >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1; then tar_ok=1; fi; ' +
-      'printf "OS=%s\nARCH=%s\nLIBC=%s\nTAR=%s\n" "$os" "$arch" "$libc" "$tar_ok"'
+      'printf "OS=%s\nARCH=%s\nLIBC=%s\nTAR=%s\nDISTRO=%s\n" "$os" "$arch" "$libc" "$tar_ok" "$WSL_DISTRO_NAME"'
     $probeArgs = if ($DistroName) {
       @('-d', $DistroName, '-e', 'sh', '-c', $probeSh)
     } else {
@@ -237,7 +237,7 @@ param(
         $kv[$Matches[1]] = $Matches[2].Trim()
       }
     }
-    if ($kv['OS'] -ne 'Linux') {
+    if ($kv['OS'] -ne 'Linux' -or (-not $DistroName -and (Test-InternalWslDistro $kv['DISTRO']))) {
       return $null
     }
     $target = switch ($kv['ARCH']) {
@@ -344,7 +344,7 @@ param(
 
     # If `wsl --list --quiet` yielded nothing (e.g. redirected-stdout WSL quirks),
     # still probe the default distribution directly.
-    if ($allDistros.Count -eq 0) {
+    if ($allDistros.Count -eq 0 -and -not (Test-InternalWslDistro $defaultDistro)) {
       $probe = Get-WslProbe -WslPath $wslPath -DistroName ''
       if ($probe -and $probe.Target -and $probe.Libc -ne 'musl') {
         return [pscustomobject]@{
@@ -390,7 +390,8 @@ param(
       }
     }
 
-    if ($candidates.Count -eq 0 -and $skippedInternal.Count -gt 0) {
+    if ($candidates.Count -eq 0) {
+      if ($skippedInternal.Count -eq 0) { $skippedInternal += $defaultDistro }
       return [pscustomobject]@{
         Ready  = $false
         Reason = "Only internal container-engine WSL distributions were found ($($skippedInternal -join ', ')). Install a user Linux distribution with: wsl --install -d Ubuntu"
@@ -480,7 +481,7 @@ param(
       Write-Host 'Switching to Docker Compose mode (use -Mode wsl after installing Ubuntu to use WSL2).' -ForegroundColor Cyan
       $Mode = 'docker'
     } else {
-      Write-Host 'Gemini-mcp on Windows requires a glibc WSL2 Linux distribution (recommended) or Docker Desktop.' -ForegroundColor Yellow
+      Write-Host 'This helper needs a glibc WSL2 distribution or Docker Desktop. For native Windows, use the source build in the README.' -ForegroundColor Yellow
       Write-Host "  Detail: $($wslTarget.Reason)"
       Write-Host ''
       Write-Host 'Option 1 - Install WSL2 Ubuntu (run in an elevated PowerShell window):' -ForegroundColor Cyan
@@ -616,8 +617,15 @@ param(
     Write-Host ''
     Write-Host "Done. Start inside $distroLabel with:" -ForegroundColor Green
     Write-Host "  $runPrefix -e sh -c `"~/.local/bin/gemini-gateway init`""
-    Write-Host "  $runPrefix -e sh -c `"~/.local/bin/gemini-gateway start --daemon`""
-    Write-Host 'Then open http://127.0.0.1:47821/admin/ in your Windows browser.'
+    Write-Host 'Before Google sign-in, configure an authorized OAuth client in this WSL distribution.'
+    Write-Host 'Set GATEWAY_OAUTH_CLIENT_ID and GATEWAY_OAUTH_CLIENT_SECRET in ~/.gemini-mcp/.env (mode 0600).'
+    Write-Host 'Start with that file:'
+    Write-Host "  $runPrefix -e sh -c `"GATEWAY_ENV_FILE=~/.gemini-mcp/.env ~/.local/bin/gemini-gateway start`""
+    Write-Host 'Or start without the file for a health check or an already imported profile:'
+    Write-Host "  $runPrefix -e sh -c `"~/.local/bin/gemini-gateway start`""
+    Write-Host 'Leave this window open. In another PowerShell window, check Windows access:'
+    Write-Host '  Invoke-RestMethod http://127.0.0.1:47821/health'
+    Write-Host 'If healthy, open http://127.0.0.1:47821/admin/ in your Windows browser.'
     return
   }
 

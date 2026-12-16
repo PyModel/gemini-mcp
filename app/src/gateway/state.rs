@@ -732,6 +732,30 @@ impl StateStore {
         Ok(())
     }
 
+    pub(crate) fn runtime_locked(directory: &Path) -> Result<bool, GatewayFault> {
+        match fs_guard::acquire_dir_flock(directory) {
+            Ok(_) => Ok(false),
+            Err(err) if err.code == "STATE_IN_USE" => Ok(true),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// A VM restart can leave both PID files behind and reuse the PID for another process.
+    pub(crate) fn runtime_owns_pid(directory: &Path, pid: u32) -> Result<bool, GatewayFault> {
+        if !Self::runtime_locked(directory)? {
+            return Ok(false);
+        }
+        let path = directory.join("runtime.lock");
+        check_private_path(&path, false)?;
+        if fs::metadata(&path).is_ok_and(|meta| meta.len() <= 10)
+            && fs::read_to_string(path).is_ok_and(|owner| owner == pid.to_string())
+        {
+            return Ok(true);
+        }
+        // A different command may hold the lock or a new server may still be starting.
+        Err(GatewayFault::new("STATE_IN_USE", 503))
+    }
+
     /// Acquires exclusive `std::fs::File::try_lock()` on the state directory + validates
     /// any stale `runtime.lock` before replacing it, storing `(dev, ino)` for safe unlock.
     pub fn lock(&mut self) -> Result<(), GatewayFault> {

@@ -475,6 +475,14 @@ function oauthFailure(attempt, code, detail = '', evidence = null) {
   const isTerms = typeof code === 'string' && code.startsWith('TOS_');
   const isPendingConflict = code === 'LOGIN_ALREADY_PENDING';
   stopOAuth(attempt, true, !isTerms);
+  if (code === 'OAUTH_PROFILE_REQUIRED') {
+    openDialog('Configure Google sign-in on the gateway', 'Sign-in stopped before the gateway contacted Google.',
+      el('div', { class: 'form-stack' },
+        notice(detail || safeError({ code }), 'amber', { id: 'oauth-error', role: 'alert' }),
+        el('p', {}, 'Set ', mono('GATEWAY_OAUTH_CLIENT_ID'), ' and ', mono('GATEWAY_OAUTH_CLIENT_SECRET'), ' in the gateway environment. For WSL, configure them inside the Linux distribution that runs the gateway.'),
+        el('p', {}, 'Restart the gateway, reload this page and sign in again. Keep the client secret private.')), null);
+    return;
+  }
   const title = isTerms ? 'Google signed in · Gemini terms incomplete' : isPendingConflict ? 'Google sign-in already pending' : 'Google sign-in unsuccessful';
   const description = isTerms ? 'Google sign-in succeeded, but Gemini terms did not complete. The signed-in account is retained; the error below is not treated as acceptance.' : isPendingConflict ? 'Another Google sign-in is already waiting on the gateway (for example from an earlier tab, page refresh, or CLI login). Finish it there, or cancel it and start a fresh sign-in here.' : code === 'OAUTH_ACCOUNT_MISMATCH' ? 'The Google account you signed into did not match the selected account. No changes were saved.' : code === 'OAUTH_EXPIRED' ? 'Google sign-in expired before completion. Start again when you are ready.' : code === 'OAUTH_CANCELLED' ? 'Google sign-in was cancelled.' : 'Google sign-in did not complete.';
   const retryAttrs = {

@@ -808,6 +808,9 @@ async fn login_pending_recovery_replace_and_cancel_regressions() {
             .to_vec(),
     )
     .unwrap();
+    assert!(js_text.contains("Configure Google sign-in on the gateway"));
+    assert!(js_text.contains("GATEWAY_OAUTH_CLIENT_ID"));
+    assert!(js_text.contains("GATEWAY_OAUTH_CLIENT_SECRET"));
     assert!(js_text.contains("LOGIN_ALREADY_PENDING:"));
     assert!(js_text.contains("Cancel previous & start fresh"));
     assert!(js_text.contains("oauth-retry-replace"));

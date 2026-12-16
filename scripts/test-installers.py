@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import http.server
 import os
 import platform
@@ -53,7 +54,40 @@ def assert_ps1_bytes_and_static_invariants() -> None:
     assert "'User-Agent'" not in text and '"User-Agent"' not in text, (
         "Windows PowerShell 5.1 rejects User-Agent in -Headers; use -UserAgent parameter instead"
     )
+    wsl_steps = text.split("Done. Start inside", 1)[1].split("    return", 1)[0]
+    for key in ("GATEWAY_OAUTH_CLIENT_ID", "GATEWAY_OAUTH_CLIENT_SECRET"):
+        assert key in wsl_steps, f"WSL instructions omit {key}"
+    assert "GATEWAY_ENV_FILE" in wsl_steps and "0600" in wsl_steps
     print("PASS: install-windows.ps1 byte invariants (pure 7-bit ASCII, no BOM)")
+
+
+def assert_source_copy() -> None:
+    page = DOCS_HTML_PATH.read_text(encoding="utf-8")
+    source = page.split('id="install-source"', 1)[1].split("</pre>", 1)[0]
+    copied = html.unescape(source.split('data-copy="', 1)[1].split('"', 1)[0])
+    shown = html.unescape(source.split("<pre><code>", 1)[1].split("</code>", 1)[0])
+    assert "&&" not in copied and copied == shown, f"PowerShell 5.1 needs the displayed commands on separate lines: {copied}"
+    assert "cargo build --release --locked --bin gemini-gateway" in copied.splitlines()
+
+
+def windows_setup_commands() -> list[str]:
+    page = DOCS_HTML_PATH.read_text(encoding="utf-8")
+    panel = page.split('id="install-windows"', 1)[1].split('id="install-source"', 1)[0]
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    guide = readme.split("### Windows\n", 1)[1].split("### Verify Release Downloads", 1)[0]
+    for doc in (guide, panel):
+        for setting in ("GATEWAY_OAUTH_CLIENT_ID=", "GATEWAY_OAUTH_CLIENT_SECRET="):
+            assert 0 <= doc.find(setting) < doc.find("GATEWAY_ENV_FILE"), f"Missing setup before startup: {setting}"
+        for step in ("-Mode wsl -Distro Ubuntu", "http://127.0.0.1:47821/health",
+                     "OAUTH_PROFILE_REQUIRED", "ERR_CONNECTION_REFUSED", "http://127.0.0.1:47821/mcp"):
+            assert step in doc, f"Windows instructions omit {step}"
+
+    blocks = re.findall(r"```powershell\n(.*?)\n```", guide, re.S)
+    copied = [html.unescape(value) for value in re.findall(r'data-copy="([^"]+)"', panel)]
+    assert copied == blocks, "Windows Copy commands must match the README PowerShell blocks"
+    for cmd in copied:
+        assert "&&" not in cmd and f"<pre><code>{cmd}</code></pre>" in html.unescape(panel), cmd
+    return blocks
 
 
 def assert_docs_wsl_oneliner() -> None:
@@ -79,7 +113,7 @@ def assert_docs_wsl_oneliner() -> None:
     print("PASS: docs/index.html direct WSL2 one-liner syntax and Windows quoting safety")
 
 
-def run_powershell_checks(shell_bin: str) -> None:
+def run_powershell_checks(shell_bin: str, commands: list[str]) -> None:
     label = Path(shell_bin).name
     is_win = os.name == "nt"
 
@@ -87,6 +121,7 @@ def run_powershell_checks(shell_bin: str) -> None:
     #    with zero ExitStatementAst nodes and zero assignments to automatic variable $args.
     parse_and_ast_script = r"""
 $ErrorActionPreference = 'Stop'
+[void][scriptblock]::Create($env:TEST_WINDOWS_COMMANDS)
 $bytes = [System.IO.File]::ReadAllBytes($env:TEST_PS1_PATH)
 foreach ($encName in @('ISO-8859-1', 'UTF-8')) {
   $enc = if ($encName -eq 'UTF-8') { [System.Text.Encoding]::UTF8 } else { [System.Text.Encoding]::GetEncoding('ISO-8859-1') }
@@ -114,7 +149,7 @@ foreach ($encName in @('ISO-8859-1', 'UTF-8')) {
 }
 Write-Output 'AST_OK'
 """
-    env = clean_env({"TEST_PS1_PATH": str(PS1_PATH)})
+    env = clean_env({"TEST_PS1_PATH": str(PS1_PATH), "TEST_WINDOWS_COMMANDS": "\n".join(commands)})
     res = run([shell_bin, "-NoProfile", "-Command", parse_and_ast_script], env=env)
     assert res.returncode == 0 and "AST_OK" in res.stdout, (
         f"{label} parse/AST check failed:\nstdout={res.stdout}\nstderr={res.stderr}"
@@ -206,7 +241,8 @@ $text = [System.IO.File]::ReadAllText($env:TEST_PS1_PATH)
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errors)
 if ($errors.Count -ne 0) { throw 'Parse error' }
-$wanted = @('Format-Win32Arg', 'Decode-NativeBytes', 'Get-ExpectedSha256', 'Test-InternalWslDistro', 'Invoke-ExternalWithStdinFile')
+$wanted = @('Format-Win32Arg', 'Decode-NativeBytes', 'Get-ExpectedSha256', 'Test-InternalWslDistro', 'Invoke-ExternalWithStdinFile',
+            'Find-WslTarget', 'Get-WslProbe')
 foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
   if ($wanted -contains $fn.Name) {
     Invoke-Expression $fn.Extent.Text
@@ -227,6 +263,26 @@ if (-not (Test-InternalWslDistro 'docker-desktop')) { throw 'docker-desktop shou
 if (-not (Test-InternalWslDistro 'docker-desktop-data')) { throw 'docker-desktop-data should be internal' }
 if (-not (Test-InternalWslDistro 'podman-machine-default')) { throw 'podman-machine-default should be internal' }
 if (Test-InternalWslDistro 'Ubuntu') { throw 'Ubuntu should not be internal' }
+if (Test-InternalWslDistro 'nod-dev') { throw 'Do not exclude custom distro names' }
+
+function Get-Command { return @{ Source = 'mock-wsl.exe' } }
+function Invoke-ExternalCapture {
+  param($FilePath, $ArgList, $ExtraEnv)
+  if ($ArgList[0] -eq '--list') { return @{ ExitCode = 0; Stdout = $distros } }
+  $script:probes += $ArgList[1]
+  return @{ ExitCode = 0; Stdout = "OS=Linux`nARCH=x86_64`nLIBC=glibc`nTAR=1`nDISTRO=$generated`n" }
+}
+$generated = 'nod-012345abcdef'
+$distros = $generated
+$script:probes = @()
+if ((Find-WslTarget).Ready -or $script:probes.Count) { throw 'Auto-selected a generated nod distro' }
+$distros = "$generated`nUbuntu"
+if ((Find-WslTarget).Distro -ne 'Ubuntu' -or ($script:probes -join ',') -ne 'Ubuntu') {
+  throw 'Expected to probe only Ubuntu'
+}
+$distros = ''
+if ((Find-WslTarget).Ready) { throw 'Empty listing bypassed the default distro filter' }
+if ((Find-WslTarget -RequestedDistro $generated).Distro -ne $generated) { throw 'Explicit distro ignored' }
 
 $sha = 'A' * 64
 $sums = "$sha  *gemini-gateway-v0.1.0-x86_64-unknown-linux-gnu.tar.gz`n"
@@ -539,9 +595,14 @@ esac
 """,
         )
         s1_install = tmp_path / "s1_out"
-        res = run(["/bin/sh", str(SH_PATH), "--dir", str(s1_install)], env={**base_fixture_env, "PATH": str(s1_bin)})
+        res = run(
+            ["/bin/sh", str(SH_PATH), "--dir", str(s1_install)],
+            env={**base_fixture_env, "PATH": str(s1_bin), "WSL_DISTRO_NAME": "Ubuntu"},
+        )
         assert res.returncode == 0, f"Case S1 (curl) failed:\nstdout={res.stdout}\nstderr={res.stderr}"
         assert "via curl" in res.stdout and "gemini-gateway 0.1.0-mock" in res.stdout
+
+        assert "start --daemon" not in res.stdout and "Invoke-RestMethod http://127.0.0.1:47821/health" in res.stdout
 
         # Case S2: curl absent, GNU wget present (enforces TLS 1.2 + HTTPS-only)
         s2_bin = tmp_path / "s2_bin"
@@ -788,7 +849,9 @@ esac
 
 def main() -> int:
     assert_ps1_bytes_and_static_invariants()
+    assert_source_copy()
     assert_docs_wsl_oneliner()
+    commands = windows_setup_commands()
 
     ps_shells: list[str] = []
     if os.name == "nt":
@@ -805,7 +868,7 @@ def main() -> int:
 
     if ps_shells:
         for shell_bin in ps_shells:
-            run_powershell_checks(shell_bin)
+            run_powershell_checks(shell_bin, commands)
     else:
         print("NOTE: pwsh not installed; ran static PowerShell byte/ASCII checks (Windows CI runs PS 5.1 + PS 7)")
 

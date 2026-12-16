@@ -332,6 +332,11 @@ button, input { font: inherit; }
   background: var(--surface-elevated); box-shadow: 0 2px 8px rgb(0 0 0 / 35%);
 }
 .tab-panel { display: grid; gap: 14px; }
+#install-windows { min-width: 0; overflow-wrap: anywhere; }
+#install-windows details { display: block; min-width: 0; }
+#install-windows .notice > pre { white-space: pre-wrap; }
+#install-windows summary { cursor: pointer; color: var(--primary); }
+#install-windows details > :not(summary) { margin-top: 12px; }
 
 /* Code blocks with copy button */
 .code-box {
@@ -371,7 +376,7 @@ button, input { font: inherit; }
   background: var(--surface-active); color: var(--primary);
   font-size: 0.8125rem; font-weight: 700; font-variant-numeric: tabular-nums;
 }
-.step-card p { font-size: 0.84rem; color: var(--muted); }
+.step-card p { overflow-wrap: anywhere; font-size: 0.84rem; color: var(--muted); }
 
 /* Dashboard showcase */
 .gallery-stage {
@@ -507,9 +512,15 @@ dialog.lightbox::backdrop {
   body.nav-open .sidebar { transform: translateX(0); opacity: 1; pointer-events: auto; }
 }
 @media (max-width: 640px) {
+  .site-top-inner { flex-wrap: wrap; gap: 6px; padding-block: 6px; }
+  .site-top-inner::before { inset-inline: -16px; }
+  .top-leading { min-width: min-content; }
   .top-crumb { display: none; }
   .hero { padding: 20px; }
   .card { padding: 16px; }
+}
+@media (max-width: 540px) {
+  html { scroll-padding-top: 124px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }

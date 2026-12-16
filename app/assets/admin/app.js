@@ -241,7 +241,7 @@ function themeToggle() {
 function safeError(error) {
   const code = typeof error?.code === 'string' && /^[A-Z0-9_]{1,64}$/.test(error.code) ? error.code : 'REQUEST_FAILED';
   const messages = {
-    OAUTH_PROFILE_REQUIRED: 'An OAuth client profile must be configured on the server before adding an account.',
+    OAUTH_PROFILE_REQUIRED: 'The gateway has no usable OAuth client profile.',
     ADMIN_LOGIN_REQUIRED: 'Your session has expired. Sign in again.',
     UNAUTHORIZED: 'Your session has expired. Sign in again.',
     INVALID_ADMIN_LOGIN: 'The password was not accepted. Please try again.',
