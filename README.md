@@ -3,7 +3,10 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v0.1.0-3b82f6?style=flat-square" alt="Version v0.1.0">
+  <!-- x-release-please-start-version -->
+  <img src="https://img.shields.io/badge/Version-v0.1.0-3b82f6?style=flat-square"
+       alt="Version v0.1.0">
+  <!-- x-release-please-end -->
   <a href="https://pymodel.github.io/gemini-mcp/"><img src="https://img.shields.io/badge/Docs-GitHub%20Pages-0068df?style=flat-square" alt="Documentation"></a>
   <img src="https://img.shields.io/badge/Rust-1.89%2B-f74c00?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.89+">
   <img src="https://img.shields.io/badge/unsafe__code-forbid-10b981?style=flat-square" alt="unsafe_code = forbid">
@@ -29,7 +32,7 @@ If you pay for Google AI Plus, Pro, or Ultra, your **Gemini web app quota** sits
 
 Every connected account is exposed locally over **OpenAI** (`/v1/chat/completions`, `/v1/responses`), **Anthropic** (`/v1/messages`), **Vertex / Gemini** (`/v1beta/models`), **native media** (Nano Banana images, Lyria 3.5 music, Veo video and animated GIFs), and **MCP** (`2025-11-25` Streamable HTTP, SSE, and stdio).
 
-**Docs:** [pymodel.github.io/gemini-mcp](https://pymodel.github.io/gemini-mcp/) · **Releases:** [v0.1.0](https://github.com/PyModel/gemini-mcp/releases/tag/v0.1.0)
+**Docs:** [pymodel.github.io/gemini-mcp](https://pymodel.github.io/gemini-mcp/) · **Releases:** [Latest](https://github.com/PyModel/gemini-mcp/releases/latest)
 
 > **Disclaimer — Use at Your Own Risk**
 >
@@ -444,7 +447,7 @@ gemini-gateway video "Ocean waves at golden hour" --format gif -o waves.gif
 | `gemini-gateway mcp` | Concurrent stdio MCP bridge to `POST /mcp` |
 | `gemini-gateway native-youtube [status\|on\|off\|default]` | Inspect or toggle Native YouTube analysis |
 | `gemini-gateway import-profile` | Configure Google OAuth client profile JSON from stdin (server stopped) |
-| `gemini-gateway --version` | Print package version (`0.1.0`) |
+| `gemini-gateway --version` | Print package version (`0.1.0`) | <!-- x-release-please-version -->
 
 ---
 
@@ -462,16 +465,15 @@ The workspace forbids `unsafe` code (`#![forbid(unsafe_code)]`), uses `rustls` +
 
 ## Release Cadence & Development
 
-Releases advance in `0.Y.0` steps (`0.1.0` → `0.2.0` → `0.3.0` ...). Multi-platform CI runs in `.github/workflows/ci.yml` across `ubuntu-24.04`, `macos-15`, and `windows-latest` with `dtolnay/rust-toolchain` and `Swatinem/rust-cache`. Pushing a `vX.Y.Z` tag runs the `cargo-dist`-generated `.github/workflows/release.yml` (`dist-workspace.toml`) to build macOS (`aarch64`/`x86_64`), static Linux `musl` and `gnu` (`x86_64`/`aarch64`), and native Windows (`x86_64-pc-windows-msvc`) archives, generate shell/PowerShell/Homebrew installers and `sha256.sum`, sign GitHub SLSA attestations, and publish the GitHub Release.
+Multi-platform CI runs in `.github/workflows/ci.yml` across `ubuntu-24.04`, `macos-15`, and `windows-latest` with `dtolnay/rust-toolchain` and `Swatinem/rust-cache`. Releases are automated with **Release Please** (`.github/workflows/release-please.yml`, `release-please-config.json`) + **`cargo-dist`** (`dist-workspace.toml`, `.github/workflows/release.yml`):
+
+1. Merging Conventional Commits (`feat:`, `fix:`, etc.) into `main` opens or updates a **Release PR** that bumps `app/Cargo.toml`, `openai-usage-rs/Cargo.toml`, `prompt-tool-schema-rs/Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, and `README.md`.
+2. Merging the Release PR creates a draft GitHub Release and pushes the `vX.Y.Z` tag.
+3. With repository secret `RELEASE_PLEASE_TOKEN` set (fine-grained PAT with `Contents: Read and write` and `Pull requests: Read and write`), that tag automatically triggers `cargo-dist` (`.github/workflows/release.yml`) to build macOS (`aarch64`/`x86_64`), static Linux `musl` and `gnu` (`x86_64`/`aarch64`), and native Windows (`x86_64-pc-windows-msvc`) archives, generate shell/PowerShell/Homebrew installers and `sha256.sum`, sign GitHub SLSA attestations, upload artifacts to the draft release, and publish it.
 
 ```bash
 # Preview the cargo-dist release plan locally
 dist plan
-
-# Preview or cut the next local release commit + tag
-./scripts/release.sh --dry-run
-./scripts/release.sh --next
-git push origin main --follow-tags
 ```
 
 Run the full local gate (identical to CI):
