@@ -143,8 +143,16 @@ brew install gemini-gateway
 ### Windows
 
 ```powershell
-# Auto-detects WSL2 (recommended) or prepares Docker Compose
+# Works in Windows PowerShell 5.1 and PowerShell 7+.
+# Auto-selects a glibc WSL2 distro (skipping docker-desktop) or prepares Docker Compose.
+# Downloads and SHA-256 verifies on Windows, so WSL does not need curl.
 irm https://pymodel.github.io/gemini-mcp/install.ps1 | iex
+```
+
+To pass options with the one-liner, use a scriptblock or environment variables (`GEMINI_GATEWAY_INSTALL_MODE`, `GEMINI_GATEWAY_WSL_DISTRO`, `GEMINI_GATEWAY_VERSION`):
+
+```powershell
+& ([scriptblock]::Create((irm https://pymodel.github.io/gemini-mcp/install.ps1))) -Mode wsl -Distro Ubuntu
 ```
 
 WSL2 gives you proper POSIX `0700`/`0600` secret permissions, `flock` state locking, daemon signals, and automatic `localhost:47821` and `localhost:18765` forwarding to your Windows browser.

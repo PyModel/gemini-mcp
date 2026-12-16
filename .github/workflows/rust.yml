@@ -56,3 +56,19 @@ jobs:
 
       - name: Verify release progression script
         run: ./scripts/release.sh --dry-run
+
+  installers-windows:
+    name: Windows PowerShell 5.1 & 7 Installer Check
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate install-windows.ps1 on PowerShell 5.1 and PowerShell 7
+        shell: pwsh
+        run: |
+          python --version
+          python scripts/test-installers.py
