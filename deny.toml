@@ -1,7 +1,15 @@
 # Dependency policy for `cargo deny check` (run by scripts/check.sh).
 [graph]
-# Dev hosts, CI and the Debian Docker image.
-targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+# Dev hosts, multi-platform CI, Docker, and cargo-dist release targets.
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+    "x86_64-pc-windows-msvc",
+]
 all-features = true
 
 [advisories]

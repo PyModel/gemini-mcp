@@ -55,10 +55,17 @@ incompatible_msrv = "deny"
 unused_dependencies = "deny"
 
 [profile.release]
-lto = true
+lto = "thin"
 codegen-units = 1
+strip = "symbols"
 # Token, quota and backoff arithmetic must fail loudly rather than wrap.
 overflow-checks = true
+
+# The profile that `cargo-dist` (`dist`) builds release artifacts with.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+strip = true
 
 # Gateway fixtures use full-cost password hashing. Optimize only its test hot path.
 [profile.test.package.scrypt]

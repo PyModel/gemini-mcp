@@ -6,36 +6,24 @@ use std::path::Path;
 use crate::gateway::environment::check_no_symlink_ancestors;
 use crate::gateway::error::GatewayFault;
 
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct FileIdentity {
     dev: u64,
     ino: u64,
 }
 
+#[cfg(unix)]
 pub(super) fn file_identity(f: &File) -> Option<FileIdentity> {
-    meta_identity(&f.metadata().ok()?)
+    Some(meta_identity(&f.metadata().ok()?))
 }
 
-#[cfg_attr(
-    unix,
-    expect(
-        clippy::unnecessary_wraps,
-        reason = "non-Unix targets have no (dev, ino) identity and return None"
-    )
-)]
-pub(super) fn meta_identity(meta: &fs::Metadata) -> Option<FileIdentity> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(FileIdentity {
-            dev: meta.dev(),
-            ino: meta.ino(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        None
+#[cfg(unix)]
+pub(super) fn meta_identity(meta: &fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
     }
 }
 
@@ -142,8 +130,19 @@ pub(super) fn acquire_dir_flock(dir: &Path) -> Result<File, GatewayFault> {
 
 #[cfg(not(unix))]
 pub(super) fn acquire_dir_flock(dir: &Path) -> Result<File, GatewayFault> {
-    OpenOptions::new()
+    use std::fs::TryLockError;
+
+    let lock_path = dir.join(".state.lock");
+    let file = OpenOptions::new()
         .read(true)
-        .open(dir)
-        .map_err(|_| GatewayFault::new("STATE_LOCK_UNAVAILABLE", 503))
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|_| GatewayFault::new("STATE_LOCK_UNAVAILABLE", 503))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(GatewayFault::new("STATE_IN_USE", 503)),
+        Err(TryLockError::Error(_)) => Err(GatewayFault::new("STATE_LOCK_UNAVAILABLE", 503)),
+    }
 }
