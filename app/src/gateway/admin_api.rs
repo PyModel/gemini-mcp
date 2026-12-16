@@ -15,7 +15,7 @@ use crate::gateway::account_meta::{
     refresh_all_accounts_metadata,
 };
 use crate::gateway::accounts::{
-    AccountManager, LoginSideEffects, record_login_side_effects, start_login_with_loopback,
+    AccountManager, LoginSideEffects, record_login_side_effects, start_login_with_loopback_opts,
 };
 use crate::gateway::error::GatewayFault;
 use crate::gateway::http::{
@@ -278,9 +278,25 @@ impl GatewayApp {
             return Ok(json_response(200, &json!({ "job": job }), &[]));
         }
 
+        if method == Method::DELETE && path == "/admin/api/accounts/login" {
+            let (cancelled, handles) = {
+                let mut accts = self.accounts.lock()?;
+                accts.take_pending_flows_for_cancel()?
+            };
+            for handle in handles {
+                handle.abort();
+                let _ = handle.await;
+            }
+            return Ok(json_response(
+                200,
+                &json!({ "ok": true, "cancelled": cancelled }),
+                &[],
+            ));
+        }
+
         if method == Method::POST && path == "/admin/api/accounts/login" {
             let parsed = read_json_object(headers, body, 4096, false).await?;
-            only_keys(&parsed, &["label", "acceptTerms", "accountId"])?;
+            only_keys(&parsed, &["label", "acceptTerms", "accountId", "replace"])?;
             let label = match parsed.get("label") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) => Some(s.as_str()),
@@ -296,17 +312,23 @@ impl GatewayApp {
                 Some(Value::Bool(b)) => *b,
                 Some(_) => return Err(GatewayFault::bad_request("INVALID_TOS_CONSENT")),
             };
+            let replace = match parsed.get("replace") {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(GatewayFault::bad_request("INVALID_LOGIN_REPLACE")),
+            };
             let side_effects = Some(LoginSideEffects {
                 telemetry: Arc::clone(&self.telemetry),
                 endpoints: self.endpoints.clone(),
             });
-            let flow = start_login_with_loopback(
+            let flow = start_login_with_loopback_opts(
                 Arc::clone(&self.store),
                 Arc::clone(&self.accounts),
                 self.env.clone(),
                 label,
                 acct_id,
                 accept_terms,
+                replace,
                 side_effects,
             )
             .await?;
@@ -348,8 +370,14 @@ impl GatewayApp {
                     return Ok(json_response(200, &accts.get_flow(rest)?, &[]));
                 }
                 if method == Method::DELETE {
-                    let mut accts = self.accounts.lock()?;
-                    accts.cancel_flow(rest)?;
+                    let handle = {
+                        let mut accts = self.accounts.lock()?;
+                        accts.take_flow_cancel(rest)?
+                    };
+                    if let Some(h) = handle {
+                        h.abort();
+                        let _ = h.await;
+                    }
                     return Ok(json_response(200, &json!({ "ok": true }), &[]));
                 }
             }

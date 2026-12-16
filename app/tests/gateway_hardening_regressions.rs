@@ -557,3 +557,259 @@ async fn http_hardening_ready_tier_anthropic_pdf_mcp_limits_veo_commit_and_shutd
     oversize_task.abort();
     h2_task.abort();
 }
+
+#[tokio::test]
+async fn login_pending_recovery_replace_and_cancel_regressions() {
+    use gemini_gateway::gateway::pool::AccountPool;
+    use gemini_gateway::gateway::provider::UpstreamEndpoints;
+    use gemini_gateway::gateway::security::{AdminAuthMode, CookieSecurity, Security};
+    use gemini_gateway::gateway::state::{OpenMode, StateStore};
+    use gemini_gateway::wire::oauth::parse_oauth_profile_from_env;
+
+    let tmp = support::TempDir::new("login-pending-recovery");
+    let state_dir = tmp.path().join("state");
+    let mut store = StateStore::open(&state_dir, None, OpenMode::CreateIfMissing).unwrap();
+    store.runtime_oauth_profile = parse_oauth_profile_from_env(&EnvSnapshot::from_pairs([
+        (
+            "GATEWAY_OAUTH_CLIENT_ID",
+            "123456-mockclient.apps.googleusercontent.com",
+        ),
+        ("GATEWAY_OAUTH_CLIENT_SECRET", "mock-client-secret"),
+    ]))
+    .unwrap();
+    store.save().unwrap();
+
+    // Mock OAuth token server that pauses on token exchange so we can prove `completing` flows
+    // cannot be clobbered by `replace: true` or `DELETE /admin/api/accounts/login`.
+    let token_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let token_addr = token_listener.local_addr().unwrap();
+    let token_started = Arc::new(Notify::new());
+    let token_release = Arc::new(Notify::new());
+    let notify_started = Arc::clone(&token_started);
+    let wait_release = Arc::clone(&token_release);
+    let token_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = token_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            notify_started.notify_one();
+            wait_release.notified().await;
+            let body = r#"{"access_token":"tok_ok","refresh_token":"1//ref_ok","expires_in":3600}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let gw = Arc::new(GatewayApp::with_upstream(
+        store,
+        Security::new(AdminAuthMode::Disabled, CookieSecurity::PlainHttp),
+        AccountPool::new(PoolPolicy::default()),
+        UpstreamEndpoints {
+            native_origin: "http://127.0.0.1:9".into(),
+            token_endpoint: format!("http://{token_addr}/token"),
+            allow_insecure_test_downloads: false,
+        },
+        "127.0.0.1".into(),
+        47821,
+        None,
+        Vec::new(),
+    ));
+
+    let host = "127.0.0.1:47821";
+    let origin = "http://127.0.0.1:47821";
+    let loopback = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+    let sess = gw
+        .handle_with_remote(
+            Request::builder()
+                .method("GET")
+                .uri("/admin/api/session")
+                .header("Host", host)
+                .body(Body::empty())
+                .unwrap(),
+            loopback,
+        )
+        .await;
+    let cookie = sess
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let sjson: Value =
+        serde_json::from_slice(&axum::body::to_bytes(sess.into_body(), 16384).await.unwrap())
+            .unwrap();
+    let csrf = sjson["csrf"].as_str().unwrap().to_string();
+
+    let call = |method: &'static str, uri: String, body: Option<Value>| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("Host", host)
+            .header("Origin", origin)
+            .header("Cookie", &cookie)
+            .header("X-CSRF-Token", &csrf);
+        let payload = match body {
+            Some(v) => {
+                req = req.header("Content-Type", "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        gw.handle_with_remote(req.body(payload).unwrap(), loopback)
+    };
+    let read_json = |resp: axum::http::Response<Body>| async {
+        let st = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (st, val)
+    };
+
+    // 1. Start first pending login flow.
+    let (st1, first_json) = read_json(
+        call(
+            "POST",
+            "/admin/api/accounts/login".into(),
+            Some(json!({ "label": "First" })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st1, StatusCode::CREATED);
+    let first_id = first_json["id"].as_str().unwrap().to_string();
+
+    // 2. Default second login still returns 409 LOGIN_ALREADY_PENDING (A-008 preserved).
+    let (st2, conflict_json) = read_json(
+        call(
+            "POST",
+            "/admin/api/accounts/login".into(),
+            Some(json!({ "label": "Second" })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st2, StatusCode::CONFLICT);
+    assert_eq!(conflict_json["error"]["code"], "LOGIN_ALREADY_PENDING");
+
+    // 3. Starting with `replace: true` cancels the stale pending flow, marks the old flow
+    //    `cancelled` for any polling tab, and creates a new pending flow.
+    let (st3, replaced_json) = read_json(
+        call(
+            "POST",
+            "/admin/api/accounts/login".into(),
+            Some(json!({ "label": "Replacement", "replace": true })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st3, StatusCode::CREATED);
+    let second_id = replaced_json["id"].as_str().unwrap().to_string();
+    assert_ne!(first_id, second_id);
+
+    let (st_old, old_json) =
+        read_json(call("GET", format!("/admin/api/accounts/login/{first_id}"), None).await).await;
+    assert_eq!(st_old, StatusCode::OK);
+    assert_eq!(old_json["status"], "cancelled");
+
+    // 4. DELETE /admin/api/accounts/login clears pending flow without needing flowId.
+    let (st4, cleared_json) =
+        read_json(call("DELETE", "/admin/api/accounts/login".into(), None).await).await;
+    assert_eq!(st4, StatusCode::OK);
+    assert_eq!(cleared_json["cancelled"], 1);
+
+    // 5. After clearing, a normal POST /admin/api/accounts/login succeeds.
+    let (st5, third_json) = read_json(
+        call(
+            "POST",
+            "/admin/api/accounts/login".into(),
+            Some(json!({ "label": "Third" })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st5, StatusCode::CREATED);
+    let third_id = third_json["id"].as_str().unwrap().to_string();
+    let third_cb = third_json["callbackUrl"].as_str().unwrap().to_string();
+    let third_state = url::Url::parse(third_json["authUrl"].as_str().unwrap())
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+
+    // 6. While a flow is actively `completing`, neither replace nor DELETE may clobber it.
+    let gw_cb = Arc::clone(&gw);
+    let cookie_cb = cookie.clone();
+    let csrf_cb = csrf.clone();
+    let cb_task = tokio::spawn(async move {
+        gw_cb
+            .handle_with_remote(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/api/accounts/login/{third_id}/callback"))
+                    .header("Host", host)
+                    .header("Origin", origin)
+                    .header("Cookie", &cookie_cb)
+                    .header("X-CSRF-Token", &csrf_cb)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        json!({ "callbackUrl": format!("{third_cb}/?code=abc&state={third_state}") })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+                loopback,
+            )
+            .await
+    });
+    token_started.notified().await;
+
+    let (replace_status, _) = read_json(
+        call(
+            "POST",
+            "/admin/api/accounts/login".into(),
+            Some(json!({ "label": "Blocked", "replace": true })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(replace_status, StatusCode::CONFLICT);
+    let (delete_status, _) =
+        read_json(call("DELETE", "/admin/api/accounts/login".into(), None).await).await;
+    assert_eq!(delete_status, StatusCode::CONFLICT);
+
+    token_release.notify_one();
+    assert_eq!(cb_task.await.unwrap().status(), StatusCode::OK);
+    token_task.abort();
+
+    // 7. Embedded admin JS handles LOGIN_ALREADY_PENDING with replace recovery + pagehide cleanup.
+    let js_resp = gw
+        .handle_with_remote(
+            Request::builder()
+                .method("GET")
+                .uri("/admin/app.js")
+                .header("Host", host)
+                .body(Body::empty())
+                .unwrap(),
+            loopback,
+        )
+        .await;
+    assert_eq!(js_resp.status(), StatusCode::OK);
+    let js_text = String::from_utf8(
+        axum::body::to_bytes(js_resp.into_body(), 512 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(js_text.contains("LOGIN_ALREADY_PENDING:"));
+    assert!(js_text.contains("Cancel previous & start fresh"));
+    assert!(js_text.contains("oauth-retry-replace"));
+    assert!(js_text.contains("pagehide"));
+}

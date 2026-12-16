@@ -363,12 +363,52 @@ pub async fn start_login_with_loopback(
     accept_terms: bool,
     side_effects: Option<LoginSideEffects>,
 ) -> Result<Value, GatewayFault> {
-    let (host, port) = {
+    start_login_with_loopback_opts(
+        store_mu,
+        accounts_mu,
+        env,
+        label,
+        account_id,
+        accept_terms,
+        false,
+        side_effects,
+    )
+    .await
+}
+
+/// Like [`start_login_with_loopback`], with `replace_pending = true` cancelling any stale
+/// `pending` login flow (releasing its loopback listener cleanly before rebinding) while still
+/// rejecting replacement of an actively `completing` token exchange.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal OAuth loopback flow starter with explicit options"
+)]
+pub async fn start_login_with_loopback_opts(
+    store_mu: Arc<Mutex<StateStore>>,
+    accounts_mu: Arc<Mutex<AccountManager>>,
+    env: EnvSnapshot,
+    label: Option<&str>,
+    account_id: Option<String>,
+    accept_terms: bool,
+    replace_pending: bool,
+    side_effects: Option<LoginSideEffects>,
+) -> Result<Value, GatewayFault> {
+    let (host, port, cancelled_handles) = {
         let store = store_mu.lock()?;
         let mut accts = accounts_mu.lock()?;
-        accts.validate_begin_login(&store, label, account_id.as_deref())?;
-        (accts.callback_host.clone(), accts.callback_port)
+        accts.validate_begin_login_opts(&store, label, account_id.as_deref(), replace_pending)?;
+        let handles = if replace_pending {
+            accts.take_pending_flows_for_cancel()?.1
+        } else {
+            Vec::new()
+        };
+        (accts.callback_host.clone(), accts.callback_port, handles)
     };
+    // Wait for aborted listener tasks to drop their TcpListener before rebinding the same port.
+    for handle in cancelled_handles {
+        handle.abort();
+        let _ = handle.await;
+    }
     let listener = TcpListener::bind((host.as_str(), port))
         .await
         .map_err(|_| GatewayFault::new("OAUTH_LISTENER_UNAVAILABLE", 503))?;
@@ -467,7 +507,7 @@ pub async fn start_login_with_loopback(
             }
         }
         if let Ok(mut accts) = accounts_for_task.lock() {
-            accts.detach_listener(&flow_id_for_task);
+            accts.finish_abandoned_listener(&flow_id_for_task);
         }
     });
 

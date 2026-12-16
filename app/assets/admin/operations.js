@@ -421,18 +421,33 @@ function acceptAccountTerms(a) {
     async () => { const epoch = S.epoch; try { await api(`/accounts/${encodeURIComponent(a.id)}/terms/accept`, { method: 'POST', data: { confirmed: true } }); } catch (error) { if (epoch === S.epoch && S.authenticated) await refresh(); throw error; } if (epoch !== S.epoch) return false; await mutationDone('Gemini terms accepted. No model request sent.'); }, 'I agree · accept terms');
 }
 // OAuth is user-initiated only. Never read a popup's Google page, URL or credentials.
-const OAuth = { attempt: null };
+const OAuth = { attempt: null, pendingDelete: null };
 const OAUTH_MAX_WAIT_MS = 10 * 60 * 1000;
 const OAUTH_POLL_MS = 1000;
 function closeOAuthPopup(attempt) { try { if (attempt.popup && !attempt.popup.closed) attempt.popup.close(); } catch { /* Only our retained popup reference is touched. */ } }
-async function deleteOAuthFlow(attempt) {
-  if (!attempt.flowId || attempt.deleted || !S.authenticated || attempt.epoch !== S.epoch) return;
+function deleteOAuthFlow(attempt) {
+  if (!attempt.flowId || attempt.deleted || !S.authenticated || attempt.epoch !== S.epoch) return Promise.resolve();
   attempt.deleted = true;
   const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), 10000);
-  try { await api(`/accounts/login/${encodeURIComponent(attempt.flowId)}`, { method: 'DELETE', signal: controller.signal }); }
-  catch (error) { if (S.authenticated && attempt.epoch === S.epoch) toast('Could not confirm sign-in cancellation on the server. The flow will expire. ' + safeError(error)); }
-  finally { clearTimeout(timeout); }
+  const req = api(`/accounts/login/${encodeURIComponent(attempt.flowId)}`, { method: 'DELETE', signal: controller.signal })
+    .catch(error => { if (S.authenticated && attempt.epoch === S.epoch) toast('Could not confirm sign-in cancellation on the server. The flow will expire. ' + safeError(error)); })
+    .finally(() => { clearTimeout(timeout); if (OAuth.pendingDelete === req) OAuth.pendingDelete = null; });
+  OAuth.pendingDelete = req;
+  return req;
 }
+window.addEventListener('pagehide', () => {
+  const attempt = OAuth.attempt;
+  if (DEMO || !attempt?.flowId || attempt.deleted || !S.authenticated || !S.csrf) return;
+  attempt.deleted = true;
+  try {
+    void fetch(`/admin/api/accounts/login/${encodeURIComponent(attempt.flowId)}`, {
+      method: 'DELETE',
+      headers: { 'X-CSRF-Token': S.csrf },
+      credentials: 'same-origin',
+      keepalive: true,
+    });
+  } catch { /* Best-effort teardown when the Admin UI tab reloads or closes. */ }
+});
 function setOAuthControlsDisabled(disabled) {
   const button = $('add-account'); if (button) button.disabled = disabled;
   const consent = $('login-accept-terms'); if (consent) consent.disabled = disabled;
@@ -458,9 +473,21 @@ function termsEvidenceView(value) {
 function oauthFailure(attempt, code, detail = '', evidence = null) {
   if (attempt.stopped || attempt.epoch !== S.epoch || !S.authenticated) return;
   const isTerms = typeof code === 'string' && code.startsWith('TOS_');
+  const isPendingConflict = code === 'LOGIN_ALREADY_PENDING';
   stopOAuth(attempt, true, !isTerms);
-  const description = typeof code === 'string' && code.startsWith('TOS_') ? 'Google sign-in succeeded, but Gemini terms did not complete. The signed-in account is retained; the error below is not treated as acceptance.' : code === 'OAUTH_ACCOUNT_MISMATCH' ? 'The Google account you signed into did not match the selected account. No changes were saved.' : code === 'OAUTH_EXPIRED' ? 'Google sign-in expired before completion. Start again when you are ready.' : code === 'OAUTH_CANCELLED' ? 'Google sign-in was cancelled.' : 'Google sign-in did not complete.';
-  openDialog(isTerms ? 'Google signed in · Gemini terms incomplete' : 'Google sign-in unsuccessful', description, el('div', { class: 'form-stack' }, notice(isTerms ? 'Gemini terms step failed; Google sign-in is retained. ' + `(${code})` : detail || safeError({ code }), 'rose', { id: 'oauth-error', role: 'alert' }), termsEvidenceView(evidence), isTerms ? btn('Return to accounts to accept terms or use the official App', () => { closeDialog(); goto('accounts'); }, { id: 'oauth-terms-accounts' }) : btn('Try Google sign-in again', addAccount, { id: 'oauth-retry', class: 'primary', ...(attempt.targetAccountId ? { 'data-target-account-id': attempt.targetAccountId } : {}) })), null);
+  const title = isTerms ? 'Google signed in · Gemini terms incomplete' : isPendingConflict ? 'Google sign-in already pending' : 'Google sign-in unsuccessful';
+  const description = isTerms ? 'Google sign-in succeeded, but Gemini terms did not complete. The signed-in account is retained; the error below is not treated as acceptance.' : isPendingConflict ? 'Another Google sign-in is already waiting on the gateway (for example from an earlier tab, page refresh, or CLI login). Finish it there, or cancel it and start a fresh sign-in here.' : code === 'OAUTH_ACCOUNT_MISMATCH' ? 'The Google account you signed into did not match the selected account. No changes were saved.' : code === 'OAUTH_EXPIRED' ? 'Google sign-in expired before completion. Start again when you are ready.' : code === 'OAUTH_CANCELLED' ? 'Google sign-in was cancelled.' : 'Google sign-in did not complete.';
+  const retryAttrs = {
+    class: 'primary',
+    'data-accept-terms': attempt.acceptTerms ? '1' : '0',
+    ...(attempt.targetAccountId ? { 'data-target-account-id': attempt.targetAccountId } : {}),
+  };
+  const actionButton = isTerms
+    ? btn('Return to accounts to accept terms or use the official App', () => { closeDialog(); goto('accounts'); }, { id: 'oauth-terms-accounts' })
+    : isPendingConflict
+      ? btn('Cancel previous & start fresh', addAccount, { id: 'oauth-retry-replace', 'data-replace': '1', ...retryAttrs })
+      : btn('Try Google sign-in again', addAccount, { id: 'oauth-retry', ...retryAttrs });
+  openDialog(title, description, el('div', { class: 'form-stack' }, notice(isTerms ? 'Gemini terms step failed; Google sign-in is retained. ' + `(${code})` : detail || safeError({ code }), 'rose', { id: 'oauth-error', role: 'alert' }), termsEvidenceView(evidence), actionButton), null);
 }
 function setOAuthCallbackFeedback(attempt, message = '', tone = 'rose') {
   if (!attempt.callbackFeedback) return;
@@ -610,15 +637,21 @@ async function addAccount(event) {
   const trigger = event.currentTarget;
   const targetAccountId = trigger?.dataset?.action === 'reconnect-account'
     ? (trigger.dataset.id || '')
-    : (trigger?.id === 'oauth-retry' ? (trigger.dataset.targetAccountId || '') : '');
-  const attempt = { popup, targetAccountId, acceptTerms: !targetAccountId && S.loginAcceptTerms === true, epoch: S.epoch, flowId: '', stopped: false, deleted: false, polls: 0, deadline: Date.now() + OAUTH_MAX_WAIT_MS };
+    : (trigger?.id === 'oauth-retry' || trigger?.id === 'oauth-retry-replace' ? (trigger.dataset.targetAccountId || '') : '');
+  const replacePending = trigger?.dataset?.replace === '1';
+  const acceptTerms = !targetAccountId && (trigger?.dataset?.acceptTerms !== undefined ? trigger.dataset.acceptTerms === '1' : S.loginAcceptTerms === true);
+  const attempt = { popup, targetAccountId, acceptTerms, epoch: S.epoch, flowId: '', stopped: false, deleted: false, polls: 0, deadline: Date.now() + OAUTH_MAX_WAIT_MS };
   OAuth.attempt = attempt;
   oauthWaiting(attempt);
   setOAuthControlsDisabled(true);
   attempt.deadlineTimer = setTimeout(() => oauthFailure(attempt, 'OAUTH_EXPIRED'), OAUTH_MAX_WAIT_MS);
   const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), 15000);
   try {
-    const flow = await api('/accounts/login', { method: 'POST', data: { acceptTerms: attempt.acceptTerms, ...(attempt.targetAccountId ? { accountId: attempt.targetAccountId } : {}) }, signal: controller.signal });
+    if (OAuth.pendingDelete) {
+      await OAuth.pendingDelete;
+      if (attempt.stopped || attempt.epoch !== S.epoch) return;
+    }
+    const flow = await api('/accounts/login', { method: 'POST', data: { acceptTerms: attempt.acceptTerms, ...(attempt.targetAccountId ? { accountId: attempt.targetAccountId } : {}), ...(replacePending ? { replace: true } : {}) }, signal: controller.signal });
     if (typeof flow.flowId !== 'string' || !flow.flowId) throw { code: 'INVALID_RESPONSE' };
     attempt.flowId = flow.flowId;
     // Cancel may have happened while POST was in flight: retire the eventual flow without opening Google.
