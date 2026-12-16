@@ -23,6 +23,14 @@ SH_PATH = ROOT / "scripts" / "install.sh"
 DOCS_HTML_PATH = ROOT / "docs" / "index.html"
 
 
+def clean_env(overrides: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of os.environ with ambient GEMINI_GATEWAY_* overrides removed."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GEMINI_GATEWAY_")}
+    if overrides:
+        env.update(overrides)
+    return env
+
+
 def run(cmd: list[str], *, env: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
@@ -55,6 +63,9 @@ def assert_docs_wsl_oneliner() -> None:
     cmd = m.group(1)
     assert "-d Ubuntu" in cmd, f"Direct WSL2 one-liner should target -d Ubuntu: {cmd}"
     assert "command -v curl" in cmd and "command -v wget" in cmd, f"Direct WSL2 one-liner must handle curl and wget: {cmd}"
+    assert "--secure-protocol=TLSv1_2" in cmd and "--https-only" in cmd, (
+        f"Direct WSL2 one-liner wget fallback must enforce GNU wget TLS 1.2 + HTTPS-only: {cmd}"
+    )
     inner_m = re.search(r'-c "([^"]+)"$', cmd)
     assert inner_m, f"Expected double-quoted sh -c payload in WSL2 one-liner: {cmd}"
     payload = inner_m.group(1)
@@ -103,8 +114,7 @@ foreach ($encName in @('ISO-8859-1', 'UTF-8')) {
 }
 Write-Output 'AST_OK'
 """
-    env = os.environ.copy()
-    env["TEST_PS1_PATH"] = str(PS1_PATH)
+    env = clean_env({"TEST_PS1_PATH": str(PS1_PATH)})
     res = run([shell_bin, "-NoProfile", "-Command", parse_and_ast_script], env=env)
     assert res.returncode == 0 and "AST_OK" in res.stdout, (
         f"{label} parse/AST check failed:\nstdout={res.stdout}\nstderr={res.stderr}"
@@ -139,41 +149,49 @@ Write-Output 'AST_OK'
     thread.start()
     try:
         with tempfile.TemporaryDirectory() as empty_dir:
-            iex_script = rf"""
+            iex_script = r"""
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'Continue'
-$env:PATH = '{empty_dir}'
+$env:PATH = $env:TEST_EMPTY_DIR
+$port = $env:TEST_PORT
 $caught = ''
-try {{
-  irm "http://127.0.0.1:{port}/install.ps1" | iex
-}} catch {{
+try {
+  irm "http://127.0.0.1:$port/install.ps1" | iex
+} catch {
   $caught = $_.Exception.Message
-}}
-if ($caught -notmatch 'Neither a runnable glibc WSL2 Linux distribution nor Docker Compose was detected') {{
+}
+if ($caught -notmatch 'Neither a runnable glibc WSL2 Linux distribution nor Docker Compose was detected') {
   throw "Unexpected irm | iex outcome: '$caught'"
-}}
-if ($ErrorActionPreference -ne 'Continue') {{
+}
+if ($ErrorActionPreference -ne 'Continue') {
   throw "irm | iex leaked ErrorActionPreference=$ErrorActionPreference"
-}}
-if ($ProgressPreference -ne 'Continue') {{
+}
+if ($ProgressPreference -ne 'Continue') {
   throw "irm | iex leaked ProgressPreference=$ProgressPreference"
-}}
-if (Get-Command Find-WslTarget -ErrorAction SilentlyContinue) {{
-  throw "irm | iex leaked internal helper function Find-WslTarget"
-}}
+}
+if (Get-Command Find-WslTarget -ErrorAction SilentlyContinue) {
+  throw 'irm | iex leaked internal helper function Find-WslTarget'
+}
 # Verify PS 5.1/7 compatible Invoke-RestMethod and Invoke-WebRequest -UserAgent calls
-$rel = Invoke-RestMethod -Uri "http://127.0.0.1:{port}/release.json" -Headers @{{ Accept = 'application/vnd.github+json' }} -UserAgent 'gemini-mcp-windows-installer'
-if ($rel.tag_name -ne 'v0.1.0') {{
+$rel = Invoke-RestMethod -Uri "http://127.0.0.1:$port/release.json" -Headers @{ Accept = 'application/vnd.github+json' } -UserAgent 'gemini-mcp-windows-installer'
+if ($rel.tag_name -ne 'v0.1.0') {
   throw "Unexpected release JSON tag_name: $($rel.tag_name)"
-}}
-$tmpFile = Join-Path '{empty_dir}' 'downloaded.ps1'
-Invoke-WebRequest -Uri "http://127.0.0.1:{port}/install.ps1" -OutFile $tmpFile -UserAgent 'gemini-mcp-windows-installer' -UseBasicParsing
-if ((Get-Item -LiteralPath $tmpFile).Length -ne {len(ps1_bytes)}) {{
+}
+$tmpFile = Join-Path $env:TEST_EMPTY_DIR 'downloaded.ps1'
+Invoke-WebRequest -Uri "http://127.0.0.1:$port/install.ps1" -OutFile $tmpFile -UserAgent 'gemini-mcp-windows-installer' -UseBasicParsing
+if ((Get-Item -LiteralPath $tmpFile).Length -ne [int]$env:TEST_EXPECTED_LEN) {
   throw 'Downloaded byte length mismatch'
-}}
+}
 Write-Output 'IEX_ISOLATION_OK'
 """
-            res = run([shell_bin, "-NoProfile", "-Command", iex_script])
+            iex_env = clean_env(
+                {
+                    "TEST_EMPTY_DIR": empty_dir,
+                    "TEST_PORT": str(port),
+                    "TEST_EXPECTED_LEN": str(len(ps1_bytes)),
+                }
+            )
+            res = run([shell_bin, "-NoProfile", "-Command", iex_script], env=iex_env)
             assert res.returncode == 0 and "IEX_ISOLATION_OK" in res.stdout, (
                 f"{label} loopback irm | iex test failed:\nstdout={res.stdout}\nstderr={res.stderr}"
             )
@@ -243,15 +261,18 @@ def run_posix_pwsh_wsl_mock_tests(pwsh_bin: str) -> None:
         mock_bin.mkdir()
         log_file = Path(tmp) / "wsl.log"
 
-        # Case A: UTF-16LE output with docker-desktop, docker-desktop-data, Alpine (musl), Ubuntu (glibc, no curl).
-        # Pass an invalid version so execution stops cleanly right after distro selection without touching GitHub.
+        # Case A: UTF-16LE output with transient default in --all and docker-desktop/Alpine/Ubuntu in --quiet.
         make_exec(
             mock_bin / "wsl.exe",
-            f"""#!/usr/bin/env python3
-import sys
-with open({str(log_file)!r}, "a", encoding="utf-8") as f:
+            """#!/usr/bin/env python3
+import os, sys
+with open(os.environ["TEST_WSL_LOG"], "a", encoding="utf-8") as f:
     f.write("ARGS:" + "|".join(sys.argv[1:]) + "\\n")
 args = sys.argv[1:]
+if args == ["--list", "--all", "--quiet"]:
+    payload = "\\ufeffExportingDefault\\r\\ndocker-desktop\\r\\ndocker-desktop-data\\r\\nAlpine\\r\\nUbuntu\\r\\n"
+    sys.stdout.buffer.write(payload.encode("utf-16-le"))
+    sys.exit(0)
 if args == ["--list", "--quiet"]:
     payload = "\\ufeffdocker-desktop\\r\\ndocker-desktop-data\\r\\nAlpine\\r\\nUbuntu\\r\\n"
     sys.stdout.buffer.write(payload.encode("utf-16-le"))
@@ -265,8 +286,12 @@ if len(args) >= 4 and args[0] == "-d" and args[1] == "Ubuntu":
 sys.exit(1)
 """,
         )
-        env = os.environ.copy()
-        env["PATH"] = f"{mock_bin}:{os.environ.get('PATH', '')}"
+        env = clean_env(
+            {
+                "PATH": f"{mock_bin}:{os.environ.get('PATH', '')}",
+                "TEST_WSL_LOG": str(log_file),
+            }
+        )
         res = run(
             [
                 pwsh_bin,
@@ -285,6 +310,7 @@ sys.exit(1)
         assert "Invalid version format" in combined, f"Expected Ubuntu selection then version error, got:\n{combined}"
         logged = log_file.read_text(encoding="utf-8")
         assert "docker-desktop" not in logged, f"Installer must never probe docker-desktop:\n{logged}"
+        assert "ExportingDefault" not in logged, f"Installer must not probe transient default from --all:\n{logged}"
         assert "-d|Alpine|-e|sh|-c|" in logged and "-d|Ubuntu|-e|sh|-c|" in logged, f"Expected Alpine skip then Ubuntu probe:\n{logged}"
 
         # Case B: Only docker-desktop installed -> must explain internal VM distros and not install into it.
@@ -292,7 +318,7 @@ sys.exit(1)
             mock_bin / "wsl.exe",
             """#!/usr/bin/env python3
 import sys
-if sys.argv[1:] == ["--list", "--quiet"]:
+if sys.argv[1:] in (["--list", "--quiet"], ["--list", "--all", "--quiet"]):
     sys.stdout.buffer.write("docker-desktop\\r\\ndocker-desktop-data\\r\\n".encode("utf-16-le"))
     sys.exit(0)
 sys.exit(1)
@@ -310,7 +336,7 @@ sys.exit(1)
             mock_bin / "wsl.exe",
             """#!/usr/bin/env python3
 import sys
-if sys.argv[1:] == ["--list", "--quiet"]:
+if sys.argv[1:] in (["--list", "--quiet"], ["--list", "--all", "--quiet"]):
     sys.exit(0)
 if sys.argv[1:4] == ["-e", "sh", "-c"]:
     sys.stdout.write("OS=Linux\\nARCH=aarch64\\nLIBC=glibc\\nTAR=0\\n")
@@ -336,7 +362,7 @@ sys.exit(1)
         assert "Invalid version format" in combined_c, f"Expected default-distro fallback to succeed probe, got:\n{combined_c}"
 
         # Case D: Test Invoke-ExternalWithStdinFile streaming a real .tar.gz AND raw binary into real `/bin/sh`
-        #         plus early child exit (broken pipe must return child's exit code, not IOException).
+        #         plus a genuine broken-pipe test (>256 KiB payload into a child that closes stdin immediately).
         stage_dir = Path(tmp) / "stage" / "gemini-gateway-v0.1.0-x86_64-unknown-linux-gnu"
         stage_dir.mkdir(parents=True)
         fake_bin = stage_dir / "gemini-gateway"
@@ -345,36 +371,39 @@ sys.exit(1)
         with tarfile.open(tar_path, "w:gz") as tf:
             tf.add(stage_dir, arcname="gemini-gateway-v0.1.0-x86_64-unknown-linux-gnu")
 
+        large_payload = Path(tmp) / "large.bin"
+        large_payload.write_bytes(b"X" * (512 * 1024))
+
         fake_home_tar = Path(tmp) / "home_tar"
         fake_home_cat = Path(tmp) / "home_cat"
         fake_home_tar.mkdir()
         fake_home_cat.mkdir()
 
-        stream_script = rf"""
+        stream_script = r"""
 $ErrorActionPreference = 'Stop'
-$text = [System.IO.File]::ReadAllText('{PS1_PATH}')
+$text = [System.IO.File]::ReadAllText($env:TEST_PS1_PATH)
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errors)
-foreach ($fn in $ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }}, $true)) {{
-  if (@('Format-Win32Arg', 'Invoke-ExternalWithStdinFile') -contains $fn.Name) {{
+foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+  if (@('Format-Win32Arg', 'Invoke-ExternalWithStdinFile') -contains $fn.Name) {
     Invoke-Expression $fn.Extent.Text
-  }}
-}}
+  }
+}
 
 $relBin = 'gemini-gateway-v0.1.0-x86_64-unknown-linux-gnu/gemini-gateway'
-$tarInstallSh = 'tmp=$(mktemp -d "${{TMPDIR:-/tmp}}/gemini-gateway-install.XXXXXXXX"); ' +
+$tarInstallSh = 'tmp=$(mktemp -d "${TMPDIR:-/tmp}/gemini-gateway-install.XXXXXXXX"); ' +
   'trap ''rm -rf "$tmp"'' EXIT INT TERM; ' +
   'tar -xzf - -C "$tmp"; ' +
   "bin=""`$tmp/$relBin""; " +
-  '[ -f "$bin" ] || {{ echo "error: extracted archive did not contain gemini-gateway" >&2; exit 1; }}; ' +
+  '[ -f "$bin" ] || { echo "error: extracted archive did not contain gemini-gateway" >&2; exit 1; }; ' +
   'dir="$HOME/.local/bin"; mkdir -p "$dir"; ' +
   'tmpbin="$dir/.gemini-gateway.tmp.$$"; ' +
   'cp "$bin" "$tmpbin"; chmod 0755 "$tmpbin"; mv -f "$tmpbin" "$dir/gemini-gateway"; ' +
   'echo "Installed: $dir/gemini-gateway"; "$dir/gemini-gateway" --version'
 
-$env:HOME = '{fake_home_tar}'
-$code1 = Invoke-ExternalWithStdinFile -FilePath '/bin/sh' -ArgList @('-eu', '-c', $tarInstallSh) -StdinFilePath '{tar_path}'
-if ($code1 -ne 0) {{ throw "tar stream install exited $code1" }}
+$env:HOME = $env:TEST_HOME_TAR
+$code1 = Invoke-ExternalWithStdinFile -FilePath '/bin/sh' -ArgList @('-eu', '-c', $tarInstallSh) -StdinFilePath $env:TEST_TAR_PATH
+if ($code1 -ne 0) { throw "tar stream install exited $code1" }
 
 $catInstallSh = 'dir="$HOME/.local/bin"; mkdir -p "$dir"; ' +
   'tmpbin="$dir/.gemini-gateway.tmp.$$"; ' +
@@ -382,15 +411,26 @@ $catInstallSh = 'dir="$HOME/.local/bin"; mkdir -p "$dir"; ' +
   'cat > "$tmpbin"; chmod 0755 "$tmpbin"; mv -f "$tmpbin" "$dir/gemini-gateway"; ' +
   'echo "Installed: $dir/gemini-gateway"; "$dir/gemini-gateway" --version'
 
-$env:HOME = '{fake_home_cat}'
-$code2 = Invoke-ExternalWithStdinFile -FilePath '/bin/sh' -ArgList @('-eu', '-c', $catInstallSh) -StdinFilePath '{fake_bin}'
-if ($code2 -ne 0) {{ throw "cat stream install exited $code2" }}
+$env:HOME = $env:TEST_HOME_CAT
+$code2 = Invoke-ExternalWithStdinFile -FilePath '/bin/sh' -ArgList @('-eu', '-c', $catInstallSh) -StdinFilePath $env:TEST_FAKE_BIN
+if ($code2 -ne 0) { throw "cat stream install exited $code2" }
 
-$code3 = Invoke-ExternalWithStdinFile -FilePath '/bin/sh' -ArgList @('-c', 'exit 42') -StdinFilePath '{tar_path}'
-if ($code3 -ne 42) {{ throw "expected exit 42 on early close, got $code3" }}
+# Close stdin immediately without draining so writing 512 KiB hits EPIPE / IOException.
+$code3 = Invoke-ExternalWithStdinFile -FilePath '/bin/sh' -ArgList @('-c', 'exec <&-; exit 42') -StdinFilePath $env:TEST_LARGE_PATH
+if ($code3 -ne 42) { throw "expected exit 42 on broken pipe, got $code3" }
 Write-Output 'STREAM_INSTALL_OK'
 """
-        res_d = run([pwsh_bin, "-NoProfile", "-Command", stream_script])
+        stream_env = clean_env(
+            {
+                "TEST_PS1_PATH": str(PS1_PATH),
+                "TEST_HOME_TAR": str(fake_home_tar),
+                "TEST_HOME_CAT": str(fake_home_cat),
+                "TEST_TAR_PATH": str(tar_path),
+                "TEST_FAKE_BIN": str(fake_bin),
+                "TEST_LARGE_PATH": str(large_payload),
+            }
+        )
+        res_d = run([pwsh_bin, "-NoProfile", "-Command", stream_script], env=stream_env)
         assert res_d.returncode == 0 and "STREAM_INSTALL_OK" in res_d.stdout, (
             f"Case D (stdin streaming install) failed:\nstdout={res_d.stdout}\nstderr={res_d.stderr}"
         )
@@ -455,12 +495,21 @@ def run_posix_install_sh_tests() -> None:
                     if not dst.exists():
                         dst.symlink_to(found)
 
+        base_fixture_env = {
+            "HOME": str(tmp_path),
+            "TEST_VERSION": version,
+            "TEST_ARCHIVE_NAME": archive_name,
+            "TEST_ARCHIVE_PATH": str(archive_path),
+            "TEST_SUMS_PATH": str(sums_path),
+            "TEST_BAD_SUMS_PATH": str(bad_sums_path),
+        }
+
         # Case S1: curl happy path (also resolves latest tag via API JSON)
         s1_bin = tmp_path / "s1_bin"
         setup_base_tools(s1_bin)
         make_exec(
             s1_bin / "curl",
-            f"""#!/bin/sh
+            """#!/bin/sh
 set -eu
 out=""
 url=""
@@ -474,13 +523,13 @@ while [ $# -gt 0 ]; do
 done
 case "$url" in
   https://api.github.com/repos/*/releases/latest)
-    printf '{{"tag_name":"%s"}}\\n' '{version}'
+    printf '{"tag_name":"%s"}\\n' "$TEST_VERSION"
     ;;
-  https://github.com/*/releases/download/{version}/{archive_name})
-    cp '{archive_path}' "$out"
+  "https://github.com/"*"/releases/download/${TEST_VERSION}/${TEST_ARCHIVE_NAME}")
+    cp "$TEST_ARCHIVE_PATH" "$out"
     ;;
-  https://github.com/*/releases/download/{version}/SHA256SUMS.txt)
-    cp '{sums_path}' "$out"
+  "https://github.com/"*"/releases/download/${TEST_VERSION}/SHA256SUMS.txt")
+    cp "$TEST_SUMS_PATH" "$out"
     ;;
   *)
     echo "unexpected curl url: $url" >&2
@@ -490,39 +539,41 @@ esac
 """,
         )
         s1_install = tmp_path / "s1_out"
-        res = run(["/bin/sh", str(SH_PATH), "--dir", str(s1_install)], env={"PATH": str(s1_bin), "HOME": str(tmp_path)})
+        res = run(["/bin/sh", str(SH_PATH), "--dir", str(s1_install)], env={**base_fixture_env, "PATH": str(s1_bin)})
         assert res.returncode == 0, f"Case S1 (curl) failed:\nstdout={res.stdout}\nstderr={res.stderr}"
         assert "via curl" in res.stdout and "gemini-gateway 0.1.0-mock" in res.stdout
 
-        # Case S2: curl absent, GNU wget present
+        # Case S2: curl absent, GNU wget present (enforces TLS 1.2 + HTTPS-only)
         s2_bin = tmp_path / "s2_bin"
         setup_base_tools(s2_bin)
         make_exec(
             s2_bin / "wget",
-            f"""#!/bin/sh
+            """#!/bin/sh
 set -eu
-if [ "${{1:-}}" = "--help" ]; then
+if [ "${1:-}" = "--help" ]; then
   echo "GNU Wget mock --https-only --secure-protocol=TLSv1_2"
   exit 0
 fi
 has_tls=0
+has_https=0
 out=""
 url=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --secure-protocol=TLSv1_2) has_tls=1; shift ;;
+    --https-only) has_https=1; shift ;;
     -O) out="$2"; shift 2 ;;
     https://*) url="$1"; shift ;;
     *) shift ;;
   esac
 done
-[ "$has_tls" -eq 1 ] || {{ echo "missing TLS 1.2 flag on GNU wget" >&2; exit 1; }}
+[ "$has_tls" -eq 1 ] && [ "$has_https" -eq 1 ] || { echo "missing TLS 1.2 / https-only flags on GNU wget" >&2; exit 1; }
 case "$url" in
-  https://github.com/*/releases/download/{version}/{archive_name})
-    cp '{archive_path}' "$out"
+  "https://github.com/"*"/releases/download/${TEST_VERSION}/${TEST_ARCHIVE_NAME}")
+    cp "$TEST_ARCHIVE_PATH" "$out"
     ;;
-  https://github.com/*/releases/download/{version}/SHA256SUMS.txt)
-    cp '{sums_path}' "$out"
+  "https://github.com/"*"/releases/download/${TEST_VERSION}/SHA256SUMS.txt")
+    cp "$TEST_SUMS_PATH" "$out"
     ;;
   *)
     echo "unexpected wget url: $url" >&2
@@ -534,100 +585,93 @@ esac
         s2_install = tmp_path / "s2_out"
         res = run(
             ["/bin/sh", str(SH_PATH), "--version", version, "--dir", str(s2_install)],
-            env={"PATH": str(s2_bin), "HOME": str(tmp_path)},
+            env={**base_fixture_env, "PATH": str(s2_bin)},
         )
         assert res.returncode == 0, f"Case S2 (GNU wget) failed:\nstdout={res.stdout}\nstderr={res.stderr}"
         assert "via wget" in res.stdout and "gemini-gateway 0.1.0-mock" in res.stdout
 
-        # Case S3: curl absent, BusyBox wget present (rejects --secure-protocol)
+        # Case S3: BusyBox wget ONLY (lacks GNU TLS verification flags) -> MUST fail closed (CWE-295).
         s3_bin = tmp_path / "s3_bin"
         setup_base_tools(s3_bin)
         make_exec(
             s3_bin / "wget",
-            f"""#!/bin/sh
-set -eu
-if [ "${{1:-}}" = "--help" ]; then
+            """#!/bin/sh
+if [ "${1:-}" = "--help" ]; then
   echo "BusyBox wget mock: -q -O FILE URL"
   exit 0
 fi
-out=""
-url=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --secure-protocol*|--https-only)
-      echo "busybox wget rejects $1" >&2
-      exit 1
-      ;;
-    -O) out="$2"; shift 2 ;;
-    https://*) url="$1"; shift ;;
-    *) shift ;;
-  esac
-done
-case "$url" in
-  https://github.com/*/releases/download/{version}/{archive_name})
-    cp '{archive_path}' "$out"
-    ;;
-  https://github.com/*/releases/download/{version}/SHA256SUMS.txt)
-    cp '{sums_path}' "$out"
-    ;;
-  *)
-    echo "unexpected busybox wget url: $url" >&2
-    exit 1
-    ;;
-esac
+echo "error: BusyBox wget must never be executed" >&2
+exit 99
 """,
         )
         s3_install = tmp_path / "s3_out"
         res = run(
             ["/bin/sh", str(SH_PATH), "--version", version, "--dir", str(s3_install)],
-            env={"PATH": str(s3_bin), "HOME": str(tmp_path)},
+            env={**base_fixture_env, "PATH": str(s3_bin)},
         )
-        assert res.returncode == 0, f"Case S3 (BusyBox wget) failed:\nstdout={res.stdout}\nstderr={res.stderr}"
-        assert "via wget" in res.stdout and "gemini-gateway 0.1.0-mock" in res.stdout
+        assert res.returncode != 0 and "no verified HTTPS download tool found" in res.stderr, (
+            f"Case S3 (BusyBox wget fail-closed) failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+        )
+        assert not (s3_install / "gemini-gateway").exists()
 
-        # Case S4: curl and wget absent, python3 present (and no sha256sum/shasum so python3 hashes too)
+        # Case S4: BusyBox wget + real python3 (no curl, no GNU wget, no sha256sum/shasum).
+        # Executes the REAL installer Python heredocs (download + SHA-256) using a /bin/sh wrapper
+        # safe for interpreter paths containing spaces and an offline sitecustomize urlopen hook.
         s4_bin = tmp_path / "s4_bin"
         setup_base_tools(s4_bin, include_sha=False)
-        real_py = sys.executable
+        shutil.copy2(s3_bin / "wget", s4_bin / "wget")
+        site_dir = tmp_path / "s4_site"
+        site_dir.mkdir()
+        (site_dir / "sitecustomize.py").write_text(
+            """import io, os, ssl, urllib.request
+
+def _fake_urlopen(req, context=None, timeout=None):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    assert url.startswith("https://"), f"non-HTTPS url: {url}"
+    assert isinstance(context, ssl.SSLContext), "missing SSLContext"
+    assert context.verify_mode == ssl.CERT_REQUIRED, "TLS cert verification must be required"
+    if hasattr(ssl, "TLSVersion"):
+        assert context.minimum_version >= ssl.TLSVersion.TLSv1_2, "TLS 1.2 minimum required"
+    if url.endswith("/" + os.environ["TEST_ARCHIVE_NAME"]):
+        data = open(os.environ["TEST_ARCHIVE_PATH"], "rb").read()
+    elif url.endswith("/SHA256SUMS.txt"):
+        data = open(os.environ["TEST_SUMS_PATH"], "rb").read()
+    else:
+        raise AssertionError(f"unexpected python3 urlopen URL: {url}")
+    buf = io.BytesIO(data)
+    buf.geturl = lambda: url
+    return buf
+
+urllib.request.urlopen = _fake_urlopen
+""",
+            encoding="utf-8",
+        )
         make_exec(
             s4_bin / "python3",
-            f"""#!{real_py}
-import hashlib, shutil, sys
-if len(sys.argv) == 4 and sys.argv[1] == "-":
-    url, dest = sys.argv[2], sys.argv[3]
-    assert url.startswith("https://"), f"non-https url: {{url}}"
-    if url.endswith("/{archive_name}"):
-        shutil.copyfile({str(archive_path)!r}, dest)
-        sys.exit(0)
-    if url.endswith("/SHA256SUMS.txt"):
-        shutil.copyfile({str(sums_path)!r}, dest)
-        sys.exit(0)
-if len(sys.argv) == 3 and sys.argv[1] == "-":
-    h = hashlib.sha256()
-    with open(sys.argv[2], "rb") as f:
-        h.update(f.read())
-    print(h.hexdigest().lower())
-    sys.exit(0)
-raise SystemExit(f"unexpected python3 invocation: {{sys.argv}}")
-""",
+            '#!/bin/sh\nexec "$TEST_REAL_PY" "$@"\n',
         )
         s4_install = tmp_path / "s4_out"
         res = run(
             ["/bin/sh", str(SH_PATH), "--version", version, "--dir", str(s4_install)],
-            env={"PATH": str(s4_bin), "HOME": str(tmp_path)},
+            env={
+                **base_fixture_env,
+                "PATH": str(s4_bin),
+                "PYTHONPATH": str(site_dir),
+                "TEST_REAL_PY": sys.executable,
+            },
         )
-        assert res.returncode == 0, f"Case S4 (python3 fallback) failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+        assert res.returncode == 0, f"Case S4 (real python3 heredocs) failed:\nstdout={res.stdout}\nstderr={res.stderr}"
         assert "via python3" in res.stdout and "gemini-gateway 0.1.0-mock" in res.stdout
 
-        # Case S5: no curl, no wget, no python3 -> actionable error
+        # Case S5: no curl, no GNU wget, no python3 -> actionable error
         s5_bin = tmp_path / "s5_bin"
         setup_base_tools(s5_bin)
         res = run(
             ["/bin/sh", str(SH_PATH), "--version", version, "--dir", str(tmp_path / "s5_out")],
-            env={"PATH": str(s5_bin), "HOME": str(tmp_path)},
+            env={**base_fixture_env, "PATH": str(s5_bin)},
         )
         assert res.returncode != 0
-        assert "tried: curl, wget, python3" in res.stderr and "install.ps1" in res.stderr, (
+        assert "tried: curl, GNU wget, python3" in res.stderr and "install.ps1" in res.stderr, (
             f"Case S5 missing actionable error:\n{res.stderr}"
         )
 
@@ -636,14 +680,14 @@ raise SystemExit(f"unexpected python3 invocation: {{sys.argv}}")
         setup_base_tools(s6_bin)
         make_exec(
             s6_bin / "curl",
-            f"""#!/bin/sh
+            """#!/bin/sh
 set -eu
 out=""; url=""
 for arg in "$@"; do case "$arg" in https://*) url="$arg" ;; esac; done
 while [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
 case "$url" in
-  *{archive_name}) cp '{archive_path}' "$out" ;;
-  *SHA256SUMS.txt) cp '{bad_sums_path}' "$out" ;;
+  *"/${TEST_ARCHIVE_NAME}") cp "$TEST_ARCHIVE_PATH" "$out" ;;
+  */SHA256SUMS.txt) cp "$TEST_BAD_SUMS_PATH" "$out" ;;
   *) exit 1 ;;
 esac
 """,
@@ -651,7 +695,7 @@ esac
         s6_install = tmp_path / "s6_out"
         res = run(
             ["/bin/sh", str(SH_PATH), "--version", version, "--dir", str(s6_install)],
-            env={"PATH": str(s6_bin), "HOME": str(tmp_path)},
+            env={**base_fixture_env, "PATH": str(s6_bin)},
         )
         assert res.returncode != 0 and "SHA-256 verification failed" in res.stderr
         assert not (s6_install / "gemini-gateway").exists()
@@ -659,7 +703,7 @@ esac
         # Case S7: invalid version tag rejected
         res = run(
             ["/bin/sh", str(SH_PATH), "--version", "v0.1.0;id", "--dir", str(tmp_path / "s7_out")],
-            env={"PATH": str(s1_bin), "HOME": str(tmp_path)},
+            env={**base_fixture_env, "PATH": str(s1_bin)},
         )
         assert res.returncode != 0 and "invalid release version tag" in res.stderr
 
@@ -676,19 +720,19 @@ esac
             (s8_bin / "uname").unlink()
             make_exec(
                 s8_bin / "uname",
-                "#!/bin/sh\nif [ \"$1\" = \"-s\" ]; then echo Linux; else echo x86_64; fi\n",
+                '#!/bin/sh\nif [ "$1" = "-s" ]; then echo Linux; else echo x86_64; fi\n',
             )
             make_exec(s8_bin / "ldd", "#!/bin/sh\necho 'musl libc (x86_64)' >&2\n")
             make_exec(s8_bin / "curl", "#!/bin/sh\nexit 1\n")
             res = run(
                 ["/bin/sh", str(SH_PATH), "--version", version, "--dir", str(tmp_path / "s8_out")],
-                env={"PATH": str(s8_bin), "HOME": str(tmp_path)},
+                env={**base_fixture_env, "PATH": str(s8_bin)},
             )
             assert res.returncode != 0 and "require glibc" in res.stderr and "musl" in res.stderr, (
                 f"Case S8 (musl detection) failed:\nstderr={res.stderr}"
             )
 
-    print("PASS: install.sh curl, GNU wget, BusyBox wget, python3, SHA-256 fail-closed, and syntax checks")
+    print("PASS: install.sh curl, GNU wget, BusyBox fail-closed, real python3 heredocs, SHA-256, and syntax checks")
 
 
 def main() -> int:

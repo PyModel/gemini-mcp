@@ -299,6 +299,23 @@ param(
     $allDistros = @()
     $defaultDistro = ''
     try {
+      # Read the default distribution from --all so transient (e.g. exporting) defaults
+      # are still recognized and printed commands do not drop `-d <Distro>`.
+      $allRes = Invoke-ExternalCapture -FilePath $wslPath -ArgList @('--list', '--all', '--quiet') -ExtraEnv @{ WSL_UTF8 = '1' }
+      if ($allRes.ExitCode -eq 0) {
+        $allWithTransient = @(
+          $allRes.Stdout -split "\r?\n" |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ -ne '' }
+        )
+        if ($allWithTransient.Count -gt 0) {
+          $defaultDistro = $allWithTransient[0]
+        }
+      }
+    } catch {
+      $defaultDistro = ''
+    }
+    try {
       $listRes = Invoke-ExternalCapture -FilePath $wslPath -ArgList @('--list', '--quiet') -ExtraEnv @{ WSL_UTF8 = '1' }
       if ($listRes.ExitCode -eq 0) {
         $allDistros = @(
@@ -306,7 +323,7 @@ param(
             ForEach-Object { $_.Trim() } |
             Where-Object { $_ -ne '' }
         )
-        if ($allDistros.Count -gt 0) {
+        if (-not $defaultDistro -and $allDistros.Count -gt 0) {
           $defaultDistro = $allDistros[0]
         }
       }

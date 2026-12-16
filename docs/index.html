@@ -216,10 +216,10 @@ docker compose up --build -d</code></pre>
             <div class="code-box">
               <div class="code-head">
                 <span>Direct WSL2 one-liner (Ubuntu · supports curl or wget)</span>
-                <button class="copy-btn" type="button" data-copy='wsl -d Ubuntu -e sh -c "if command -v curl >/dev/null; then curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh; elif command -v wget >/dev/null; then wget -qO- https://pymodel.github.io/gemini-mcp/install.sh | sh; else echo Install curl or wget in WSL first >&2; exit 1; fi"'>Copy</button>
+                <button class="copy-btn" type="button" data-copy='wsl -d Ubuntu -e sh -c "if command -v curl >/dev/null; then curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh; elif command -v wget >/dev/null; then wget --https-only --secure-protocol=TLSv1_2 -qO- https://pymodel.github.io/gemini-mcp/install.sh | sh; else echo Install curl or GNU wget in WSL first >&2; exit 1; fi"'>Copy</button>
               </div>
               <pre><code>wsl --install -d Ubuntu   # skip if Ubuntu is already installed (check with: wsl -l -q)
-wsl -d Ubuntu -e sh -c "if command -v curl >/dev/null; then curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh; elif command -v wget >/dev/null; then wget -qO- https://pymodel.github.io/gemini-mcp/install.sh | sh; else echo Install curl or wget in WSL first >&2; exit 1; fi"</code></pre>
+wsl -d Ubuntu -e sh -c "if command -v curl >/dev/null; then curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh; elif command -v wget >/dev/null; then wget --https-only --secure-protocol=TLSv1_2 -qO- https://pymodel.github.io/gemini-mcp/install.sh | sh; else echo Install curl or GNU wget in WSL first >&2; exit 1; fi"</code></pre>
             </div>
             <div class="notice">
               <strong>Why WSL2 or Docker on Windows?</strong>

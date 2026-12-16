@@ -75,19 +75,19 @@ if ! printf '%s\n' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
 fi
 
 DOWNLOADER=""
-WGET_HAS_TLS_FLAGS=0
 if command -v curl >/dev/null 2>&1; then
   DOWNLOADER="curl"
-elif command -v wget >/dev/null 2>&1; then
+elif command -v wget >/dev/null 2>&1 \
+  && wget --help 2>&1 | grep -q -- '--secure-protocol' \
+  && wget --help 2>&1 | grep -q -- '--https-only'; then
+  # Only select GNU wget (strict TLS cert verification + TLS 1.2). Refuse BusyBox wget,
+  # whose built-in TLS client can skip server certificate verification (CWE-295).
   DOWNLOADER="wget"
-  if wget --help 2>&1 | grep -q -- '--secure-protocol'; then
-    WGET_HAS_TLS_FLAGS=1
-  fi
 elif command -v python3 >/dev/null 2>&1; then
   DOWNLOADER="python3"
 else
-  echo "error: no HTTPS download tool found in PATH (tried: curl, wget, python3)." >&2
-  echo "Install curl or wget (for example: sudo apt-get update && sudo apt-get install -y curl) and re-run." >&2
+  echo "error: no verified HTTPS download tool found in PATH (tried: curl, GNU wget, python3)." >&2
+  echo "Install curl or GNU wget (for example: sudo apt-get update && sudo apt-get install -y curl) and re-run." >&2
   echo "On Windows WSL2, prefer the PowerShell helper (downloads and verifies on Windows): irm https://pymodel.github.io/gemini-mcp/install.ps1 | iex" >&2
   exit 1
 fi
@@ -109,18 +109,10 @@ fetch_stdout() {
       fi
       ;;
     wget)
-      if [ "$WGET_HAS_TLS_FLAGS" -eq 1 ]; then
-        if [ -n "$accept" ]; then
-          wget --https-only --secure-protocol=TLSv1_2 -q --header="Accept: ${accept}" -O - "$url"
-        else
-          wget --https-only --secure-protocol=TLSv1_2 -q -O - "$url"
-        fi
+      if [ -n "$accept" ]; then
+        wget --https-only --secure-protocol=TLSv1_2 -q --header="Accept: ${accept}" -O - "$url"
       else
-        if [ -n "$accept" ]; then
-          wget -q --header="Accept: ${accept}" -O - "$url"
-        else
-          wget -q -O - "$url"
-        fi
+        wget --https-only --secure-protocol=TLSv1_2 -q -O - "$url"
       fi
       ;;
     python3)
@@ -155,11 +147,7 @@ fetch_file() {
       curl --proto '=https' --tlsv1.2 -fsSL "$url" -o "$dest"
       ;;
     wget)
-      if [ "$WGET_HAS_TLS_FLAGS" -eq 1 ]; then
-        wget --https-only --secure-protocol=TLSv1_2 -q -O "$dest" "$url"
-      else
-        wget -q -O "$dest" "$url"
-      fi
+      wget --https-only --secure-protocol=TLSv1_2 -q -O "$dest" "$url"
       ;;
     python3)
       python3 - "$url" "$dest" <<'PY'
@@ -208,10 +196,8 @@ with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
 PY
       ;;
     wget)
-      if [ "$WGET_HAS_TLS_FLAGS" -eq 1 ]; then
-        wget --https-only --secure-protocol=TLSv1_2 --server-response --max-redirect=0 "$latest_url" 2>&1 \
-          | sed -nE 's#^[[:space:]]*[Ll]ocation:[[:space:]]*.*/releases/tag/(v?[^/?#[:space:]]+).*#\1#p' | head -n 1 || true
-      fi
+      wget --https-only --secure-protocol=TLSv1_2 --server-response --max-redirect=0 "$latest_url" 2>&1 \
+        | sed -nE 's#^[[:space:]]*[Ll]ocation:[[:space:]]*.*/releases/tag/(v?[^/?#[:space:]]+).*#\1#p' | head -n 1 || true
       ;;
   esac
 }
