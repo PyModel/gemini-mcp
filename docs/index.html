@@ -94,19 +94,17 @@
       <!-- Hero / Overview -->
       <section id="overview" class="hero" data-title="Overview">
         <div class="hero-badges">
-          <span class="pill pill-blue">Pure Rust · 0 unsafe</span>
-          <span class="pill pill-teal">rustls + ring · Zero OpenSSL</span>
-          <span class="pill pill-violet">MCP 2025-11-25 + Native Media</span>
-          <span class="pill pill-amber">SLSA Build Provenance</span>
+          <span class="pill pill-blue">Neon · Argon · Carbon</span>
+          <span class="pill pill-teal">Hydrogen · Flash Lite</span>
+          <span class="pill pill-violet">Nano Banana · Lyria 3.5 · Veo</span>
+          <span class="pill pill-amber">Pure Rust · 0 unsafe · MCP 2025-11-25</span>
         </div>
 
         <div class="hero-copy">
-          <h1>Standalone Pure Rust HTTP/2 Gemini Gateway</h1>
+          <h1>Use Your Gemini Web App Quota Down to the Last Bit</h1>
           <p>
-            <strong>Gemini-mcp</strong> compiles into one self-contained binary (<code>gemini-gateway</code>) that serves
-            <strong>OpenAI</strong>, <strong>Anthropic Messages</strong>, and <strong>Vertex AI</strong> endpoints,
-            native <strong>Image / Music / Video / GIF</strong> generation, a <strong>Streamable HTTP &amp; Stdio MCP server</strong>,
-            and an <strong>embedded Operations Console</strong> — with zero Node.js runtime and zero OpenSSL C dependencies.
+            Your Google AI Plus, Pro, or Ultra subscription includes a separate <strong>Gemini web app quota</strong> outside Antigravity and API limits.
+            <strong>Gemini-mcp</strong> compiles into one Rust binary (<code>gemini-gateway</code>) with no Node.js and no OpenSSL, turning one or more Google accounts into local OpenAI, Anthropic, Vertex AI, native media, and MCP endpoints with automatic failover.
           </p>
         </div>
 
@@ -282,23 +280,23 @@ gh attestation verify gemini-gateway-v0.1.0-*.tar.gz --repo PyModel/gemini-mcp</
       <!-- Interactive Dashboard Showcase -->
       <section id="dashboard" class="section" data-title="Operations Console">
         <div class="section-head">
-          <h2>Embedded Operations Console</h2>
-          <p>Served directly from the Rust binary at <code>http://127.0.0.1:47821/admin/</code> (and previewable safely with <code>?demo=1</code>). Click any view below to inspect or zoom full screen.</p>
+          <h2>Admin Dashboard</h2>
+          <p>Embedded in the binary at <code>http://127.0.0.1:47821/admin/</code> (and previewable with synthetic data at <code>?demo=1</code>). Click any view to switch or zoom.</p>
         </div>
 
         <div class="card" style="display: grid; gap: 14px;">
-          <div id="gallery-thumbs" class="gallery-thumbs" role="group" aria-label="Operations Console views"></div>
+          <div id="gallery-thumbs" class="gallery-thumbs" role="group" aria-label="Admin dashboard views"></div>
 
           <div class="gallery-stage">
-            <button id="gallery-zoom-btn" class="gallery-img-btn" type="button" aria-label="Open full-resolution screenshot lightbox">
-              <img id="gallery-main-img" src="./assets/admin-accounts.png" alt="Gemini-mcp Operations Console — Multi-account pool with live quota bars (Light theme)" width="1440" height="900">
+            <button id="gallery-zoom-btn" class="gallery-img-btn" type="button" aria-label="Open full-resolution screenshot">
+              <img id="gallery-main-img" src="./assets/admin-accounts.png" alt="Accounts view" width="1440" height="900">
             </button>
             <div class="gallery-caption">
               <div>
-                <strong id="gallery-title">Accounts Pool &amp; Live Quota Bars (Light Theme)</strong>
-                <span id="gallery-desc">Manage connected Google accounts, inspect official Pro/Plus/Ultra tiers, filter with custom accessible dropdowns, and hover the left edge handle to reveal the slim navigation rail.</span>
+                <strong id="gallery-title">Accounts</strong>
+                <span id="gallery-desc">Connected Google accounts, plan tiers, live usage windows, and quick model health checks.</span>
               </div>
-              <button id="gallery-open-lightbox" class="btn btn-quiet" type="button">Inspect Full Size</button>
+              <button id="gallery-open-lightbox" class="btn btn-quiet" type="button">Full size</button>
             </div>
           </div>
         </div>
