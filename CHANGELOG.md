@@ -5,6 +5,34 @@ Releases follow Semantic Versioning (`0.Y.Z` pre-1.0) automated via Release Plea
 
 > **Disclaimer:** Independent open-source software provided "AS IS" without warranty. Use at your own risk.
 
+## [0.2.0](https://github.com/PyModel/gemini-mcp/compare/v0.1.0...v0.2.0) (2026-12-16)
+
+
+### Features
+
+* add GitHub Pages docs site, cross-platform installers, and Homebrew formula ([3cec763](https://github.com/PyModel/gemini-mcp/commit/3cec76367f877426d899beb36a7d1232851dd95d))
+* **docs:** replace GitHub header button with github.svg icon and live star count ([aae3cdf](https://github.com/PyModel/gemini-mcp/commit/aae3cdf7ad388b2a9671235d7dce46dd561e2ac8))
+* **install:** add verified shell, Windows PowerShell, and Homebrew installers ([e42c478](https://github.com/PyModel/gemini-mcp/commit/e42c478fa9450ca5f989aa2d89cd8a23ec7ab1d8))
+
+
+### Bug Fixes
+
+* **auth:** allow recovering stale pending Google login flows ([751149b](https://github.com/PyModel/gemini-mcp/commit/751149b2fc3f5f556b404e87c1d414dd7ed25dbe))
+* **auth:** allow recovering stale pending Google login flows ([b7dab6e](https://github.com/PyModel/gemini-mcp/commit/b7dab6e1c3b3073835ce77a696b2839fcf377c5f))
+* **ci:** canonicalize macOS temp dirs and fix Windows daemon check and test capture ([3755083](https://github.com/PyModel/gemini-mcp/commit/37550834c35547525881c3eda84a606e9ff39543))
+* **ci:** fix macOS temp dir symlink and Windows daemon CI tests ([842c8b9](https://github.com/PyModel/gemini-mcp/commit/842c8b92672f8bcf45f3ec0bb937963c1abc319c))
+* **daemon:** make start --daemon idempotent and fail fast on early exit ([a2db31a](https://github.com/PyModel/gemini-mcp/commit/a2db31af2b705d7969208f8bcc3741c21cda04ee))
+* **daemon:** make start --daemon idempotent and fail fast on early exit ([137a612](https://github.com/PyModel/gemini-mcp/commit/137a61246e901e7a987a320dadeb3b1fb86958de))
+* **docs:** wrap architecture SVG label and add GitHub icon with live stars ([405be6d](https://github.com/PyModel/gemini-mcp/commit/405be6d35136465a53180a4b90ba73079e4537e7))
+* **docs:** wrap architecture SVG transport label inside gateway box ([f16877c](https://github.com/PyModel/gemini-mcp/commit/f16877c785dc0fc681bd745a4fa2cdba2becade5))
+* **install:** address review security and test findings ([64e6347](https://github.com/PyModel/gemini-mcp/commit/64e6347006f5d9435d2452d1fa31f769152d3fd6))
+* **install:** harden Windows PowerShell 5.1 and WSL2 installers ([8ca3e74](https://github.com/PyModel/gemini-mcp/commit/8ca3e744d1d89e1962a3e8d7e5145e8d313ff4c8))
+* **install:** harden Windows PowerShell 5.1 and WSL2 installers ([4212f0f](https://github.com/PyModel/gemini-mcp/commit/4212f0ffefd122581df2711feb471efbde645124))
+* **release:** align release.sh with SemVer and draft-release handoff ([8f53d43](https://github.com/PyModel/gemini-mcp/commit/8f53d43e36d94f9b48a47f272201fe0109de3b49))
+* **release:** pass explicit --target SHA in manual draft-release steps ([91fdfcc](https://github.com/PyModel/gemini-mcp/commit/91fdfcc32a89cf5e6ab97043d061d7b8c635d6ca))
+* **tests:** gate unix-only imports and assert env file on Windows ([2545704](https://github.com/PyModel/gemini-mcp/commit/2545704ef89d92975458e8a9c7a1be05c517023e))
+* **tests:** keep SystemRoot on Windows stdio bridge and set dist pr-run-mode=plan ([f559588](https://github.com/PyModel/gemini-mcp/commit/f559588b0126501a4634aa7537d06648d7433d09))
+
 ## [0.1.0] - 2026-12-15
 
 Initial public pure-Rust release (`#![forbid(unsafe_code)]`, zero Node.js runtime, zero OpenSSL).
