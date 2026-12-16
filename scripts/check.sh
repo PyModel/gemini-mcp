@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 
 # Exclude build output, vendor, generated, binary and minified assets.
-find app/src app/tests app/assets openai-usage-rs/src prompt-tool-schema-rs/src scripts \
+find app/src app/tests app/assets docs openai-usage-rs/src prompt-tool-schema-rs/src scripts \
   \( -type d \( -name vendor -o -name generated -o -name target -o -name node_modules \) -prune \) -o \
   -type f \( -name '*.rs' -o -name '*.sh' -o -name '*.py' -o -name '*.html' -o -name '*.css' -o -name '*.js' \) \
   ! -name '*.min.js' ! -name '*.min.css' -exec awk '
