@@ -310,7 +310,15 @@ async fn run_remote_login(
     )
     .await?;
     if !begin_resp.status.is_success() {
-        return Err(GatewayFault::new("OAUTH_LISTENER_UNAVAILABLE", 502));
+        let code = serde_json::from_slice::<Value>(&begin_resp.body)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/error/code")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "OAUTH_LISTENER_UNAVAILABLE".to_string());
+        return Err(GatewayFault::new(code, begin_resp.status.as_u16()));
     }
     let flow: Value = serde_json::from_slice(&begin_resp.body)
         .map_err(|_| GatewayFault::new("INVALID_RESPONSE", 502))?;

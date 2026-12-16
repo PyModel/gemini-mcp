@@ -12,7 +12,7 @@ use url::Url;
 use crate::gateway::account_meta::QuotaRefreshJob;
 pub use crate::gateway::accounts_loopback::{
     LoginSideEffects, complete_login_flow_remote, fetch_google_identity, record_login_side_effects,
-    start_login_with_loopback,
+    start_login_with_loopback, start_login_with_loopback_opts,
 };
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
@@ -212,6 +212,16 @@ impl AccountManager {
         label: Option<&str>,
         account_id: Option<&str>,
     ) -> Result<(String, OAuthProfile), GatewayFault> {
+        self.validate_begin_login_opts(store, label, account_id, false)
+    }
+
+    pub(crate) fn validate_begin_login_opts(
+        &mut self,
+        store: &StateStore,
+        label: Option<&str>,
+        account_id: Option<&str>,
+        allow_replace_pending: bool,
+    ) -> Result<(String, OAuthProfile), GatewayFault> {
         self.sweep_flows();
         let resolved_label = match label {
             Some(raw) => {
@@ -236,11 +246,14 @@ impl AccountManager {
                 return Err(GatewayFault::new("ACCOUNT_NOT_FOUND", 404));
             }
         }
-        if self
-            .flows
-            .values()
-            .any(|f| f.status == "pending" || f.status == "completing")
-        {
+        let blocked = if allow_replace_pending {
+            self.flows.values().any(|f| f.status == "completing")
+        } else {
+            self.flows
+                .values()
+                .any(|f| f.status == "pending" || f.status == "completing")
+        };
+        if blocked {
             return Err(GatewayFault::new("LOGIN_ALREADY_PENDING", 409));
         }
         let profile = Self::profile_from_store(store)?;
@@ -290,8 +303,19 @@ impl AccountManager {
         }
     }
 
-    pub(crate) fn detach_listener(&mut self, flow_id: &str) {
+    pub(crate) fn finish_abandoned_listener(&mut self, flow_id: &str) {
         self.flow_listeners.remove(flow_id);
+        let now = now_ms();
+        if let Some(f) = self.flows.get_mut(flow_id)
+            && f.status == "pending"
+        {
+            if now.saturating_sub(f.created_at) >= LOGIN_FLOW_TTL_MS {
+                f.status = "expired".into();
+            } else {
+                f.status = "failed".into();
+                f.error_code = Some("OAUTH_LISTENER_UNAVAILABLE".into());
+            }
+        }
     }
 
     pub fn get_flow(&mut self, id: &str) -> Result<Value, GatewayFault> {
@@ -303,13 +327,49 @@ impl AccountManager {
     }
 
     pub fn cancel_flow(&mut self, id: &str) -> Result<(), GatewayFault> {
-        if let Some(h) = self.flow_listeners.remove(id) {
+        if let Some(h) = self.take_flow_cancel(id)? {
             h.abort();
         }
+        Ok(())
+    }
+
+    pub(crate) fn take_flow_cancel(
+        &mut self,
+        id: &str,
+    ) -> Result<Option<tokio::task::JoinHandle<()>>, GatewayFault> {
+        let handle = self.flow_listeners.remove(id);
         self.flows
             .remove(id)
-            .map(|_| ())
+            .map(|_| handle)
             .ok_or_else(|| GatewayFault::new("LOGIN_FLOW_NOT_FOUND", 404))
+    }
+
+    /// Cancels all idle `pending` login flows (marking them `cancelled` so any polling tab stops
+    /// cleanly) and returns their listener handles so the caller can abort+await them outside the
+    /// mutex before rebinding the loopback port. Active `completing` flows are never clobbered.
+    pub(crate) fn take_pending_flows_for_cancel(
+        &mut self,
+    ) -> Result<(usize, Vec<tokio::task::JoinHandle<()>>), GatewayFault> {
+        self.sweep_flows();
+        if self.flows.values().any(|f| f.status == "completing") {
+            return Err(GatewayFault::new("LOGIN_ALREADY_PENDING", 409));
+        }
+        let pending_ids: Vec<String> = self
+            .flows
+            .iter()
+            .filter(|(_, f)| f.status == "pending")
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut handles = Vec::new();
+        for id in &pending_ids {
+            if let Some(f) = self.flows.get_mut(id) {
+                f.status = "cancelled".into();
+            }
+            if let Some(h) = self.flow_listeners.remove(id) {
+                handles.push(h);
+            }
+        }
+        Ok((pending_ids.len(), handles))
     }
 
     pub fn fail_flow(&mut self, id: &str) {
@@ -781,126 +841,6 @@ impl AccountManager {
             acc.insert("lastError".into(), Value::String(error_code.to_string()));
             acc.insert("updatedAt".into(), Value::from(now));
         });
-    }
-
-    /// Persists operator-confirmed Gemini terms acceptance in `state.json`.
-    pub fn record_terms_accepted(
-        &self,
-        store: &mut StateStore,
-        id: &str,
-    ) -> Result<Value, GatewayFault> {
-        let now = now_ms();
-        let terms_val = json!({
-            "status": "accepted",
-            "accepted": true,
-            "confirmedAt": now,
-            "source": "operator_confirmed",
-        });
-        self.record_terms_result(store, id, terms_val)
-    }
-
-    /// Persists a verified Google `ToS` acceptance receipt and clears stale terms cooldown/error.
-    pub fn record_terms_result(
-        &self,
-        store: &mut StateStore,
-        id: &str,
-        terms_val: Value,
-    ) -> Result<Value, GatewayFault> {
-        let now = now_ms();
-        require_account(persist_account_edit(store, id, |acc| {
-            acc.insert("terms".into(), terms_val.clone());
-            acc.remove("cooldownUntil");
-            acc.insert("failCount".into(), Value::from(0));
-            acc.remove("lastError");
-            acc.insert("updatedAt".into(), Value::from(now));
-        })?)?;
-        Ok(terms_val)
-    }
-
-    /// Persists a structured `ToS` failure with safe `termsEvidence`,
-    /// preserving any prior verified terms metadata fields instead of wiping them.
-    pub fn record_terms_error(
-        &self,
-        store: &mut StateStore,
-        id: &str,
-        error_code: &str,
-        evidence: Option<&Value>,
-    ) -> Result<(), GatewayFault> {
-        let now = now_ms();
-        let updated_iso = crate::gateway::telemetry::now_iso();
-        require_account(persist_account_edit(store, id, |acc| {
-            let mut merged = acc
-                .get("terms")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            merged.insert("status".into(), Value::String("error".into()));
-            merged.insert("accepted".into(), Value::Bool(false));
-            merged.insert("errorCode".into(), Value::String(error_code.to_string()));
-            merged.insert("evidence".into(), evidence.cloned().unwrap_or(Value::Null));
-            merged.insert("updatedAt".into(), Value::String(updated_iso.clone()));
-            acc.insert("terms".into(), Value::Object(merged));
-            acc.insert("updatedAt".into(), Value::from(now));
-        })?)
-    }
-
-    /// Updates an account's verified Google email & subject in `state.json`.
-    pub fn record_identity(
-        &self,
-        store: &mut StateStore,
-        id: &str,
-        email: &str,
-        subject: &str,
-    ) -> Result<(), GatewayFault> {
-        let duplicate = store.data.accounts.iter().any(|a| {
-            let aid = a.get("id").and_then(Value::as_str);
-            let sub = a
-                .get("googleSubject")
-                .or_else(|| a.get("subject"))
-                .and_then(Value::as_str);
-            aid != Some(id) && sub == Some(subject)
-        });
-        if duplicate {
-            return Err(GatewayFault::new("DUPLICATE_GOOGLE_ACCOUNT", 409));
-        }
-        let now = now_ms();
-        require_account(persist_account_edit(store, id, |acc| {
-            acc.insert("email".into(), Value::String(email.to_string()));
-            acc.insert("googleSubject".into(), Value::String(subject.to_string()));
-            acc.insert("subject".into(), Value::String(subject.to_string()));
-            if acc.get("label").and_then(Value::as_str) == Some("Google Account") {
-                acc.insert("label".into(), Value::String(email.to_string()));
-            }
-            acc.insert("updatedAt".into(), Value::from(now));
-        })?)
-    }
-
-    /// Persists a normalized Google `GetUserStatus` subscription snapshot in `state.json`.
-    pub fn record_subscription(
-        &self,
-        store: &mut StateStore,
-        id: &str,
-        subscription: Value,
-    ) -> Result<Value, GatewayFault> {
-        require_account(persist_account_edit(store, id, |acc| {
-            acc.insert("subscription".into(), subscription.clone());
-            acc.insert("updatedAt".into(), Value::from(now_ms()));
-        })?)?;
-        Ok(subscription)
-    }
-
-    /// Persists a normalized Google `GetUsageInfo` quota snapshot in `state.json`.
-    pub fn record_quota(
-        &self,
-        store: &mut StateStore,
-        id: &str,
-        quota: Value,
-    ) -> Result<Value, GatewayFault> {
-        require_account(persist_account_edit(store, id, |acc| {
-            acc.insert("quota".into(), quota.clone());
-            acc.insert("updatedAt".into(), Value::from(now_ms()));
-        })?)?;
-        Ok(quota)
     }
 
     /// Delegates to [`complete_login_flow_remote`] for manual `/callback` and CLI paste flows.

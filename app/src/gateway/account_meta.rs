@@ -601,6 +601,126 @@ impl AccountManager {
         })?;
         Ok(())
     }
+
+    /// Persists operator-confirmed Gemini terms acceptance in `state.json`.
+    pub fn record_terms_accepted(
+        &self,
+        store: &mut StateStore,
+        id: &str,
+    ) -> Result<Value, GatewayFault> {
+        let now = now_ms();
+        let terms_val = json!({
+            "status": "accepted",
+            "accepted": true,
+            "confirmedAt": now,
+            "source": "operator_confirmed",
+        });
+        self.record_terms_result(store, id, terms_val)
+    }
+
+    /// Persists a verified Google `ToS` acceptance receipt and clears stale terms cooldown/error.
+    pub fn record_terms_result(
+        &self,
+        store: &mut StateStore,
+        id: &str,
+        terms_val: Value,
+    ) -> Result<Value, GatewayFault> {
+        let now = now_ms();
+        require_account(persist_account_edit(store, id, |acc| {
+            acc.insert("terms".into(), terms_val.clone());
+            acc.remove("cooldownUntil");
+            acc.insert("failCount".into(), Value::from(0));
+            acc.remove("lastError");
+            acc.insert("updatedAt".into(), Value::from(now));
+        })?)?;
+        Ok(terms_val)
+    }
+
+    /// Persists a structured `ToS` failure with safe `termsEvidence`,
+    /// preserving any prior verified terms metadata fields instead of wiping them.
+    pub fn record_terms_error(
+        &self,
+        store: &mut StateStore,
+        id: &str,
+        error_code: &str,
+        evidence: Option<&Value>,
+    ) -> Result<(), GatewayFault> {
+        let now = now_ms();
+        let updated_iso = now_iso();
+        require_account(persist_account_edit(store, id, |acc| {
+            let mut merged = acc
+                .get("terms")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            merged.insert("status".into(), Value::String("error".into()));
+            merged.insert("accepted".into(), Value::Bool(false));
+            merged.insert("errorCode".into(), Value::String(error_code.to_string()));
+            merged.insert("evidence".into(), evidence.cloned().unwrap_or(Value::Null));
+            merged.insert("updatedAt".into(), Value::String(updated_iso.clone()));
+            acc.insert("terms".into(), Value::Object(merged));
+            acc.insert("updatedAt".into(), Value::from(now));
+        })?)
+    }
+
+    /// Updates an account's verified Google email & subject in `state.json`.
+    pub fn record_identity(
+        &self,
+        store: &mut StateStore,
+        id: &str,
+        email: &str,
+        subject: &str,
+    ) -> Result<(), GatewayFault> {
+        let duplicate = store.data.accounts.iter().any(|a| {
+            let aid = a.get("id").and_then(Value::as_str);
+            let sub = a
+                .get("googleSubject")
+                .or_else(|| a.get("subject"))
+                .and_then(Value::as_str);
+            aid != Some(id) && sub == Some(subject)
+        });
+        if duplicate {
+            return Err(GatewayFault::new("DUPLICATE_GOOGLE_ACCOUNT", 409));
+        }
+        let now = now_ms();
+        require_account(persist_account_edit(store, id, |acc| {
+            acc.insert("email".into(), Value::String(email.to_string()));
+            acc.insert("googleSubject".into(), Value::String(subject.to_string()));
+            acc.insert("subject".into(), Value::String(subject.to_string()));
+            if acc.get("label").and_then(Value::as_str) == Some("Google Account") {
+                acc.insert("label".into(), Value::String(email.to_string()));
+            }
+            acc.insert("updatedAt".into(), Value::from(now));
+        })?)
+    }
+
+    /// Persists a normalized Google `GetUserStatus` subscription snapshot in `state.json`.
+    pub fn record_subscription(
+        &self,
+        store: &mut StateStore,
+        id: &str,
+        subscription: Value,
+    ) -> Result<Value, GatewayFault> {
+        require_account(persist_account_edit(store, id, |acc| {
+            acc.insert("subscription".into(), subscription.clone());
+            acc.insert("updatedAt".into(), Value::from(now_ms()));
+        })?)?;
+        Ok(subscription)
+    }
+
+    /// Persists a normalized Google `GetUsageInfo` quota snapshot in `state.json`.
+    pub fn record_quota(
+        &self,
+        store: &mut StateStore,
+        id: &str,
+        quota: Value,
+    ) -> Result<Value, GatewayFault> {
+        require_account(persist_account_edit(store, id, |acc| {
+            acc.insert("quota".into(), quota.clone());
+            acc.insert("updatedAt".into(), Value::from(now_ms()));
+        })?)?;
+        Ok(quota)
+    }
 }
 
 #[cfg(test)]
