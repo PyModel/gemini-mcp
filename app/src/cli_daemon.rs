@@ -179,7 +179,21 @@ fn is_pid_alive(pid: u32) -> bool {
             .status()
             .is_ok_and(|s| s.success())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let pid_str = pid.to_string();
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid_str}"), "/FO", "CSV", "/NH"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| {
+                String::from_utf8_lossy(&o.stdout).contains(&format!(",\"{pid_str}\","))
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         false
@@ -335,7 +349,8 @@ pub async fn run_daemon_start(
     {
         use std::os::windows::process::CommandExt;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(DETACHED_PROCESS);
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
 
     let mut child = cmd
@@ -411,19 +426,7 @@ pub async fn run_daemon_stop(data_dir: &Path) -> Result<CliOutcome, GatewayFault
     }
     #[cfg(windows)]
     {
-        let alive_now = || {
-            Command::new("tasklist")
-                .args(["/FI", &format!("PID eq {pid_str}"), "/FO", "CSV", "/NH"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .is_some_and(|o| {
-                    String::from_utf8_lossy(&o.stdout).contains(&format!(",\"{pid_str}\","))
-                })
-        };
-        if !alive_now() {
+        if !is_pid_alive(rec.pid) {
             remove_pid_record(data_dir);
             write_cli_output(json!({
                 "stopped": false,
@@ -439,7 +442,7 @@ pub async fn run_daemon_stop(data_dir: &Path) -> Result<CliOutcome, GatewayFault
             .status();
         let mut exited = false;
         for _ in 0..100 {
-            if !alive_now() {
+            if !is_pid_alive(rec.pid) {
                 exited = true;
                 break;
             }

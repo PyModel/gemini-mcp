@@ -281,7 +281,10 @@ mod tests {
 
     #[test]
     fn poisoned_ip_table_rejects_instead_of_failing_open() {
-        let dir = std::env::temp_dir().join(format!(
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let dir = base.join(format!(
             "gemini-f2b-{}",
             crate::gateway::state::random_hex(6)
         ));
