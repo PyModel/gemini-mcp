@@ -17,12 +17,12 @@ brew install cargo-dist        # optional: preview/regenerate .github/workflows/
 ### Build Commands
 
 - **Full gate**: `./scripts/check.sh`. CI runs the same script. Run it before you submit a Rust change.
-  - **No short timeout**: it runs the workspace three times and the 1.89 MSRV tests in parallel.
+  - **No short timeout**: it runs the workspace three times plus the 1.88 and 1.89 MSRV tests sequentially.
   - The script puts rustup's `cargo` ahead of Homebrew's. Call it from any shell.
   - **Offline**: when `cargo deny` cannot fetch the advisory database and `CI` is unset, the script warns and checks against the cached copy (`--frozen`). In CI a failed fetch fails the gate.
 - **Debug build**: `cargo build --workspace --locked`
 - **Release binary** (the Dockerfile's build): `cargo build --release --locked --bin gemini-gateway` (or `--profile dist` for stripped `cargo-dist` artifacts). Release and `dist` builds keep overflow checks on.
-- **Release workflow (`cargo-dist` + `release-please`)**: `.github/workflows/release-please.yml` (`release-please-config.json`, `.release-please-manifest.json`) opens Release PRs on pushes to `main` and creates draft GitHub Releases + tags on merge, minting a token from `pymodel-release-bot` (`vars.RELEASE_BOT_CLIENT_ID` + `secrets.RELEASE_BOT_PRIVATE_KEY`) so Release PRs trigger CI and release tags trigger `release.yml`. Edit `dist-workspace.toml` (`create-release = false`), then run `dist generate` and `dist plan`; never hand-edit `.github/workflows/release.yml`.
+- **Release workflow (`cargo-dist` + `release-please` + Homebrew tap)**: `.github/workflows/release-please.yml` (`release-please-config.json`, `.release-please-manifest.json`) opens Release PRs on pushes to `main` and creates draft GitHub Releases + tags on merge, minting a token from `pymodel-release-bot` (`vars.RELEASE_BOT_CLIENT_ID` + `secrets.RELEASE_BOT_PRIVATE_KEY`) so Release PRs trigger CI and release tags trigger `release.yml`. When `release.yml` (`Release`) completes, `.github/workflows/homebrew-tap.yml` triggers via `workflow_run` (plus `release: published` / `workflow_dispatch`) and updates `Formula/gemini-gateway.rb` in `PyModel/homebrew-tap` via `pymodel-release-bot` (`scripts/update-homebrew-formula.py`). Edit `dist-workspace.toml` (`create-release = false`), then run `dist generate` and `dist plan`; never hand-edit `.github/workflows/release.yml`.
 - **Multi-platform CI**: `.github/workflows/ci.yml` runs `Workspace Gate & MSRV` on `ubuntu-26.04`, native `fmt`/`clippy`/`test` across `ubuntu-26.04`, `macos-26`, and `windows-2025`, and the PowerShell 5.1 & 7 installer suite on `windows-2025`.
 - **Run the gateway**: `cargo run --locked --bin gemini-gateway -- <subcommand>`. Run `help` for the list (`init`, `start`, `login`, `mcp`, `setup-clients`, `create-key` and more).
 
@@ -38,7 +38,7 @@ cargo deny --locked check            # advisories, licenses, duplicate versions,
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 cargo test --workspace --locked      # then --no-default-features, then --all-features
 cargo +1.88.0 test --locked -p openai-usage-rs -p prompt-tool-schema-rs
-cargo +1.89.0 test --locked -p gemini-gateway   # own target dir, runs in parallel
+cargo +1.89.0 test --locked -p gemini-gateway   # own target dir
 ```
 
 ### Changes that need a rebuild

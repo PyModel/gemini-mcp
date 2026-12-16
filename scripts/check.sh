@@ -15,6 +15,7 @@ find app/src app/tests app/assets docs openai-usage-rs/src prompt-tool-schema-rs
   ' {} +
 
 python3 scripts/test-installers.py
+python3 scripts/test-homebrew-formula.py
 
 cargo fmt --all -- --check
 cargo build --workspace --locked
@@ -40,24 +41,10 @@ for reference in ../src/gateway/state.mjs ../native-wire/consumer-tool-codec.mjs
     echo "SKIP Node comparison missing $reference" >&2
   fi
 done
-# The MSRV and pinned compilers both write debug/gemini-gateway. Keep
-# their binaries separate while the loopback tests wait for real deadlines.
-msrv_log=$(mktemp "${TMPDIR:-/tmp}/gateway-msrv.XXXXXXXX")
-cargo +1.89.0 test --locked -p gemini-gateway --target-dir "${CARGO_TARGET_DIR:-target}/msrv-1.89" >"$msrv_log" 2>&1 &
-gateway_msrv=$!
-finish_msrv() {
-  local status=0
-  wait "$gateway_msrv" || status=$?
-  cat "$msrv_log"
-  rm -f "$msrv_log"
-  return "$status"
-}
-trap finish_msrv EXIT
-
+# Keep MSRV 1.89 in its own target dir and run sequentially so parallel
+# compilation/test runs cannot starve real-deadline loopback tests on CI runners.
 cargo test --workspace --locked
 cargo test --workspace --locked --no-default-features
 cargo test --workspace --locked --all-features
 cargo +1.88.0 test --locked -p openai-usage-rs -p prompt-tool-schema-rs
-
-trap - EXIT
-finish_msrv
+cargo +1.89.0 test --locked -p gemini-gateway --target-dir "${CARGO_TARGET_DIR:-target}/msrv-1.89"

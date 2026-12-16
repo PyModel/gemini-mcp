@@ -9,10 +9,10 @@ hosting = "github"
 create-release = false
 packages = ["gemini-gateway"]
 installers = ["shell", "powershell", "homebrew"]
-# To publish the generated Homebrew formula automatically on tag releases,
-# create the tap repo, add a HOMEBREW_TAP_TOKEN secret, and uncomment:
-# tap = "PyModel/homebrew-tap"
-# publish-jobs = ["homebrew"]
+# Formula/gemini-gateway.rb is published automatically to PyModel/homebrew-tap
+# via .github/workflows/homebrew-tap.yml (workflow_run on Release completion,
+# release: published, and workflow_dispatch) using pymodel-release-bot,
+# preserving custom caveats and test block.
 targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
