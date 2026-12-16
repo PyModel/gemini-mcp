@@ -26,12 +26,21 @@ use crate::openai::response::{
 use crate::openai::text_filter::safe_streaming_trigger_end;
 
 const DEFAULT_SSE_SEND_TIMEOUT_MS: u64 = 15_000;
+const DEFAULT_SSE_KEEPALIVE_MS: u64 = 4_000;
 
 pub(crate) fn resolve_sse_send_timeout(env: &EnvSnapshot) -> Duration {
     let ms = env
         .get("GATEWAY_SSE_SEND_TIMEOUT_MS")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .map_or(DEFAULT_SSE_SEND_TIMEOUT_MS, |v| v.clamp(50, 60_000));
+    Duration::from_millis(ms)
+}
+
+pub(crate) fn resolve_sse_keepalive_interval(env: &EnvSnapshot) -> Duration {
+    let ms = env
+        .get("GATEWAY_SSE_KEEPALIVE_MS")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_SSE_KEEPALIVE_MS, |v| v.clamp(50, 30_000));
     Duration::from_millis(ms)
 }
 
@@ -100,16 +109,73 @@ impl Stream for ChannelByteStream {
 }
 
 pub(crate) struct SseSender {
-    pub tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
-    pub timeout: Duration,
+    tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
+    timeout: Duration,
+    started: Instant,
+    last_write_ms: AtomicU64,
 }
 
 impl SseSender {
+    pub fn new(tx: mpsc::Sender<Result<Bytes, std::io::Error>>, timeout: Duration) -> Self {
+        Self {
+            tx,
+            timeout,
+            started: Instant::now(),
+            last_write_ms: AtomicU64::new(0),
+        }
+    }
+
     pub async fn send(&self, data: Bytes) -> bool {
-        matches!(
+        let ok = matches!(
             tokio::time::timeout(self.timeout, self.tx.send(Ok(data))).await,
             Ok(Ok(()))
-        )
+        );
+        if ok {
+            let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.last_write_ms.store(now_ms, Ordering::Relaxed);
+        }
+        ok
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    pub async fn sleep_or_disconnect(&self, wait: Duration) -> bool {
+        tokio::select! {
+            biased;
+            () = self.tx.closed() => false,
+            () = tokio::time::sleep(wait) => true,
+        }
+    }
+
+    /// Emits `keepalive` when at least `interval` elapsed since the last SSE frame write,
+    /// keeping downstream clients alive while output is held back for tool tags or retries.
+    pub async fn maybe_keepalive(&self, interval: Duration, keepalive: &'static [u8]) -> bool {
+        if self.tx.is_closed() {
+            return false;
+        }
+        let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let last_ms = self.last_write_ms.load(Ordering::Relaxed);
+        let threshold_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
+        if now_ms.saturating_sub(last_ms) >= threshold_ms {
+            return self.send(Bytes::from_static(keepalive)).await;
+        }
+        true
+    }
+}
+
+/// Polls one upstream HTTP/2 chunk while aborting immediately when the downstream SSE client
+/// disconnects (`tx.closed()`), freeing upstream connections and concurrency slots right away.
+pub(crate) async fn next_chunk_or_disconnect(
+    stream: &mut crate::wire::transport::H2Stream,
+    idle_wait: Option<Duration>,
+    sse: &SseSender,
+) -> Option<Result<crate::wire::transport::H2ChunkPoll, GatewayFault>> {
+    tokio::select! {
+        biased;
+        () = sse.tx.closed() => None,
+        res = stream.next_chunk(idle_wait) => Some(res),
     }
 }
 

@@ -276,3 +276,220 @@ async fn a013_queue_admission_downgrade_backoff_a018_stalled_sse_and_a027_gemini
 
     h2_task.abort();
 }
+
+#[tokio::test]
+async fn sse_emits_keepalives_while_holding_tool_call_and_aborts_immediately_on_client_disconnect()
+{
+    let stall_entered = Arc::new(Notify::new());
+    let stall_srv = Arc::clone(&stall_entered);
+    let h2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h2_addr = h2_listener.local_addr().unwrap();
+    let h2_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = h2_listener.accept().await {
+            let stall_c = Arc::clone(&stall_srv);
+            tokio::spawn(async move {
+                let Ok(mut conn) = h2::server::handshake(tcp).await else {
+                    return;
+                };
+                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                    let stall_r = Arc::clone(&stall_c);
+                    tokio::spawn(async move {
+                        let mut body = req.into_body();
+                        let mut raw = Vec::new();
+                        while let Some(Ok(c)) = body.data().await {
+                            let _ = body.flow_control().release_capacity(c.len());
+                            raw.extend_from_slice(&c);
+                        }
+                        let prompt = String::from_utf8_lossy(&raw).into_owned();
+                        let resp = Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .unwrap();
+                        let Ok(mut send) = respond.send_response(resp, false) else {
+                            return;
+                        };
+                        if prompt.contains("SLOW_HELD_TOOL") {
+                            // Extract the per-turn nonce tag from the prompt so the mock emits a valid held tool call.
+                            let nonce = prompt
+                                .split("<gmc_call_")
+                                .nth(1)
+                                .and_then(|s| s.split('>').next())
+                                .unwrap_or("00000000")
+                                .to_string();
+                            let pieces = [
+                                format!("<gmc_call_{nonce}>{{\"name\":\"read\","),
+                                "\"arguments\":{\"path\":\"a".to_string(),
+                                "/b/c/d.rs\"}}".to_string(),
+                                format!("</gmc_call_{nonce}>"),
+                            ];
+                            let mut acc = String::new();
+                            for piece in pieces {
+                                acc.push_str(&piece);
+                                if send
+                                    .send_data(Bytes::from(text_frame(&acc, Some(3), None)), false)
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                tokio::time::sleep(Duration::from_millis(55)).await;
+                            }
+                            let _ = send.send_data(Bytes::from(done_frame()), false);
+                        } else if prompt.contains("STALL_UNTIL_DROP") {
+                            stall_r.notify_one();
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                            return;
+                        } else {
+                            let mut p = text_frame("FAST_OK", Some(3), None);
+                            p.extend_from_slice(&done_frame());
+                            let _ = send.send_data(Bytes::from(p), false);
+                        }
+                        let mut tr = HeaderMap::new();
+                        tr.insert("grpc-status", HeaderValue::from_static("0"));
+                        let _ = send.send_trailers(tr);
+                    });
+                }
+            });
+        }
+    });
+
+    let one_acct = vec![json!({
+        "id": "acct_1", "enabled": true, "refreshToken": "rt1", "accessToken": "tok_1"
+    })];
+    let host = "127.0.0.1:47821";
+    let lo = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+    // 1. Held tool-call streaming emits keepalives on GATEWAY_SSE_KEEPALIVE_MS while DATA chunks arrive.
+    let tmp_ka = TempDir::new("sse-held-ka");
+    let (gw_ka, key_ka) = make_gw(
+        tmp_ka.path(),
+        h2_addr,
+        PoolPolicy {
+            allow_failover: false,
+            ..Default::default()
+        },
+        &json!({ "maxConcurrent": 2, "timeoutMs": 10000 }),
+        one_acct.clone(),
+        EnvSnapshot::from_pairs([("GATEWAY_SSE_KEEPALIVE_MS", "60")]),
+    );
+    let resp_ka = gw_ka
+        .handle_with_remote(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("Host", host)
+                .header("Authorization", format!("Bearer {key_ka}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-neon",
+                        "stream": true,
+                        "tools": [{
+                            "type": "function",
+                            "function": {
+                                "name": "read",
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": { "path": { "type": "string" } },
+                                    "required": ["path"]
+                                }
+                            }
+                        }],
+                        "messages": [{ "role": "user", "content": "SLOW_HELD_TOOL" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+            lo,
+        )
+        .await;
+    assert_eq!(resp_ka.status(), StatusCode::OK);
+    let body_ka = String::from_utf8(
+        axum::body::to_bytes(resp_ka.into_body(), 256 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        body_ka.contains(": keepalive\n\n"),
+        "expected SSE keepalive while holding tool call chunks, got: {body_ka}"
+    );
+    assert!(
+        body_ka.contains("\"name\":\"read\"") && body_ka.contains("data: [DONE]"),
+        "expected extracted tool call and DONE, got: {body_ka}"
+    );
+
+    // 2. Dropping the SSE client aborts a stalled upstream stream immediately (well before keepalive/timeout).
+    let tmp_drop = TempDir::new("sse-drop-abort");
+    let (gw_drop, key_drop) = make_gw(
+        tmp_drop.path(),
+        h2_addr,
+        PoolPolicy {
+            allow_failover: false,
+            ..Default::default()
+        },
+        &json!({ "maxConcurrent": 1, "queueWaitMs": 0, "timeoutMs": 10000 }),
+        one_acct,
+        EnvSnapshot::from_pairs([("GATEWAY_SSE_KEEPALIVE_MS", "5000")]),
+    );
+    let resp_drop = gw_drop
+        .handle_with_remote(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("Host", host)
+                .header("Authorization", format!("Bearer {key_drop}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-neon",
+                        "stream": true,
+                        "messages": [{ "role": "user", "content": "STALL_UNTIL_DROP" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+            lo,
+        )
+        .await;
+    assert_eq!(resp_drop.status(), StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(5), stall_entered.notified())
+        .await
+        .unwrap();
+    let dropped_at = Instant::now();
+    drop(resp_drop);
+    let mut recovered = false;
+    while dropped_at.elapsed() < Duration::from_millis(800) {
+        let probe = gw_drop
+            .handle_with_remote(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("Host", host)
+                    .header("Authorization", format!("Bearer {key_drop}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": "gemini-neon",
+                            "messages": [{ "role": "user", "content": "FAST" }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+                lo,
+            )
+            .await;
+        if probe.status() == StatusCode::OK {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        recovered,
+        "client disconnect must abort stalled upstream and free concurrency slot within 800ms"
+    );
+
+    h2_task.abort();
+}

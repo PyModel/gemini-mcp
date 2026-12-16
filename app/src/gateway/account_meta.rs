@@ -547,7 +547,7 @@ impl AccountManager {
                         .get("terms")
                         .and_then(|t| t.get("status"))
                         .and_then(Value::as_str)
-                        == Some("error")
+                        != Some("accepted")
             });
         if needs_clear {
             persist_account_edit(store, id, |acc| {
@@ -556,7 +556,7 @@ impl AccountManager {
                     .get("terms")
                     .and_then(|t| t.get("status"))
                     .and_then(Value::as_str)
-                    == Some("error")
+                    != Some("accepted")
                 {
                     acc.insert(
                         "terms".into(),

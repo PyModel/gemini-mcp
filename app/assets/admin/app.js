@@ -176,14 +176,24 @@ function accountCoolingDown(a) {
 }
 const accountAuthBroken = a => ['login_required', 'auth_error'].includes(a?.authenticationStatus) || ['login_required', 'auth_error'].includes(a?.status);
 const accountNeedsSignIn = a => Boolean(a?.enabled) && accountAuthBroken(a);
-const accountAtCapacity = a => Boolean(a?.enabled) && a.routingAllowed !== false && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && finite(a.inFlight) && a.inFlight >= 2;
-const accountRoutingEligible = a => a?.routingEligible === true ? !accountCoolingDown(a) : (a?.routingEligible === undefined && a.routingAllowed !== false && Boolean(a?.enabled) && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && (!finite(a.inFlight) || a.inFlight < 2));
+function accountTermsRequired(a) {
+  return Boolean(a?.enabled && a.authenticationStatus === 'signed_in' && a.terms?.status === 'error');
+}
+function accountTermsUnconfirmed(a) {
+  return Boolean(a?.enabled && a.authenticationStatus === 'signed_in' && a.terms?.status !== 'accepted' && a.terms?.status !== 'error');
+}
+function accountHasVerifiedModel(a) {
+  return Object.values(a?.modelStates || {}).some(s => s?.state === 'verified');
+}
+const accountAtCapacity = a => Boolean(a?.enabled) && a.routingAllowed !== false && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && !accountTermsRequired(a) && finite(a.inFlight) && a.inFlight >= 2;
+const accountRoutingEligible = a => a?.routingEligible === true ? !accountCoolingDown(a) && !accountTermsRequired(a) : (a?.routingEligible === undefined && a.routingAllowed !== false && Boolean(a?.enabled) && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && !accountTermsRequired(a) && (!finite(a.inFlight) || a.inFlight < 2));
 function accountRoutingLabel(a) {
   if (!a) return t('unknown');
   if (a.routingAllowed === false) return 'Excluded by routing policy (not used for requests)';
   if (!a.enabled) return 'Disabled locally';
-  if (accountCoolingDown(a)) return 'Paused (cooldown)';
   if (accountNeedsSignIn(a)) return 'Unavailable until signed in';
+  if (accountTermsRequired(a)) return 'Paused (Gemini terms required)';
+  if (accountCoolingDown(a)) return 'Paused (cooldown)';
   if (accountRoutingEligible(a)) return 'Eligible for requests';
   if (accountAtCapacity(a)) return 'Busy (at per-account in-flight limit)';
   if (a.routingEligible === false) return 'Not currently eligible for new requests';
@@ -191,6 +201,11 @@ function accountRoutingLabel(a) {
 }
 const accountStatus = a => {
   if (!a.enabled) return badge(t('disabled'));
+  if (accountAuthBroken(a)) {
+    const authState = a.status === 'auth_error' || a.authenticationStatus === 'auth_error' ? 'auth_error' : 'login_required';
+    return badge(t(authState), authState === 'auth_error' ? 'rose' : 'amber', true);
+  }
+  if (accountTermsRequired(a)) return badge('Terms required', 'rose', true);
   const status = a.status === 'ready' && accountCoolingDown(a) ? 'cooldown' : (a.status || 'unknown');
   return badge(t(status), ({ ready: 'teal', cooldown: 'amber', login_required: 'amber', auth_error: 'rose' })[status] || '', true);
 };
@@ -271,6 +286,16 @@ function safeError(error) {
     SUBSCRIPTION_RATE_LIMITED: 'Google temporarily rate-limited subscription lookups. Wait briefly and retry.',
     QUOTA_RATE_LIMITED: 'Google temporarily rate-limited usage lookups. Wait briefly and retry.',
     LOOPBACK_ONLY: 'Automatic client setup is only available when the gateway binds to localhost. Run `gemini-gateway setup-clients` locally instead.',
+    NATIVE_TERMS_REQUIRED: 'Google requires Gemini Terms of Service acceptance for this account before serving requests. Click Accept terms on the account card or accept in the official Gemini App.',
+    CLIENT_DISCONNECTED: 'The client closed the connection before the stream finished (for example due to a client timeout or manual cancel).',
+    TOS_TIMEOUT: 'Google Terms of Service acceptance timed out. Retry, or accept terms directly in the official Gemini App.',
+    TOS_AUTH_REJECTED: 'Google rejected credentials during Terms acceptance. Sign in again for this account, then retry.',
+    TOS_RATE_LIMITED: 'Google temporarily rate-limited Terms acceptance. Wait briefly and retry, or accept in the official Gemini App.',
+    TOS_PRECONDITION_REQUIRED: 'Google rejected Terms acceptance with a precondition error. Open the official Gemini App to complete any required prompt.',
+    TOS_STREAM_RESET: 'Google reset the HTTP/2 stream during Terms acceptance. Retry, or accept in the official Gemini App.',
+    TOS_STREAM_CLOSED_EARLY: 'The connection closed before Google confirmed Terms acceptance. Retry, or accept in the official Gemini App.',
+    TOS_VERSION_MISSING: 'Google did not return a Terms version number. Retry, or accept in the official Gemini App.',
+    TOS_COMPLETION_FAILED: 'Gemini Terms acceptance did not complete. Retry, or accept in the official Gemini App.',
     DEMO_ONLY: 'Demo only: this action did not contact a provider.',
   };
   return `${messages[code] || 'The operation failed. Your current view and input have been retained. Check sanitized server diagnostics.'} (${code}${error?.status ? ` · HTTP ${error.status}` : ''})`;
@@ -291,7 +316,11 @@ async function api(path, { method = 'GET', data, signal, onResponse } = {}) {
   try { if (response.status !== 204) result = await response.json(); } catch { if (response.ok) throw { code: 'INVALID_RESPONSE', status: response.status }; }
   if (!response.ok) {
     const payloadCode = result?.error?.code;
-    const error = { code: payloadCode || (response.status === 401 ? (path === '/login' ? 'INVALID_PASSWORD' : 'UNAUTHORIZED') : 'REQUEST_FAILED'), status: response.status };
+    const error = {
+      code: payloadCode || (response.status === 401 ? (path === '/login' ? 'INVALID_PASSWORD' : 'UNAUTHORIZED') : 'REQUEST_FAILED'),
+      status: response.status,
+      ...(result?.error?.termsEvidence ? { termsEvidence: result.error.termsEvidence } : {}),
+    };
     if (response.status === 401 && path !== '/login' && payloadCode === 'ADMIN_LOGIN_REQUIRED') expireSession();
     throw error;
   }
@@ -377,7 +406,7 @@ function captureFocus() {
   const node = document.activeElement;
   const drawer = $('account-drawer'), inDrawer = Boolean(drawer?.contains(node));
   if (!$('app')?.contains(node) && !inDrawer) return null;
-  const inAccountsResults = !inDrawer && Boolean($('accounts-results')?.contains(node));
+  const inAccountsResults = !inDrawer && Boolean($('accounts-results')?.contains(node) || $('terms-action-banner')?.contains(node));
   const accountId = node.dataset?.id || node.dataset?.accountCard || node.closest?.('[data-account-card]')?.dataset?.accountCard || '';
   const selector = node.id ? `#${CSS.escape(node.id)}` : node.dataset?.action && node.dataset?.id ? `[data-action="${CSS.escape(node.dataset.action)}"][data-id="${CSS.escape(node.dataset.id)}"]${node.dataset.model ? `[data-model="${CSS.escape(node.dataset.model)}"]` : ''}` : node.dataset?.snippet ? `[data-snippet="${CSS.escape(node.dataset.snippet)}"]` : node.dataset?.requestId ? `[data-request-id="${CSS.escape(node.dataset.requestId)}"]` : node.dataset?.route ? `[data-route="${CSS.escape(node.dataset.route)}"]` : null;
   return (selector || inAccountsResults) ? { selector, inDrawer, inAccountsResults, accountId, action: node.dataset?.action || '', start: node.selectionStart, end: node.selectionEnd } : null;
@@ -573,7 +602,7 @@ function render() {
   const demoBanner = DEMO && el('div', { class: 'demo-banner', id: 'demo-banner' },
     el('div', { class: 'demo-copy' }, icon('eye'), el('strong', {}, 'Interactive preview'), el('span', {}, 'Sample data. Changes reset on reload.')),
     el('label', { class: 'demo-scenario' }, el('span', {}, 'Scenario'),
-      select('demo-scenario', [['sample', 'Sample data'], ['empty', 'No accounts'], ['auth', 'Sign-in errors'], ['quota', 'Usage data'], ['failure', 'API error']], S.demoScenario, setDemoScenario)),
+      select('demo-scenario', [['sample', 'Sample data'], ['terms', 'Terms required'], ['empty', 'No accounts'], ['auth', 'Sign-in errors'], ['quota', 'Usage data'], ['failure', 'API error']], S.demoScenario, setDemoScenario)),
     !PREVIEW_ONLY && el('a', { href: exitDemo.href }, 'Exit demo'));
   const main = el('main', { id: 'main', class: 'main', tabindex: '-1' }, el('div', { class: 'page-heading' }, el('div', {}, el('h1', { id: 'page-title', tabindex: '-1' }, t(S.route)), descriptions[S.route] && el('p', {}, descriptions[S.route])), el('div', { class: 'actions' }, routeActions())),
     el('div', { id: 'page-error', hidden: !S.error, role: 'alert', class: 'notice rose page-error' }, el('span', {}, S.error), btn(t('retry'), () => refresh())),

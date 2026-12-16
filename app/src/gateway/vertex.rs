@@ -26,7 +26,7 @@ use crate::gateway::provider::{
 use crate::gateway::streaming::OwnedActiveGuard;
 use crate::gateway::streaming_format::{
     AbortTelemetryGuard, ChannelByteStream, SseSender, compute_unsent_suffix,
-    safe_tool_raw_prefix_end,
+    next_chunk_or_disconnect, resolve_sse_keepalive_interval, safe_tool_raw_prefix_end,
 };
 use crate::gateway::telemetry::{RequestSample, now_iso};
 use crate::gateway::vertex_codec::{
@@ -48,8 +48,8 @@ use crate::wire::robin::{
 use crate::wire::transport::H2ChunkPoll;
 
 const PRE_COMMIT_TOOL_BUFFER_BYTES: usize = 320;
-const THINKING_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(4);
 const SSE_SEND_TIMEOUT: Duration = Duration::from_secs(15);
+const SSE_KEEPALIVE_FRAME: &[u8] = b": keepalive\n\n";
 
 impl GatewayApp {
     /// Returns `true` when `path` belongs to the Gemini / Vertex AI REST protocol (`G-08`).
@@ -280,10 +280,8 @@ impl GatewayApp {
             .body(Body::from_stream(ChannelByteStream(rx)))
             .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
 
-        let sse = SseSender {
-            tx,
-            timeout: SSE_SEND_TIMEOUT,
-        };
+        let sse = SseSender::new(tx, SSE_SEND_TIMEOUT);
+        let keepalive_interval = resolve_sse_keepalive_interval(&self.env);
         let store_mu = Arc::clone(&self.store);
         let accounts_mu = Arc::clone(&self.accounts);
         let telemetry_mu = Arc::clone(&self.telemetry);
@@ -307,7 +305,7 @@ impl GatewayApp {
             };
             let hold_for_tools = !prep.declared_schemas.is_empty();
             let mut emitted_text = String::new();
-            let mut emitted_thought = String::new();
+            let mut any_thought_emitted = false;
             let mut latest_thought = String::new();
             let mut drift_retries = 0usize;
             let mut splice_mode = false;
@@ -320,6 +318,10 @@ impl GatewayApp {
             loop {
                 let mut buf = Vec::new();
                 final_text = String::new();
+                let mut attempt_thought = String::new();
+                if !splice_mode {
+                    latest_thought.clear();
+                }
                 let mut raw_emitted = String::new();
                 let mut text_filter =
                     StreamingTextFilter::new(compiled.normalized.response_format.is_none());
@@ -340,9 +342,14 @@ impl GatewayApp {
                     } else if !final_text.is_empty() {
                         post_text_idle
                     } else {
-                        THINKING_KEEPALIVE_INTERVAL
+                        keepalive_interval
                     };
-                    match h2_stream.next_chunk(Some(idle)).await {
+                    let Some(chunk_res) =
+                        next_chunk_or_disconnect(&mut h2_stream, Some(idle), &sse).await
+                    else {
+                        return;
+                    };
+                    match chunk_res {
                         Ok(H2ChunkPoll::Data(chunk)) => {
                             if buf.len().saturating_add(chunk.len()) > MAX_MESSAGE_BYTES {
                                 stream_err = Some(GatewayFault::new("NATIVE_STREAM_FAILED", 502));
@@ -374,11 +381,11 @@ impl GatewayApp {
                                         if !decoded.thoughts.is_empty() {
                                             let joined = decoded.thoughts.join("\n");
                                             if joined.len() > latest_thought.len() {
-                                                latest_thought = joined;
+                                                latest_thought.clone_from(&joined);
                                             }
                                             if compiled.include_thoughts
                                                 && let Some(td) =
-                                                    latest_thought.strip_prefix(&emitted_thought)
+                                                    joined.strip_prefix(&attempt_thought)
                                                 && !td.is_empty()
                                             {
                                                 let chunk_json = json!({
@@ -396,7 +403,8 @@ impl GatewayApp {
                                                 {
                                                     return;
                                                 }
-                                                emitted_thought = latest_thought.clone();
+                                                attempt_thought = joined;
+                                                any_thought_emitted = true;
                                             }
                                         }
                                         if let Some(t) = decoded.text {
@@ -493,6 +501,12 @@ impl GatewayApp {
                             if stream_err.is_some() || completed || saw_code_exec || stop_matched {
                                 break;
                             }
+                            if !sse
+                                .maybe_keepalive(keepalive_interval, SSE_KEEPALIVE_FRAME)
+                                .await
+                            {
+                                return;
+                            }
                         }
                         Ok(H2ChunkPoll::Eof) => {
                             hit_eof = true;
@@ -506,7 +520,7 @@ impl GatewayApp {
                                 }
                                 break;
                             }
-                            if !sse.send(Bytes::from_static(b": keepalive\n\n")).await {
+                            if !sse.send(Bytes::from_static(SSE_KEEPALIVE_FRAME)).await {
                                 return;
                             }
                         }
@@ -589,6 +603,12 @@ impl GatewayApp {
                             && (emitted_text.is_empty()
                                 || reason == ToolDriftReason::BuiltinCodeExec);
                         if can_retry && let Ok(budget) = remaining_budget(deadline) {
+                            if !sse
+                                .maybe_keepalive(keepalive_interval, SSE_KEEPALIVE_FRAME)
+                                .await
+                            {
+                                return;
+                            }
                             let retry_prompt = if emitted_text.is_empty() {
                                 build_tool_drift_retry_prompt(&prep.base_user_text, nonce, reason)
                             } else {
@@ -636,10 +656,13 @@ impl GatewayApp {
                 }
                 if let Some(ref err) = stream_err
                     && emitted_text.is_empty()
-                    && emitted_thought.is_empty()
+                    && !any_thought_emitted
                     && should_failover_fault(&pool_bg.policy, err)
                     && candidate_idx + 1 < selected_candidates.len()
                 {
+                    if sse.is_closed() {
+                        return;
+                    }
                     record_account_turn_failure(&store_mu, &accounts_mu, &account_id, err);
                     let prev_id = account_id.clone();
                     let prev_code = err.code.clone();

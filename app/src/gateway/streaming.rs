@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::StatusCode;
@@ -34,7 +34,8 @@ pub(crate) use crate::gateway::streaming_format::OwnedActiveGuard;
 use crate::gateway::streaming_format::{
     AbortTelemetryGuard, ChannelByteStream, SseSender, build_buffered_sse_response,
     compute_unsent_suffix, downgrade_backoff_delay, emit_text_delta, format_chat_chunk,
-    format_stream_error_event, resolve_sse_send_timeout, safe_tool_raw_prefix_end,
+    format_stream_error_event, next_chunk_or_disconnect, resolve_sse_keepalive_interval,
+    resolve_sse_send_timeout, safe_tool_raw_prefix_end,
 };
 use crate::gateway::telemetry::{RequestSample, TelemetryStore, now_iso};
 use crate::openai::contract::{NormalizedChatRequest, ToolChoice};
@@ -54,8 +55,8 @@ use crate::wire::robin::{
 };
 use crate::wire::transport::H2ChunkPoll;
 
-const THINKING_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(4);
 const PRE_COMMIT_TOOL_BUFFER_BYTES: usize = 320;
+const SSE_KEEPALIVE_FRAME: &[u8] = b": keepalive\n\n";
 
 /// Starts a true streaming SSE response over HTTP/2 `ProcessQuery`.
 /// Opens the upstream HTTP/2 stream under a single request deadline and validates initial
@@ -219,10 +220,8 @@ pub(crate) async fn start_streaming_chat_or_responses(
                 attempts,
             )
         })?;
-    let sse = SseSender {
-        tx,
-        timeout: sse_send_timeout,
-    };
+    let sse = SseSender::new(tx, sse_send_timeout);
+    let keepalive_interval = resolve_sse_keepalive_interval(env);
     let declared_schemas = prep.declared_schemas;
     let tool_nonce = prep.tool_nonce;
     let base_user_text = prep.base_user_text;
@@ -308,7 +307,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
         }
 
         let mut emitted_text = String::new();
-        let mut emitted_thought = String::new();
+        let mut any_thought_emitted = false;
         let mut latest_thought = String::new();
         let mut drift_retries = 0usize;
         let mut backoff_round = 0usize;
@@ -322,6 +321,10 @@ pub(crate) async fn start_streaming_chat_or_responses(
         loop {
             let mut buf = Vec::new();
             final_text = String::new();
+            let mut attempt_thought = String::new();
+            if !splice_mode {
+                latest_thought.clear();
+            }
             let mut raw_emitted = String::new();
             let mut text_filter = StreamingTextFilter::new(can_stream_deltas);
             let mut stop_filter = StopSequenceFilter::new(&normalized.stop_sequences);
@@ -342,9 +345,14 @@ pub(crate) async fn start_streaming_chat_or_responses(
                 } else if !final_text.is_empty() {
                     post_text_idle
                 } else {
-                    THINKING_KEEPALIVE_INTERVAL
+                    keepalive_interval
                 };
-                match h2_stream.next_chunk(Some(idle)).await {
+                let Some(chunk_res) =
+                    next_chunk_or_disconnect(&mut h2_stream, Some(idle), &sse).await
+                else {
+                    return;
+                };
+                match chunk_res {
                     Ok(H2ChunkPoll::Data(chunk)) => {
                         if buf.len().saturating_add(chunk.len()) > MAX_MESSAGE_BYTES {
                             stream_err = Some(GatewayFault::new("NATIVE_STREAM_FAILED", 502));
@@ -377,12 +385,11 @@ pub(crate) async fn start_streaming_chat_or_responses(
                                     if !decoded.thoughts.is_empty() {
                                         let joined = decoded.thoughts.join("\n");
                                         if joined.len() > latest_thought.len() {
-                                            latest_thought = joined;
+                                            latest_thought.clone_from(&joined);
                                         }
                                         if is_chat
                                             && !splice_mode
-                                            && let Some(td) =
-                                                latest_thought.strip_prefix(&emitted_thought)
+                                            && let Some(td) = joined.strip_prefix(&attempt_thought)
                                             && !td.is_empty()
                                         {
                                             let evt = format_chat_chunk(
@@ -399,7 +406,8 @@ pub(crate) async fn start_streaming_chat_or_responses(
                                             if !sse.send(Bytes::from(evt)).await {
                                                 return;
                                             }
-                                            emitted_thought = latest_thought.clone();
+                                            attempt_thought = joined;
+                                            any_thought_emitted = true;
                                         }
                                     }
                                     if let Some(t) = decoded.text {
@@ -509,6 +517,12 @@ pub(crate) async fn start_streaming_chat_or_responses(
                         if stream_err.is_some() || completed || saw_code_exec || stop_matched {
                             break;
                         }
+                        if !sse
+                            .maybe_keepalive(keepalive_interval, SSE_KEEPALIVE_FRAME)
+                            .await
+                        {
+                            return;
+                        }
                     }
                     Ok(H2ChunkPoll::Eof) => {
                         hit_eof = true;
@@ -522,7 +536,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
                             }
                             break;
                         }
-                        if !sse.send(Bytes::from_static(b": keepalive\n\n")).await {
+                        if !sse.send(Bytes::from_static(SSE_KEEPALIVE_FRAME)).await {
                             return;
                         }
                     }
@@ -616,6 +630,12 @@ pub(crate) async fn start_streaming_chat_or_responses(
                         && (emitted_text.is_empty()
                             || drift_reason == ToolDriftReason::BuiltinCodeExec);
                     if can_retry && let Ok(budget) = remaining_budget(deadline) {
+                        if !sse
+                            .maybe_keepalive(keepalive_interval, SSE_KEEPALIVE_FRAME)
+                            .await
+                        {
+                            return;
+                        }
                         let retry_prompt = if emitted_text.is_empty() {
                             build_tool_drift_retry_prompt(&base_user_text, nonce, drift_reason)
                         } else {
@@ -666,8 +686,11 @@ pub(crate) async fn start_streaming_chat_or_responses(
             }
             if let Some(ref err) = stream_err
                 && emitted_text.is_empty()
-                && emitted_thought.is_empty()
+                && !any_thought_emitted
             {
+                if sse.is_closed() {
+                    return;
+                }
                 let retryable = should_failover_fault(&pool_bg.policy, err);
                 let has_alt = retryable && candidate_idx + 1 < selected_candidates.len();
                 if has_alt {
@@ -736,7 +759,15 @@ pub(crate) async fn start_streaming_chat_or_responses(
                         downgrade_backoff_delay(backoff_round, downgrade_backoff_retries, deadline)
                 {
                     record_account_turn_failure(&store_mu, &accounts_mu, &account_id, err);
-                    tokio::time::sleep(wait).await;
+                    if !sse.sleep_or_disconnect(wait).await {
+                        return;
+                    }
+                    if !sse
+                        .maybe_keepalive(keepalive_interval, SSE_KEEPALIVE_FRAME)
+                        .await
+                    {
+                        return;
+                    }
                     if let Ok(budget) = remaining_budget(deadline)
                         && let Ok(reopened) = open_h2_with_token_retry(
                             &accounts_mu,

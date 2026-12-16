@@ -221,6 +221,12 @@ impl GatewayFault {
                 Some(m) => format!("{code}: {m}"),
                 None => "UNSUPPORTED_MODEL: supported models are gemini-neon, gemini-carbon, gemini-hydrogen, gemini-flash-lite (alias: gemini-argon -> gemini-neon)".to_string(),
             }
+        } else if code == "NATIVE_TERMS_REQUIRED" {
+            let base = "NATIVE_TERMS_REQUIRED: Gemini Terms of Service must be accepted for this account before serving requests. Click \"Accept terms\" on the account card in the Admin UI or accept in the official Gemini App (https://gemini.google.com/).";
+            match public_msg {
+                Some(m) if !m.contains("Accept terms") => format!("{base} Upstream: {m}"),
+                _ => base.to_string(),
+            }
         } else if code == "NATIVE_UPSTREAM_UNAVAILABLE" {
             "NATIVE_UPSTREAM_UNAVAILABLE: upstream Google service temporarily unavailable (HTTP 503 / gRPC UNAVAILABLE)".to_string()
         } else if code == "SERVER_SHUTDOWN" {
@@ -282,7 +288,7 @@ impl GatewayFault {
             if let Some(us) = extra.and_then(|e| e.upstream_status) {
                 inner.insert("upstream_status".into(), Value::from(us));
             }
-        } else if extra.is_some_and(|e| e.generation_committed) {
+        } else if code == "NATIVE_TERMS_REQUIRED" || extra.is_some_and(|e| e.generation_committed) {
             inner.insert("retryable".into(), Value::Bool(false));
         }
         if let Some(pc) = prev_code {

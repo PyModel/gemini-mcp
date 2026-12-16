@@ -887,3 +887,110 @@ async fn concurrent_equal_priority_accounts_spread_in_flight_load() {
 
     h2_task.abort();
 }
+
+#[tokio::test]
+async fn successful_turn_promotes_unknown_terms_to_upstream_verified_and_terms_fault_is_actionable()
+{
+    let fault = gemini_gateway::gateway::error::GatewayFault::new("NATIVE_TERMS_REQUIRED", 403)
+        .with_public_message("Before proceeding, please accept our terms of service.");
+    let payload = fault.to_error_payload();
+    assert_eq!(payload["error"]["code"], json!("NATIVE_TERMS_REQUIRED"));
+    assert_eq!(payload["error"]["retryable"], json!(false));
+    let msg = payload["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("Accept terms") && msg.contains("terms of service"),
+        "expected actionable terms guidance + upstream message, got: {msg}"
+    );
+
+    let h2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h2_addr = h2_listener.local_addr().unwrap();
+    let h2_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = h2_listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(mut conn) = h2::server::handshake(tcp).await else {
+                    return;
+                };
+                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                    tokio::spawn(async move {
+                        let mut body = req.into_body();
+                        while let Some(Ok(c)) = body.data().await {
+                            let _ = body.flow_control().release_capacity(c.len());
+                        }
+                        let resp = axum::http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .unwrap();
+                        let Ok(mut send) = respond.send_response(resp, false) else {
+                            return;
+                        };
+                        let out = text_frame("Verified response", 3);
+                        let _ = send.send_data(Bytes::from(out), false);
+                        let mut tr = HeaderMap::new();
+                        tr.insert("grpc-status", HeaderValue::from_static("0"));
+                        let _ = send.send_trailers(tr);
+                    });
+                }
+            });
+        }
+    });
+
+    let tmp = TempDir::new("unknown-terms-promote");
+    let state_dir = tmp.path().to_path_buf();
+    let mut store = StateStore::open(&state_dir, None, OpenMode::CreateIfMissing).unwrap();
+    store.ensure_initialized().unwrap();
+    let created = store.create_key("terms-promote-key").unwrap();
+    let api_key = created["key"].as_str().unwrap().to_string();
+    store.data.accounts.push(json!({
+        "id": "acct_unknown_terms",
+        "label": "Unknown Terms",
+        "enabled": true,
+        "refreshToken": "rt_u",
+        "accessToken": "tok_u"
+    }));
+    store.save().unwrap();
+
+    let gw = GatewayApp::with_upstream(
+        store,
+        Security::new(AdminAuthMode::Disabled, CookieSecurity::PlainHttp),
+        AccountPool::new(PoolPolicy::default()),
+        UpstreamEndpoints {
+            native_origin: format!("http://{h2_addr}"),
+            token_endpoint: format!("http://{h2_addr}/token"),
+            allow_insecure_test_downloads: false,
+        },
+        "127.0.0.1".into(),
+        47821,
+        None,
+        Vec::new(),
+    );
+    let resp = gw
+        .handle_with_remote(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("Host", "127.0.0.1:47821")
+                .header("Authorization", format!("Bearer {api_key}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({ "model": "gemini-neon", "messages": [{ "role": "user", "content": "hi" }] })
+                        .to_string(),
+                ))
+                .unwrap(),
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let disk = StateStore::open(&state_dir, None, OpenMode::OpenExisting).unwrap();
+    let acc = disk
+        .data
+        .accounts
+        .iter()
+        .find(|a| a["id"] == "acct_unknown_terms")
+        .unwrap();
+    assert_eq!(acc["terms"]["status"], json!("accepted"));
+    assert_eq!(acc["terms"]["source"], json!("upstream_verified"));
+
+    h2_task.abort();
+}
