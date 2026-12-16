@@ -331,6 +331,12 @@ pub async fn run_daemon_start(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(DETACHED_PROCESS);
+    }
 
     let mut child = cmd
         .spawn()
@@ -394,6 +400,46 @@ pub async fn run_daemon_stop(data_dir: &Path) -> Result<CliOutcome, GatewayFault
         let mut exited = false;
         for _ in 0..100 {
             if !is_pid_alive(rec.pid) {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !exited {
+            return Err(GatewayFault::new("DAEMON_STOP_TIMEOUT", 504));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let alive_now = || {
+            Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid_str}"), "/FO", "CSV", "/NH"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .is_some_and(|o| {
+                    String::from_utf8_lossy(&o.stdout).contains(&format!(",\"{pid_str}\","))
+                })
+        };
+        if !alive_now() {
+            remove_pid_record(data_dir);
+            write_cli_output(json!({
+                "stopped": false,
+                "reason": "STALE_PID_REMOVED",
+                "pid": rec.pid,
+            }))?;
+            return Ok(CliOutcome::ExitOk);
+        }
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid_str, "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let mut exited = false;
+        for _ in 0..100 {
+            if !alive_now() {
                 exited = true;
                 break;
             }

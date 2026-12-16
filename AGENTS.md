@@ -11,6 +11,7 @@ Install both minimum toolchains once with rustup. `rust-toolchain.toml` pins Rus
 ```sh
 rustup toolchain install 1.88.0 1.89.0 --profile minimal
 brew install cargo-deny        # or: cargo install --locked cargo-deny@0.22.3
+brew install cargo-dist        # optional: preview/regenerate .github/workflows/release.yml
 ```
 
 ### Build Commands
@@ -20,7 +21,9 @@ brew install cargo-deny        # or: cargo install --locked cargo-deny@0.22.3
   - The script puts rustup's `cargo` ahead of Homebrew's. Call it from any shell.
   - **Offline**: when `cargo deny` cannot fetch the advisory database and `CI` is unset, the script warns and checks against the cached copy (`--frozen`). In CI a failed fetch fails the gate.
 - **Debug build**: `cargo build --workspace --locked`
-- **Release binary** (the Dockerfile's build): `cargo build --release --locked --bin gemini-gateway`. Release builds keep overflow checks on.
+- **Release binary** (the Dockerfile's build): `cargo build --release --locked --bin gemini-gateway` (or `--profile dist` for stripped `cargo-dist` artifacts). Release and `dist` builds keep overflow checks on.
+- **Release workflow (`cargo-dist`)**: edit `dist-workspace.toml`, then run `dist generate` and `dist plan`. Never hand-edit `.github/workflows/release.yml`; CI verifies it with `dist plan`.
+- **Multi-platform CI**: `.github/workflows/ci.yml` runs `Workspace Gate & MSRV` on `ubuntu-24.04`, native `fmt`/`clippy`/`test` across `[ubuntu-24.04, macos-15, windows-latest]`, and the PowerShell 5.1 & 7 installer suite on `windows-latest`.
 - **Run the gateway**: `cargo run --locked --bin gemini-gateway -- <subcommand>`. Run `help` for the list (`init`, `start`, `login`, `mcp`, `setup-clients`, `create-key` and more).
 
 `./scripts/check.sh` runs these checks in order. Each one must pass.

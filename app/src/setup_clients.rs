@@ -609,6 +609,8 @@ fn restore_backups(backups: &[FileBackup]) {
                         use std::os::unix::fs::OpenOptionsExt;
                         opts.mode(mode.unwrap_or(0o600));
                     }
+                    #[cfg(not(unix))]
+                    let _ = mode;
                     if let Ok(mut f) = opts.open(&tmp)
                         && f.write_all(bytes).and_then(|()| f.sync_all()).is_ok()
                     {
@@ -646,11 +648,14 @@ fn commit_planned_writes(home: &Path, planned: &[PlannedWrite]) -> Result<(), Ga
         fs::create_dir_all(parent).map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
         ensure_no_symlink_inside_home(home, &item.path)?;
 
+        #[cfg(unix)]
         let desired_mode = if item.private_mode {
             0o600
         } else {
             read_unix_mode(&item.path).unwrap_or(0o644)
         };
+        #[cfg(not(unix))]
+        let _ = item.private_mode;
         let tmp = parent.join(format!(".gemini-setup-{}.tmp", random_hex(8)));
         let mut text = serde_json::to_string_pretty(&item.doc)
             .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;

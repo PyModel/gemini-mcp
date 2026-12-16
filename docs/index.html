@@ -178,7 +178,7 @@ curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh -s -- --universa
 brew install gemini-gateway</code></pre>
             </div>
             <p style="font-size: 0.84rem; color: var(--muted);">
-              The installer checks <code>SHA256SUMS.txt</code> automatically and installs into <code>~/.local/bin/gemini-gateway</code>. Pass <code>--dir /usr/local/bin</code> for system-wide placement.
+              The installer checks <code>sha256.sum</code> (<code>v0.2.0+</code>) or <code>SHA256SUMS.txt</code> (<code>v0.1.0</code>) automatically and installs into <code>~/.local/bin/gemini-gateway</code>. Pass <code>--dir /usr/local/bin</code> for system-wide placement.
             </p>
           </div>
 
@@ -222,8 +222,8 @@ docker compose up --build -d</code></pre>
 wsl -d Ubuntu -e sh -c "if command -v curl >/dev/null; then curl -fsSL https://pymodel.github.io/gemini-mcp/install.sh | sh; elif command -v wget >/dev/null; then wget --https-only --secure-protocol=TLSv1_2 -qO- https://pymodel.github.io/gemini-mcp/install.sh | sh; else echo Install curl or GNU wget in WSL first >&2; exit 1; fi"</code></pre>
             </div>
             <div class="notice">
-              <strong>Why WSL2 or Docker on Windows?</strong>
-              <span>Gemini-mcp enforces POSIX <code>0700</code>/<code>0600</code> secret file modes, <code>flock</code> state locking, and Unix daemon signal handling. The PowerShell helper skips internal container VM distros such as <code>docker-desktop</code>, verifies <code>SHA256SUMS.txt</code> on Windows, and installs directly into your glibc WSL2 distro (or prepares Docker Compose). WSL2 forwards <code>localhost:47821</code> and <code>localhost:18765</code> directly to your Windows browser.</span>
+              <strong>WSL2, Docker, or native Windows?</strong>
+              <span>WSL2 gives you strict POSIX <code>0700</code>/<code>0600</code> secret modes, <code>flock</code> state locking, and Unix daemon signals, forwarding <code>localhost:47821</code> and <code>localhost:18765</code> directly to your Windows browser. The PowerShell helper skips internal container VM distros such as <code>docker-desktop</code>, verifies release SHA-256 checksums on Windows, and installs into your glibc WSL2 distro (or prepares Docker Compose). Starting with <code>v0.2.0</code>, <code>cargo-dist</code> also publishes native Windows (<code>x86_64-pc-windows-msvc</code>) builds and <code>gemini-gateway-installer.ps1</code> on GitHub Releases.</span>
             </div>
           </div>
 
@@ -243,10 +243,11 @@ cargo build --release --locked --bin gemini-gateway
           <div class="code-box">
             <div class="code-head">
               <span>Supply-chain verification · SHA-256 &amp; GitHub SLSA Build Provenance</span>
-              <button class="copy-btn" type="button" data-copy="sha256sum -c SHA256SUMS.txt --ignore-missing && gh attestation verify gemini-gateway-v0.1.0-*.tar.gz --repo PyModel/gemini-mcp">Copy</button>
+              <button class="copy-btn" type="button" data-copy="sha256sum -c sha256.sum --ignore-missing && gh attestation verify gemini-gateway-*.tar.gz --repo PyModel/gemini-mcp">Copy</button>
             </div>
-            <pre><code>sha256sum -c SHA256SUMS.txt --ignore-missing
-gh attestation verify gemini-gateway-v0.1.0-*.tar.gz --repo PyModel/gemini-mcp</code></pre>
+            <pre><code># v0.2.0+ (cargo-dist) · for v0.1.0 use SHA256SUMS.txt
+sha256sum -c sha256.sum --ignore-missing
+gh attestation verify gemini-gateway-*.tar.gz --repo PyModel/gemini-mcp</code></pre>
           </div>
         </div>
       </section>

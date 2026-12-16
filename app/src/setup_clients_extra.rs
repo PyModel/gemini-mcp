@@ -161,10 +161,7 @@ pub fn run_setup_clients(
         pi = true;
         opencode = true;
     }
-    let home = std::env::var("HOME")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let home = crate::gateway::environment::user_home_dir()
         .map(PathBuf::from)
         .ok_or_else(|| GatewayFault::bad_request("HOME_DIRECTORY_REQUIRED"))?;
     if remove_mode {
@@ -340,6 +337,8 @@ fn atomic_write_text(path: &Path, content: &str, private: bool) -> Result<(), Ga
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(if private { 0o600 } else { 0o644 });
     }
+    #[cfg(not(unix))]
+    let _ = private;
     let mut f = opts
         .open(&tmp)
         .map_err(|_| GatewayFault::new("CLIENT_WRITE_FAILED", 500))?;

@@ -207,6 +207,10 @@ struct OsSignals {
     term: tokio::signal::unix::Signal,
     #[cfg(unix)]
     hup: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    ctrl_c: tokio::signal::windows::CtrlC,
+    #[cfg(windows)]
+    ctrl_break: tokio::signal::windows::CtrlBreak,
 }
 
 impl OsSignals {
@@ -219,7 +223,13 @@ impl OsSignals {
             let hup = signal(SignalKind::hangup())?;
             Ok(Self { int, term, hup })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let ctrl_c = tokio::signal::windows::ctrl_c()?;
+            let ctrl_break = tokio::signal::windows::ctrl_break()?;
+            Ok(Self { ctrl_c, ctrl_break })
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Ok(Self {})
         }
@@ -234,7 +244,14 @@ impl OsSignals {
                 event = self.hup.recv() => event.ok_or_else(|| std::io::Error::other("SIGHUP stream closed")),
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            tokio::select! {
+                event = self.ctrl_c.recv() => event.ok_or_else(|| std::io::Error::other("CTRL_C stream closed")),
+                event = self.ctrl_break.recv() => event.ok_or_else(|| std::io::Error::other("CTRL_BREAK stream closed")),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             tokio::signal::ctrl_c().await
         }

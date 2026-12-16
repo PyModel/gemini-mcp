@@ -17,14 +17,19 @@ fn bridge(origin: &str) -> io::Result<Child> {
     let _guard = SPAWN_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Command::new(env!("CARGO_BIN_EXE_gemini-gateway"))
-        .arg("mcp")
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gemini-gateway"));
+    cmd.arg("mcp")
         .env_clear()
         .env("GEMINI_GATEWAY_URL", origin)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    // Windows Winsock2 needs SystemRoot to load TCP/IP providers; env_clear() strips it.
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        cmd.env("SystemRoot", root);
+    }
+    cmd.spawn()
 }
 
 fn assert_closed_pipe_failure(mut child: Child, line: &str) -> io::Result<()> {
