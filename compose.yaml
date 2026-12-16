@@ -1,0 +1,39 @@
+# MIT License
+# Copyright (c) 2024 Elkaix — Org PyModel LLC
+# SPDX-License-Identifier: MIT
+
+services:
+  gateway:
+    build: .
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${GATEWAY_PUBLISHED_PORT:-47821}:47821"
+      - "127.0.0.1:18765:18765"
+    environment:
+      - GATEWAY_HOST=0.0.0.0
+      - GATEWAY_CALLBACK_HOST=0.0.0.0
+      - GATEWAY_ALLOW_REMOTE=1
+      - GATEWAY_ADMIN_PASSWORD=${GATEWAY_ADMIN_PASSWORD:?Set GATEWAY_ADMIN_PASSWORD in untracked .env for the non-loopback container bind}
+      - GATEWAY_OAUTH_CLIENT_ID
+      - GATEWAY_OAUTH_CLIENT_SECRET
+      - GATEWAY_OAUTH_SCOPES
+      - GATEWAY_PUBLIC_ORIGIN=${GATEWAY_PUBLIC_ORIGIN:-http://127.0.0.1:${GATEWAY_PUBLISHED_PORT:-47821}}
+      - GATEWAY_ALLOWED_PROBE_HOSTS
+      - GATEWAY_ROUTING_ACCOUNT_IDS
+      - GATEWAY_QUOTA_FAILOVER
+      - GATEWAY_EMPTY_RESPONSE_FAILOVER
+      - GATEWAY_AUTOMATIC_RECOVERY
+      - GATEWAY_NATIVE_YOUTUBE
+      - GATEWAY_PREFIX_CACHE
+      - GATEWAY_QUEUE_WAIT_MS
+      - GATEWAY_QUEUE_MAX_PENDING
+      - GATEWAY_DOWNGRADE_BACKOFF_RETRIES
+    volumes:
+      - gateway-state:/data
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=16m"]
+volumes:
+  gateway-state:

@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# Select rustup proxies even when Homebrew Cargo comes first on PATH.
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+
+# Exclude build output, vendor, generated, binary and minified assets.
+find app/src app/tests app/assets openai-usage-rs/src prompt-tool-schema-rs/src scripts \
+  \( -type d \( -name vendor -o -name generated -o -name target -o -name node_modules \) -prune \) -o \
+  -type f \( -name '*.rs' -o -name '*.sh' -o -name '*.py' -o -name '*.html' -o -name '*.css' -o -name '*.js' \) \
+  ! -name '*.min.js' ! -name '*.min.css' -exec awk '
+    FNR == 1001 { print FILENAME " exceeds 1000 lines" > "/dev/stderr"; failed=1 }
+    END { exit failed }
+  ' {} +
+
+cargo fmt --all -- --check
+cargo build --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+# A local run without network may check advisories against the cached database; CI must fetch it.
+deny_log=$(mktemp "${TMPDIR:-/tmp}/cargo-deny.XXXXXXXX")
+deny_status=0
+cargo deny --locked check 2>"$deny_log" || deny_status=$?
+cat "$deny_log" >&2
+if ((deny_status != 0)); then
+  if [[ -n "${CI:-}" ]] || ! grep -q 'failed to fetch advisory database' "$deny_log"; then
+    rm -f "$deny_log"
+    exit "$deny_status"
+  fi
+  echo "WARN advisory database fetch failed; checking against the cached copy" >&2
+  cargo deny --frozen check
+fi
+rm -f "$deny_log"
+RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings" cargo doc --workspace --all-features --no-deps --locked
+for reference in ../src/gateway/state.mjs ../native-wire/consumer-tool-codec.mjs; do
+  if [[ ! -f "$reference" ]]; then
+    echo "SKIP Node comparison missing $reference" >&2
+  fi
+done
+# The MSRV and pinned compilers both write debug/gemini-gateway. Keep
+# their binaries separate while the loopback tests wait for real deadlines.
+msrv_log=$(mktemp "${TMPDIR:-/tmp}/gateway-msrv.XXXXXXXX")
+cargo +1.89.0 test --locked -p gemini-gateway --target-dir "${CARGO_TARGET_DIR:-target}/msrv-1.89" >"$msrv_log" 2>&1 &
+gateway_msrv=$!
+finish_msrv() {
+  local status=0
+  wait "$gateway_msrv" || status=$?
+  cat "$msrv_log"
+  rm -f "$msrv_log"
+  return "$status"
+}
+trap finish_msrv EXIT
+
+cargo test --workspace --locked
+cargo test --workspace --locked --no-default-features
+cargo test --workspace --locked --all-features
+cargo +1.88.0 test --locked -p openai-usage-rs -p prompt-tool-schema-rs
+
+trap - EXIT
+finish_msrv
