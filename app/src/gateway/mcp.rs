@@ -526,7 +526,7 @@ impl crate::gateway::http::GatewayApp {
         use crate::gateway::music_gen::execute_music_generation_with_limit;
         use crate::gateway::native_tool_diag::format_mcp_citations_markdown;
         use crate::gateway::provider::{execute_chat_turn, execute_image_generation};
-        use crate::gateway::telemetry::{RequestSample, now_iso};
+        use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample, now_iso};
         use crate::gateway::video_gen::execute_video_generation;
 
         // A-017 / A-018: validate tool arguments BEFORE acquiring a concurrency slot.
@@ -565,6 +565,7 @@ impl crate::gateway::http::GatewayApp {
         let record_media_telem = |id_prefix: &str,
                                   model: String,
                                   account_id: Option<String>,
+                                  output_bytes: usize,
                                   err: Option<&GatewayFault>|
          -> Result<(), GatewayFault> {
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -572,16 +573,20 @@ impl crate::gateway::http::GatewayApp {
                 self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
             }
             let mut telem = self.telemetry.lock()?;
-            telem.record_request(RequestSample {
-                id: format!("{id_prefix}_{}", crate::gateway::state::random_hex(8)),
-                at: now_iso(),
-                path: "/mcp".into(),
-                model,
-                account_id,
-                status: err.map_or(200, GatewayFault::http_status),
-                duration_ms: elapsed_ms,
-                error_code: err.map(|e| e.code.clone()),
-            });
+            telem.record_request_with_metrics(
+                RequestSample {
+                    id: format!("{id_prefix}_{}", crate::gateway::state::random_hex(8)),
+                    at: now_iso(),
+                    path: "/mcp".into(),
+                    model,
+                    account_id,
+                    status: err.map_or(200, GatewayFault::http_status),
+                    duration_ms: elapsed_ms,
+                    error_code: err.map(|e| e.code.clone()),
+                },
+                u64::try_from(output_bytes).unwrap_or(u64::MAX),
+                0,
+            );
             Ok(())
         };
 
@@ -592,6 +597,11 @@ impl crate::gateway::http::GatewayApp {
                 is_search,
                 is_youtube,
             } => {
+                let _model_flight = ModelInFlightGuard::enter(
+                    std::sync::Arc::clone(&self.telemetry),
+                    norm.model.id,
+                    None,
+                );
                 match execute_chat_turn(
                     &self.store,
                     &self.accounts,
@@ -612,16 +622,20 @@ impl crate::gateway::http::GatewayApp {
                             return McpToolOutcome::InternalFault(e);
                         }
                         match self.telemetry.lock() {
-                            Ok(mut telem) => telem.record_request(RequestSample {
-                                id: out.request_id,
-                                at: now_iso(),
-                                path: "/mcp".into(),
-                                model: norm.model.id.into(),
-                                account_id: Some(out.account_id),
-                                status: 200,
-                                duration_ms: elapsed_ms,
-                                error_code: None,
-                            }),
+                            Ok(mut telem) => telem.record_request_with_metrics(
+                                RequestSample {
+                                    id: out.request_id,
+                                    at: now_iso(),
+                                    path: "/mcp".into(),
+                                    model: norm.model.id.into(),
+                                    account_id: Some(out.account_id),
+                                    status: 200,
+                                    duration_ms: elapsed_ms,
+                                    error_code: None,
+                                },
+                                out.turn.output_bytes(),
+                                u64::try_from(out.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
+                            ),
                             Err(err) => return McpToolOutcome::InternalFault(err.into()),
                         }
                         let base_text = if out.turn.content.is_empty() {
@@ -695,16 +709,20 @@ impl crate::gateway::http::GatewayApp {
                         let elapsed_ms =
                             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                         match self.telemetry.lock() {
-                            Ok(mut telem) => telem.record_request(RequestSample {
-                                id: e.request_id,
-                                at: now_iso(),
-                                path: "/mcp".into(),
-                                model: norm.model.id.into(),
-                                account_id: None,
-                                status: e.fault.http_status(),
-                                duration_ms: elapsed_ms,
-                                error_code: Some(e.fault.code.clone()),
-                            }),
+                            Ok(mut telem) => telem.record_request_with_metrics(
+                                RequestSample {
+                                    id: e.request_id,
+                                    at: now_iso(),
+                                    path: "/mcp".into(),
+                                    model: norm.model.id.into(),
+                                    account_id: None,
+                                    status: e.fault.http_status(),
+                                    duration_ms: elapsed_ms,
+                                    error_code: Some(e.fault.code.clone()),
+                                },
+                                0,
+                                u64::try_from(e.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
+                            ),
                             Err(err) => return McpToolOutcome::InternalFault(err.into()),
                         }
                         McpToolOutcome::ExecutionError(e.fault)
@@ -725,9 +743,13 @@ impl crate::gateway::http::GatewayApp {
                 {
                     Ok(img) => match format_mcp_image_result(&img) {
                         Ok(payload) => {
-                            if let Err(e) =
-                                record_media_telem("mcp_img", req.model, Some(img.account_id), None)
-                            {
+                            if let Err(e) = record_media_telem(
+                                "mcp_img",
+                                req.model,
+                                Some(img.account_id),
+                                img.bytes_len,
+                                None,
+                            ) {
                                 return McpToolOutcome::InternalFault(e);
                             }
                             McpToolOutcome::Ok(payload)
@@ -737,6 +759,7 @@ impl crate::gateway::http::GatewayApp {
                                 "mcp_img",
                                 req.model,
                                 Some(img.account_id),
+                                0,
                                 Some(&err),
                             ) {
                                 return McpToolOutcome::InternalFault(e);
@@ -750,7 +773,9 @@ impl crate::gateway::http::GatewayApp {
                         {
                             return McpToolOutcome::InternalFault(err);
                         }
-                        if let Err(e) = record_media_telem("mcp_img", req.model, None, Some(&err)) {
+                        if let Err(e) =
+                            record_media_telem("mcp_img", req.model, None, 0, Some(&err))
+                        {
                             return McpToolOutcome::InternalFault(e);
                         }
                         McpToolOutcome::ExecutionError(err)
@@ -776,6 +801,7 @@ impl crate::gateway::http::GatewayApp {
                                 "mcp_mus",
                                 req.model,
                                 Some(music.account_id),
+                                music.bytes_len,
                                 None,
                             ) {
                                 return McpToolOutcome::InternalFault(e);
@@ -787,6 +813,7 @@ impl crate::gateway::http::GatewayApp {
                                 "mcp_mus",
                                 req.model,
                                 Some(music.account_id),
+                                0,
                                 Some(&err),
                             ) {
                                 return McpToolOutcome::InternalFault(e);
@@ -810,7 +837,9 @@ impl crate::gateway::http::GatewayApp {
                         {
                             return McpToolOutcome::InternalFault(err);
                         }
-                        if let Err(e) = record_media_telem("mcp_mus", req.model, None, Some(&err)) {
+                        if let Err(e) =
+                            record_media_telem("mcp_mus", req.model, None, 0, Some(&err))
+                        {
                             return McpToolOutcome::InternalFault(e);
                         }
                         McpToolOutcome::ExecutionError(err)
@@ -836,6 +865,7 @@ impl crate::gateway::http::GatewayApp {
                                 "mcp_vid",
                                 req.model,
                                 Some(video.account_id),
+                                video.bytes_len,
                                 None,
                             ) {
                                 return McpToolOutcome::InternalFault(e);
@@ -847,6 +877,7 @@ impl crate::gateway::http::GatewayApp {
                                 "mcp_vid",
                                 req.model,
                                 Some(video.account_id),
+                                0,
                                 Some(&err),
                             ) {
                                 return McpToolOutcome::InternalFault(e);
@@ -870,7 +901,9 @@ impl crate::gateway::http::GatewayApp {
                         {
                             return McpToolOutcome::InternalFault(err);
                         }
-                        if let Err(e) = record_media_telem("mcp_vid", req.model, None, Some(&err)) {
+                        if let Err(e) =
+                            record_media_telem("mcp_vid", req.model, None, 0, Some(&err))
+                        {
                             return McpToolOutcome::InternalFault(e);
                         }
                         McpToolOutcome::ExecutionError(err)

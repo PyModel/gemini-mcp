@@ -36,7 +36,9 @@ use crate::gateway::security::{
 };
 use crate::gateway::state::{OpenMode, SettingsScope, StateStore, validate_settings_value};
 use crate::gateway::streaming::{OwnedActiveGuard, start_streaming_chat_or_responses};
-use crate::gateway::telemetry::{GatewayMetrics, RequestSample, TelemetryStore, now_iso};
+use crate::gateway::telemetry::{
+    GatewayMetrics, ModelInFlightGuard, RequestSample, TelemetryStore, now_iso,
+};
 use crate::gateway::tokens::ScopedTokenManager;
 use crate::openai::contract::{normalize_chat_request, normalize_responses_request};
 use crate::openai::models::models_list_json;
@@ -749,6 +751,52 @@ impl GatewayApp {
         Err(GatewayFault::new("ENDPOINT_NOT_FOUND", 404))
     }
 
+    fn record_turn_error_response(
+        &self,
+        telemetry_path: &str,
+        model_id: &str,
+        forced_account_id: Option<&str>,
+        started: Instant,
+        err: &crate::gateway::provider::TurnExecutionError,
+    ) -> Result<Response, GatewayFault> {
+        self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        {
+            let mut telem = self.telemetry.lock()?;
+            for (from_id, to_id, reason) in &err.failover_events {
+                telem.record_failover(from_id, to_id, reason, &err.request_id);
+            }
+            telem.record_request_with_metrics(
+                RequestSample {
+                    id: err.request_id.clone(),
+                    at: now_iso(),
+                    path: telemetry_path.into(),
+                    model: model_id.into(),
+                    account_id: forced_account_id.map(str::to_string),
+                    status: err.fault.http_status(),
+                    duration_ms: elapsed_ms,
+                    error_code: Some(err.fault.code.clone()),
+                },
+                0,
+                u64::try_from(err.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
+            );
+        }
+        let fc = err.failovers.to_string();
+        let att = err.attempts.to_string();
+        let status = err.fault.http_status();
+        let mut hdrs = vec![
+            ("X-Request-Id", err.request_id.as_str()),
+            ("X-Gemini-Failover-Count", fc.as_str()),
+            ("X-Gemini-Provider-Attempts", att.as_str()),
+        ];
+        if status == 413 || err.fault.is_generation_committed() {
+            hdrs.push(("X-Should-Retry", "false"));
+        } else if err.fault.code == "SERVER_SHUTDOWN" {
+            hdrs.push(("Retry-After", "2"));
+        }
+        Ok(json_response(status, &err.fault.to_error_payload(), &hdrs))
+    }
+
     pub(super) async fn render_chat_or_responses(
         &self,
         route: &str,
@@ -805,47 +853,26 @@ impl GatewayApp {
             {
                 Ok(resp) => Ok(resp),
                 Err(err) => {
-                    self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                    let elapsed_ms =
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    {
-                        let mut telem = self.telemetry.lock()?;
-                        for (from_id, to_id, reason) in &err.failover_events {
-                            telem.record_failover(from_id, to_id, reason, &err.request_id);
-                        }
-                        telem.record_request(RequestSample {
-                            id: err.request_id.clone(),
-                            at: now_iso(),
-                            path: telemetry_path.into(),
-                            model: raw_body
-                                .get("model")
-                                .and_then(Value::as_str)
-                                .unwrap_or("gemini-neon")
-                                .into(),
-                            account_id: forced_account_id.map(str::to_string),
-                            status: err.fault.http_status(),
-                            duration_ms: elapsed_ms,
-                            error_code: Some(err.fault.code.clone()),
-                        });
-                    }
-                    let fc = err.failovers.to_string();
-                    let att = err.attempts.to_string();
-                    let status = err.fault.http_status();
-                    let mut hdrs = vec![
-                        ("X-Request-Id", err.request_id.as_str()),
-                        ("X-Gemini-Failover-Count", fc.as_str()),
-                        ("X-Gemini-Provider-Attempts", att.as_str()),
-                    ];
-                    if status == 413 || err.fault.is_generation_committed() {
-                        hdrs.push(("X-Should-Retry", "false"));
-                    } else if err.fault.code == "SERVER_SHUTDOWN" {
-                        hdrs.push(("Retry-After", "2"));
-                    }
-                    Ok(json_response(status, &err.fault.to_error_payload(), &hdrs))
+                    let model_id = raw_body
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("gemini-neon");
+                    self.record_turn_error_response(
+                        telemetry_path,
+                        model_id,
+                        forced_account_id,
+                        started,
+                        &err,
+                    )
                 }
             };
         }
 
+        let _model_flight = ModelInFlightGuard::enter(
+            Arc::clone(&self.telemetry),
+            normalized.model.id,
+            forced_account_id.map(str::to_string),
+        );
         let outcome = match execute_chat_turn(
             &self.store,
             &self.accounts,
@@ -861,38 +888,13 @@ impl GatewayApp {
         {
             Ok(out) => out,
             Err(err) => {
-                self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                {
-                    let mut telem = self.telemetry.lock()?;
-                    for (from_id, to_id, reason) in &err.failover_events {
-                        telem.record_failover(from_id, to_id, reason, &err.request_id);
-                    }
-                    telem.record_request(RequestSample {
-                        id: err.request_id.clone(),
-                        at: now_iso(),
-                        path: telemetry_path.into(),
-                        model: normalized.model.id.into(),
-                        account_id: forced_account_id.map(str::to_string),
-                        status: err.fault.http_status(),
-                        duration_ms: elapsed_ms,
-                        error_code: Some(err.fault.code.clone()),
-                    });
-                }
-                let fc = err.failovers.to_string();
-                let att = err.attempts.to_string();
-                let status = err.fault.http_status();
-                let mut hdrs = vec![
-                    ("X-Request-Id", err.request_id.as_str()),
-                    ("X-Gemini-Failover-Count", fc.as_str()),
-                    ("X-Gemini-Provider-Attempts", att.as_str()),
-                ];
-                if status == 413 || err.fault.is_generation_committed() {
-                    hdrs.push(("X-Should-Retry", "false"));
-                } else if err.fault.code == "SERVER_SHUTDOWN" {
-                    hdrs.push(("Retry-After", "2"));
-                }
-                return Ok(json_response(status, &err.fault.to_error_payload(), &hdrs));
+                return self.record_turn_error_response(
+                    telemetry_path,
+                    normalized.model.id,
+                    forced_account_id,
+                    started,
+                    &err,
+                );
             }
         };
 
@@ -902,16 +904,20 @@ impl GatewayApp {
             for (from_id, to_id, reason) in &outcome.failover_events {
                 telem.record_failover(from_id, to_id, reason, &outcome.request_id);
             }
-            telem.record_request(RequestSample {
-                id: outcome.request_id.clone(),
-                at: now_iso(),
-                path: telemetry_path.into(),
-                model: normalized.model.id.into(),
-                account_id: Some(outcome.account_id.clone()),
-                status: 200,
-                duration_ms: elapsed_ms,
-                error_code: None,
-            });
+            telem.record_request_with_metrics(
+                RequestSample {
+                    id: outcome.request_id.clone(),
+                    at: now_iso(),
+                    path: telemetry_path.into(),
+                    model: normalized.model.id.into(),
+                    account_id: Some(outcome.account_id.clone()),
+                    status: 200,
+                    duration_ms: elapsed_ms,
+                    error_code: None,
+                },
+                outcome.turn.output_bytes(),
+                u64::try_from(outcome.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
+            );
         }
         drop(slot);
 

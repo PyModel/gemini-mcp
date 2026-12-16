@@ -341,10 +341,6 @@ pre { margin: 0; padding: 18px; border: 1px solid var(--code-border); border-rad
   align-items: center;
   padding-block: 14px 12px;
   padding-inline: 8px;
-  overflow: visible;
-}
-@media (max-height: 620px) {
-  .shell[data-sidebar-collapsed='true'] .topbar { overflow-y: auto; }
 }
 .shell[data-sidebar-collapsed='true'] .topbar > .brand { padding: 0 0 12px; justify-content: center; }
 .shell[data-sidebar-collapsed='true'] .brand-copy,
@@ -417,9 +413,7 @@ pre { margin: 0; padding: 18px; border: 1px solid var(--code-border); border-rad
 }
 .shell[data-sidebar-collapsed='true'] .nav-tooltip {
   display: block;
-  position: absolute;
-  inset-inline-start: calc(100% + 18px);
-  inset-block-start: 50%;
+  position: fixed;
   transform: translateY(-50%) translateX(-4px);
   padding: 5px 11px;
   border-radius: 8px;
@@ -453,10 +447,7 @@ pre { margin: 0; padding: 18px; border: 1px solid var(--code-border); border-rad
 [data-theme='dark'] .shell[data-sidebar-collapsed='true'] .nav-tooltip::before {
   border-inline-end-color: var(--surface-elevated);
 }
-.shell[data-sidebar-collapsed='true'] .daily-nav a:hover .nav-tooltip,
-.shell[data-sidebar-collapsed='true'] .daily-nav a:focus-visible .nav-tooltip,
-.shell[data-sidebar-collapsed='true'] .endpoint-pill:hover .nav-tooltip,
-.shell[data-sidebar-collapsed='true'] .endpoint-pill:focus-visible .nav-tooltip {
+.shell[data-sidebar-collapsed='true'] .nav-tooltip[data-visible='true'] {
   opacity: 1;
   visibility: visible;
   transform: translateY(-50%) translateX(0);

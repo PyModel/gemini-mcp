@@ -465,7 +465,7 @@ function termsActionBanner(accounts = []) {
             'aria-label': `Accept terms for ${accountDisplayName(acc)}`,
           })),
           btn('Show needing terms', () => {
-            S.accountQuickFilter = ''; S.accountCategory = ''; S.accountAttention = false; S.accountStatus = 'terms_required';
+            S.accountQuery = ''; S.accountQuickFilter = ''; S.accountCategory = ''; S.accountAttention = false; S.accountStatus = 'terms_required';
             if (S.route === 'accounts') updateContent(); else goto('accounts');
           }, { class: 'compact', id: 'banner-filter-terms' }),
         ]));

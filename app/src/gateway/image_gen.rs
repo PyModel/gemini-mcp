@@ -564,7 +564,12 @@ pub async fn execute_image_generation(
 
         match attempt_res {
             Ok(img) => {
-                record_account_turn_success(store_mu, accounts_mu, &candidate.id);
+                record_account_turn_success(
+                    store_mu,
+                    accounts_mu,
+                    &candidate.id,
+                    &candidate.refresh_token,
+                );
                 return Ok(img);
             }
             Err(e) => {

@@ -548,7 +548,12 @@ pub async fn execute_music_generation_with_limit(
 
         match attempt_res {
             Ok(music) => {
-                record_account_turn_success(store_mu, accounts_mu, &candidate.id);
+                record_account_turn_success(
+                    store_mu,
+                    accounts_mu,
+                    &candidate.id,
+                    &candidate.refresh_token,
+                );
                 return Ok(music);
             }
             Err(e) => {

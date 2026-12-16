@@ -82,16 +82,20 @@ impl GatewayApp {
             }
         };
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.telemetry.lock()?.record_request(RequestSample {
-            id: req_id.clone(),
-            at: now_iso(),
-            path: "/v1/images/generations".into(),
-            model: req.model,
-            account_id: Some(img.account_id),
-            status: 200,
-            duration_ms: elapsed_ms,
-            error_code: None,
-        });
+        self.telemetry.lock()?.record_request_with_metrics(
+            RequestSample {
+                id: req_id.clone(),
+                at: now_iso(),
+                path: "/v1/images/generations".into(),
+                model: req.model,
+                account_id: Some(img.account_id),
+                status: 200,
+                duration_ms: elapsed_ms,
+                error_code: None,
+            },
+            u64::try_from(img.bytes_len).unwrap_or(u64::MAX),
+            0,
+        );
         let mut out = Map::new();
         out.insert("created".into(), Value::from(img.created));
         out.insert("model".into(), Value::String(img.model));
@@ -161,16 +165,20 @@ impl GatewayApp {
             }
         };
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.telemetry.lock()?.record_request(RequestSample {
-            id: req_id.clone(),
-            at: now_iso(),
-            path: "/v1/music/generations".into(),
-            model: req.model,
-            account_id: Some(music.account_id),
-            status: 200,
-            duration_ms: elapsed_ms,
-            error_code: None,
-        });
+        self.telemetry.lock()?.record_request_with_metrics(
+            RequestSample {
+                id: req_id.clone(),
+                at: now_iso(),
+                path: "/v1/music/generations".into(),
+                model: req.model,
+                account_id: Some(music.account_id),
+                status: 200,
+                duration_ms: elapsed_ms,
+                error_code: None,
+            },
+            u64::try_from(music.bytes_len).unwrap_or(u64::MAX),
+            0,
+        );
         let mut item = Map::new();
         item.insert("b64_json".into(), Value::String(music.b64_json));
         item.insert("format".into(), Value::String(music.format));
@@ -255,16 +263,20 @@ impl GatewayApp {
             }
         };
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.telemetry.lock()?.record_request(RequestSample {
-            id: req_id.clone(),
-            at: now_iso(),
-            path: "/v1/videos/generations".into(),
-            model: req.model,
-            account_id: Some(vid.account_id),
-            status: 200,
-            duration_ms: elapsed_ms,
-            error_code: None,
-        });
+        self.telemetry.lock()?.record_request_with_metrics(
+            RequestSample {
+                id: req_id.clone(),
+                at: now_iso(),
+                path: "/v1/videos/generations".into(),
+                model: req.model,
+                account_id: Some(vid.account_id),
+                status: 200,
+                duration_ms: elapsed_ms,
+                error_code: None,
+            },
+            u64::try_from(vid.bytes_len).unwrap_or(u64::MAX),
+            0,
+        );
         let mut item = Map::new();
         item.insert("b64_json".into(), Value::String(vid.b64_json));
         item.insert("format".into(), Value::String(vid.format));

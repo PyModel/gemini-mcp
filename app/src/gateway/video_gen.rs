@@ -842,7 +842,12 @@ pub async fn execute_video_generation(
         match attempt_res {
             Ok(mut vid) => {
                 vid.conversation_cleaned_up = cleaned_up;
-                record_account_turn_success(store_mu, accounts_mu, &candidate.id);
+                record_account_turn_success(
+                    store_mu,
+                    accounts_mu,
+                    &candidate.id,
+                    &candidate.refresh_token,
+                );
                 return Ok(vid);
             }
             Err(e) => {

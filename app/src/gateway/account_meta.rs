@@ -533,6 +533,22 @@ impl AccountManager {
         store: &mut StateStore,
         id: &str,
     ) -> Result<(), GatewayFault> {
+        self.record_account_success_for_token(store, id, None)
+    }
+
+    /// Credential-bound variant: promotes unknown/error terms only when the stored `refreshToken`
+    /// still matches the credentials that actually served the turn.
+    pub fn record_account_success_for_token(
+        &self,
+        store: &mut StateStore,
+        id: &str,
+        expected_refresh_token: Option<&str>,
+    ) -> Result<(), GatewayFault> {
+        let token_matches = |acc: &Map<String, Value>| {
+            expected_refresh_token.is_none_or(|want| {
+                !want.is_empty() && acc.get("refreshToken").and_then(Value::as_str) == Some(want)
+            })
+        };
         let needs_clear = store
             .data
             .accounts
@@ -540,17 +556,21 @@ impl AccountManager {
             .find(|a| a.get("id").and_then(Value::as_str) == Some(id))
             .and_then(Value::as_object)
             .is_some_and(|acc| {
-                acc.contains_key("cooldownUntil")
-                    || acc.get("failCount").and_then(Value::as_u64).unwrap_or(0) > 0
-                    || acc.contains_key("lastError")
-                    || acc
-                        .get("terms")
-                        .and_then(|t| t.get("status"))
-                        .and_then(Value::as_str)
-                        != Some("accepted")
+                token_matches(acc)
+                    && (acc.contains_key("cooldownUntil")
+                        || acc.get("failCount").and_then(Value::as_u64).unwrap_or(0) > 0
+                        || acc.contains_key("lastError")
+                        || acc
+                            .get("terms")
+                            .and_then(|t| t.get("status"))
+                            .and_then(Value::as_str)
+                            != Some("accepted"))
             });
         if needs_clear {
             persist_account_edit(store, id, |acc| {
+                if !token_matches(acc) {
+                    return;
+                }
                 clear_failure_state(acc);
                 if acc
                     .get("terms")
@@ -754,5 +774,38 @@ mod tests {
         assert_eq!(results[0]["status"], "failed");
         assert_eq!(results[0]["code"], "INTERNAL_ERROR");
         assert!(store.is_poisoned());
+    }
+
+    #[test]
+    fn stale_turn_success_does_not_promote_reconnected_credentials() {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("gm-token-bind-{}", random_hex(8)));
+        let mut store = StateStore::open(&dir, None, OpenMode::CreateIfMissing).unwrap();
+        store.ensure_initialized().unwrap();
+        store.data.accounts.push(json!({
+            "id": "acct_reconn",
+            "enabled": true,
+            "refreshToken": "rt_new",
+            "terms": { "status": "unknown" }
+        }));
+        store.save().unwrap();
+        let accts = AccountManager::default();
+        // Stale turn using old refresh token must NOT mark new credentials accepted.
+        accts
+            .record_account_success_for_token(&mut store, "acct_reconn", Some("rt_old"))
+            .unwrap();
+        assert_eq!(store.data.accounts[0]["terms"]["status"], json!("unknown"));
+        // Matching refresh token promotes cleanly.
+        accts
+            .record_account_success_for_token(&mut store, "acct_reconn", Some("rt_new"))
+            .unwrap();
+        assert_eq!(store.data.accounts[0]["terms"]["status"], json!("accepted"));
+        assert_eq!(
+            store.data.accounts[0]["terms"]["source"],
+            json!("upstream_verified")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

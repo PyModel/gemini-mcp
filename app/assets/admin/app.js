@@ -193,7 +193,7 @@ function accountRoutingLabel(a) {
   if (a.routingAllowed === false) return 'Excluded by routing policy (not used for requests)';
   if (!a.enabled) return 'Disabled locally';
   if (accountNeedsSignIn(a)) return 'Unavailable until signed in';
-  if (accountTermsRequired(a)) return 'Paused (Gemini terms required)';
+  if (accountTermsRequired(a)) return 'Deprioritized (Gemini terms required; fallback only if no healthy account)';
   if (accountCoolingDown(a)) return 'Paused (cooldown)';
   if (accountRoutingEligible(a)) return 'Eligible for requests';
   if (accountAtCapacity(a)) return 'Busy (at per-account in-flight limit)';
@@ -479,9 +479,9 @@ function navigation() {
         el('span', { class: `nav-icon nav-icon-${route}` }, icon(route)),
         el('span', { class: 'nav-label' }, text),
         alert && el('span', { class: 'nav-alert-dot', 'aria-hidden': true }),
-        el('span', { class: 'nav-tooltip', 'aria-hidden': true }, text),
       ], {
         'data-route': route,
+        'data-rail-tip': text,
         'aria-current': S.route === route ? 'page' : null,
         'aria-label': alert ? `${text} (action required)` : text,
       });
@@ -570,10 +570,25 @@ function starPromptBanner() {
     ),
   );
 }
+function hideRailTooltip() {
+  const tip = $('rail-tooltip');
+  if (tip) tip.dataset.visible = 'false';
+}
+function showRailTooltip(target) {
+  const tip = $('rail-tooltip');
+  if (!tip || !S.sidebarCollapsed || !target?.dataset?.railTip) { hideRailTooltip(); return; }
+  const rect = target.getBoundingClientRect();
+  const railRect = target.closest('.topbar')?.getBoundingClientRect() || rect;
+  tip.textContent = target.dataset.railTip;
+  tip.style.insetInlineStart = `${Math.round(railRect.right + 12)}px`;
+  tip.style.insetBlockStart = `${Math.round(rect.top + rect.height / 2)}px`;
+  tip.dataset.visible = 'true';
+}
 function setSidebarCollapsed(collapsed) {
   const next = Boolean(collapsed);
   S.sidebarCollapsed = next;
   savePref('gemini_sidebar_collapsed', next ? '1' : '0');
+  hideRailTooltip();
   const shell = document.querySelector('.shell');
   if (shell) shell.dataset.sidebarCollapsed = next ? 'true' : 'false';
   const toggle = $('sidebar-toggle');
@@ -591,12 +606,17 @@ function render() {
   const topbar = el('aside', {
     class: 'topbar',
     'aria-label': 'Workspace sidebar',
+    onPointerOver: event => { const item = event.target.closest?.('[data-rail-tip]'); if (item) showRailTooltip(item); },
+    onPointerOut: event => { if (!event.relatedTarget || !event.currentTarget.contains(event.relatedTarget) || !event.relatedTarget.closest?.('[data-rail-tip]')) hideRailTooltip(); },
+    onFocusIn: event => { const item = event.target.closest?.('[data-rail-tip]'); if (item) showRailTooltip(item); },
+    onFocusOut: () => hideRailTooltip(),
+    onScroll: () => hideRailTooltip(),
   }, brand(), navigation(),
     el('div', { class: 'sidebar-bottom' },
       el('div', { class: 'sidebar-connection' }, el('div', { class: 'sidebar-connection-label' }, icon('lock'), 'Gateway endpoint'),
-        btn([el('span', { class: 'mono', title: base }, base), icon('copy'), el('span', { class: 'nav-tooltip', 'aria-hidden': true }, 'Copy gateway endpoint')], () => copy(base), { id: 'topbar-endpoint', class: 'endpoint-pill quiet', 'aria-label': 'Copy gateway base URL', title: `Copy ${base}` })),
+        btn([el('span', { class: 'mono', title: base }, base), icon('copy')], () => copy(base), { id: 'topbar-endpoint', class: 'endpoint-pill quiet', 'data-rail-tip': 'Copy gateway endpoint', 'aria-label': 'Copy gateway base URL', title: `Copy ${base}` })),
       el('div', { class: 'workspace-profile', title: 'Local workspace' }, el('span', { class: 'workspace-avatar', 'aria-hidden': true }, 'G'), el('div', { class: 'workspace-profile-copy' }, el('strong', {}, 'Local workspace'), el('span', {}, DEMO ? 'Preview environment' : 'Gateway operations')))));
-  const sidebarDock = el('div', { class: 'sidebar-dock' }, topbar);
+  const sidebarDock = el('div', { class: 'sidebar-dock' }, topbar, el('div', { id: 'rail-tooltip', class: 'nav-tooltip', 'aria-hidden': 'true', 'data-visible': 'false' }));
   const sidebarToggle = btn(icon('sidebar'), () => setSidebarCollapsed(!S.sidebarCollapsed), {
     id: 'sidebar-toggle',
     class: 'icon-button quiet sidebar-toggle',

@@ -35,7 +35,7 @@ use crate::gateway::streaming_format::{
     AbortTelemetryGuard, ChannelByteStream, SseSender, compute_unsent_suffix,
     next_chunk_or_disconnect, resolve_sse_keepalive_interval, safe_tool_raw_prefix_end,
 };
-use crate::gateway::telemetry::{RequestSample, now_iso};
+use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample, now_iso};
 use crate::openai::contract::ToolChoice;
 use crate::openai::stop_filter::StopSequenceFilter;
 use crate::openai::text_filter::StreamingTextFilter;
@@ -125,6 +125,11 @@ impl GatewayApp {
         let msg_id = format!("msg_{}", random_hex(12));
 
         if !compiled.normalized.stream {
+            let _model_flight = ModelInFlightGuard::enter(
+                Arc::clone(&self.telemetry),
+                compiled.normalized.model.id,
+                None,
+            );
             match execute_chat_turn(
                 &self.store,
                 &self.accounts,
@@ -145,16 +150,20 @@ impl GatewayApp {
                         for (from_id, to_id, reason) in &out.failover_events {
                             telem.record_failover(from_id, to_id, reason, &out.request_id);
                         }
-                        telem.record_request(RequestSample {
-                            id: out.request_id.clone(),
-                            at: now_iso(),
-                            path: "/v1/messages".into(),
-                            model: compiled.normalized.model.id.into(),
-                            account_id: Some(out.account_id),
-                            status: 200,
-                            duration_ms: ms,
-                            error_code: None,
-                        });
+                        telem.record_request_with_metrics(
+                            RequestSample {
+                                id: out.request_id.clone(),
+                                at: now_iso(),
+                                path: "/v1/messages".into(),
+                                model: compiled.normalized.model.id.into(),
+                                account_id: Some(out.account_id),
+                                status: 200,
+                                duration_ms: ms,
+                                error_code: None,
+                            },
+                            out.turn.output_bytes(),
+                            u64::try_from(out.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
+                        );
                     }
                     let payload = build_anthropic_message_json(
                         &msg_id,
@@ -183,16 +192,20 @@ impl GatewayApp {
                         for (from_id, to_id, reason) in &e.failover_events {
                             telem.record_failover(from_id, to_id, reason, &e.request_id);
                         }
-                        telem.record_request(RequestSample {
-                            id: e.request_id,
-                            at: now_iso(),
-                            path: "/v1/messages".into(),
-                            model: compiled.normalized.model.id.into(),
-                            account_id: None,
-                            status: e.fault.http_status(),
-                            duration_ms: ms,
-                            error_code: Some(e.fault.code.clone()),
-                        });
+                        telem.record_request_with_metrics(
+                            RequestSample {
+                                id: e.request_id,
+                                at: now_iso(),
+                                path: "/v1/messages".into(),
+                                model: compiled.normalized.model.id.into(),
+                                account_id: None,
+                                status: e.fault.http_status(),
+                                duration_ms: ms,
+                                error_code: Some(e.fault.code.clone()),
+                            },
+                            0,
+                            u64::try_from(e.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
+                        );
                     }
                     return Err(e.fault);
                 }
@@ -302,6 +315,11 @@ impl GatewayApp {
 
         tokio::spawn(async move {
             let _guard = active_guard;
+            let mut model_flight = ModelInFlightGuard::enter(
+                Arc::clone(&telemetry_mu),
+                compiled.normalized.model.id,
+                Some(account_id.clone()),
+            );
             let mut abort_telem = AbortTelemetryGuard {
                 telemetry_mu: Arc::clone(&telemetry_mu),
                 total_errors: Arc::clone(&total_errors),
@@ -382,8 +400,14 @@ impl GatewayApp {
                     } else {
                         keepalive_interval
                     };
-                    let Some(chunk_res) =
-                        next_chunk_or_disconnect(&mut h2_stream, Some(idle), &sse).await
+                    let Some(chunk_res) = next_chunk_or_disconnect(
+                        &mut h2_stream,
+                        Some(idle),
+                        &sse,
+                        keepalive_interval,
+                        ANTHROPIC_PING_FRAME,
+                    )
+                    .await
                     else {
                         return;
                     };
@@ -646,13 +670,17 @@ impl GatewayApp {
                         let can_retry = drift_retries < 2
                             && (emitted_text.is_empty()
                                 || reason == ToolDriftReason::BuiltinCodeExec);
-                        if can_retry && let Ok(budget) = remaining_budget(deadline) {
+                        if can_retry && remaining_budget(deadline).is_ok() {
                             if !sse
                                 .maybe_keepalive(keepalive_interval, ANTHROPIC_PING_FRAME)
                                 .await
                             {
                                 return;
                             }
+                            let Ok(budget) = remaining_budget(deadline) else {
+                                stream_err = Some(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504));
+                                break;
+                            };
                             let retry_prompt = if emitted_text.is_empty() {
                                 build_tool_drift_retry_prompt(&prep.base_user_text, nonce, reason)
                             } else {
@@ -746,6 +774,7 @@ impl GatewayApp {
                             candidate_idx = next.candidate_idx;
                             active_candidate = next.candidate;
                             account_id = active_candidate.id.clone();
+                            model_flight.set_account(account_id.clone());
                             abort_telem.account_id.clone_from(&account_id);
                             h2_stream = next.stream;
                             uploaded_media = next.uploaded_media;
@@ -794,7 +823,12 @@ impl GatewayApp {
                 }),
             };
             if result.is_ok() {
-                record_account_turn_success(&store_mu, &accounts_mu, &account_id);
+                record_account_turn_success(
+                    &store_mu,
+                    &accounts_mu,
+                    &account_id,
+                    &active_candidate.refresh_token,
+                );
             }
             if result.is_ok() && completed && !idle_completed && !final_text.is_empty() {
                 mark_account_model_verified(
@@ -806,19 +840,29 @@ impl GatewayApp {
                 );
             }
             abort_telem.recorded = true;
+            let out_bytes = result
+                .as_ref()
+                .map_or(0, crate::openai::response::TurnResult::output_bytes);
+            let total_retries =
+                u64::try_from(attempts.saturating_sub(1).saturating_add(drift_retries))
+                    .unwrap_or(u64::MAX);
             if let Ok(mut telem) = telemetry_mu.lock() {
-                telem.record_request(RequestSample {
-                    id: prep.request_id,
-                    at: now_iso(),
-                    path: "/v1/messages".into(),
-                    model: compiled.normalized.model.id.into(),
-                    account_id: Some(account_id),
-                    status: result
-                        .as_ref()
-                        .map_or_else(GatewayFault::http_status, |_| 200),
-                    duration_ms: ms,
-                    error_code: result.as_ref().err().map(|e| e.code.clone()),
-                });
+                telem.record_request_with_metrics(
+                    RequestSample {
+                        id: prep.request_id,
+                        at: now_iso(),
+                        path: "/v1/messages".into(),
+                        model: compiled.normalized.model.id.into(),
+                        account_id: Some(account_id),
+                        status: result
+                            .as_ref()
+                            .map_or_else(GatewayFault::http_status, |_| 200),
+                        duration_ms: ms,
+                        error_code: result.as_ref().err().map(|e| e.code.clone()),
+                    },
+                    out_bytes,
+                    total_retries,
+                );
             }
 
             let turn = match result {
