@@ -311,6 +311,38 @@ function initCliFilter() {
   });
 }
 
+// 9. Live GitHub star count (cached in sessionStorage, silent fallback)
+function formatStars(count) {
+  if (count >= 1000) return `${(count / 1000).toFixed(count >= 10000 ? 0 : 1)}k`;
+  return String(count);
+}
+
+async function initGithubStars() {
+  const el = $('gh-star-count');
+  if (!el) return;
+  const cacheKey = 'gemini-mcp-gh-stars';
+  try {
+    const cached = JSON.parse(sessionStorage.getItem(cacheKey) || 'null');
+    if (cached && typeof cached.count === 'number' && Date.now() - cached.at < 600000) {
+      el.textContent = formatStars(cached.count);
+      return;
+    }
+  } catch { /* ignore */ }
+  try {
+    const res = await fetch('https://api.github.com/repos/PyModel/gemini-mcp', {
+      headers: { Accept: 'application/vnd.github+json' },
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (typeof data?.stargazers_count === 'number') {
+      el.textContent = formatStars(data.stargazers_count);
+      try {
+        sessionStorage.setItem(cacheKey, JSON.stringify({ count: data.stargazers_count, at: Date.now() }));
+      } catch { /* ignore */ }
+    }
+  } catch { /* offline or rate-limited: keep default "Star" label */ }
+}
+
 initTheme();
 initScrollHeader();
 initMobileDrawer();
@@ -319,3 +351,4 @@ initTabs();
 initCopyButtons();
 initGallery();
 initCliFilter();
+void initGithubStars();
