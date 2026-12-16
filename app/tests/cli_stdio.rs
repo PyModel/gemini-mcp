@@ -1,0 +1,278 @@
+#![cfg(test)]
+//! Process tests for the `gemini-gateway mcp` stdio bridge: closed-stdout failures,
+//! ID-scoped cancellation, silent notifications and malformed gateway replies.
+
+use std::io::{self, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+
+use axum::{Json, Router, routing::post};
+use serde_json::Value;
+
+// Serialize child spawns in this test binary so macOS pipe()+FD_CLOEXEC cannot leak
+// a closed-stdout test's pipe read end into another parallel test's child process.
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+fn bridge(origin: &str) -> io::Result<Child> {
+    let _guard = SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Command::new(env!("CARGO_BIN_EXE_gemini-gateway"))
+        .arg("mcp")
+        .env_clear()
+        .env("GEMINI_GATEWAY_URL", origin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+}
+
+fn assert_closed_pipe_failure(mut child: Child, line: &str) -> io::Result<()> {
+    drop(child.stdout.take());
+    let input = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdin pipe"))?;
+    writeln!(&input, "{line}")?;
+    drop(input);
+    let output = child.wait_with_output()?;
+    assert_eq!(output.status.code(), Some(1));
+    let diagnostic: Value = serde_json::from_slice(&output.stderr)?;
+    assert_eq!(diagnostic["error"]["code"], "MCP_STDOUT_FAILED");
+    Ok(())
+}
+
+#[test]
+fn parse_error_on_closed_stdout_fails_the_bridge() -> io::Result<()> {
+    assert_closed_pipe_failure(bridge("http://127.0.0.1:1")?, "{")
+}
+
+async fn bridge_with_mock(
+    app: Router,
+) -> io::Result<(Child, tokio::task::JoinHandle<io::Result<()>>)> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    Ok((bridge(&origin)?, server))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_reply_on_closed_stdout_fails_the_bridge() {
+    let app = Router::new().route("/mcp", post(|| async { http::StatusCode::BAD_REQUEST }));
+    let (child, server) = bridge_with_mock(app).await.unwrap();
+    assert_closed_pipe_failure(child, r#"{"jsonrpc":"2.0","method":"ping","id":1}"#).unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_is_scoped_to_the_typed_id_and_notifications_are_silent() {
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::{Barrier, Semaphore};
+
+    let both_started = Arc::new(Barrier::new(3));
+    let started = both_started.clone();
+    let replies = Arc::new(Semaphore::new(0));
+    let app = Router::new().route(
+        "/mcp",
+        post(move |Json(request): Json<Value>| {
+            let started = started.clone();
+            let replies = replies.clone();
+            async move {
+                let id = &request["id"];
+                if id.is_null() {
+                    replies.add_permits(2);
+                    return (http::StatusCode::ACCEPTED, Json(Value::Null));
+                }
+                started.wait().await;
+                let _reply = tokio::time::timeout(Duration::from_secs(10), replies.acquire())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                (
+                    http::StatusCode::OK,
+                    Json(json!({"jsonrpc":"2.0","id":id,"result":{}})),
+                )
+            }
+        }),
+    );
+    let (mut child, server) = bridge_with_mock(app).await.unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for id in [json!(7), json!("7")] {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"method":"ping"})
+        )
+        .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(10), both_started.wait())
+        .await
+        .unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}})
+    )
+    .unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    drop(input);
+    let out = child.wait_with_output().unwrap();
+    server.abort();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert!(out.stdout.ends_with(b"\n"));
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply, json!({"jsonrpc":"2.0","id":"7","result":{}}));
+}
+
+#[test]
+fn version_on_closed_stdout_reports_a_cli_fault() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = Command::new(env!("CARGO_BIN_EXE_gemini-gateway"))
+        .arg("--version")
+        .env_clear()
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(diagnostic["error"]["code"], "CLI_STDOUT_FAILED");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_gateway_replies_fail_only_the_original_request() -> io::Result<()> {
+    use serde_json::json;
+    let app = Router::new().route(
+        "/mcp",
+        post(|Json(request): Json<Value>| async move {
+            let reply = match request["id"].as_u64() {
+                Some(1) => return (http::StatusCode::ACCEPTED, Json(Value::Null)),
+                Some(2) => json!({"jsonrpc":"2.0","id":"2","result":{}}),
+                Some(3) => {
+                    json!({"jsonrpc":"2.0","id":3,"result":{},"error":{"code":1,"message":"bad"}})
+                }
+                Some(4) => json!({"jsonrpc":"2.0","id":4,"error":{"code":"invalid"}}),
+                Some(5) => json!({"jsonrpc":"2.0","id":5,"result":{"protocolVersion":"unknown"}}),
+                Some(6) => {
+                    json!({"jsonrpc":"2.0","id":6,"error":{"code":-32601,"message":"Unknown"}})
+                }
+                _ => json!({"jsonrpc":"2.0","id":request["id"],"result":{}}),
+            };
+            (http::StatusCode::OK, Json(reply))
+        }),
+    );
+    let (mut child, server) = bridge_with_mock(app).await?;
+    let mut input = child.stdin.take().expect("bridge stdin");
+    for id in 1..=7 {
+        let method = if id == 5 { "initialize" } else { "ping" };
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"method":method})
+        )?;
+    }
+    drop(input);
+    let out = child.wait_with_output()?;
+    server.abort();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let mut replies = serde_json::Deserializer::from_slice(&out.stdout)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()?;
+    replies.sort_by_key(|v| v["id"].as_u64());
+    assert_eq!(replies.len(), 7, "{replies:?}");
+    for (index, reply) in replies.iter().enumerate() {
+        assert_eq!(reply["id"], index + 1);
+        match index + 1 {
+            6 => assert_eq!(reply["error"]["code"], -32601),
+            7 => assert_eq!(reply["result"], json!({})),
+            _ => assert_eq!(reply["error"]["code"], -32603),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_input_is_never_a_notification_or_a_lossy_request() -> io::Result<()> {
+    let mut child = bridge("http://127.0.0.1:1")?;
+    let mut input = child.stdin.take().expect("bridge stdin");
+    input.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":\"\xff\"}\n")?;
+    input.write_all(
+        br#"{"jsonrpc":"1.0","method":"notifications/cancelled"}
+{"jsonrpc":"2.0","method":"ping","id":false}
+"#,
+    )?;
+    drop(input);
+    let out = child.wait_with_output()?;
+    assert!(out.status.success());
+    let replies = serde_json::Deserializer::from_slice(&out.stdout)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(replies.len(), 3, "{replies:?}");
+    for (reply, code) in replies.iter().zip([-32700, -32600, -32600]) {
+        assert_eq!(reply.get("id"), Some(&Value::Null));
+        assert_eq!(reply["error"]["code"], code);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_in_flight_id_cannot_replace_the_original_request() -> io::Result<()> {
+    use serde_json::json;
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    let release = Arc::new(Notify::new());
+    let app = Router::new().route(
+        "/mcp",
+        post(move |Json(request): Json<Value>| {
+            let release = release.clone();
+            async move {
+                match request["method"].as_str() {
+                    Some("ping") => {
+                        tokio::time::timeout(std::time::Duration::from_secs(5), release.notified())
+                            .await
+                            .expect("initialized notification");
+                        Json(json!({"jsonrpc":"2.0","id":1,"result":{"first":true}}))
+                    }
+                    Some("notifications/initialized") => {
+                        release.notify_one();
+                        Json(Value::Null)
+                    }
+                    _ => Json(json!({"jsonrpc":"2.0","id":1,"result":{"first":false}})),
+                }
+            }
+        }),
+    );
+    let (mut child, server) = bridge_with_mock(app).await?;
+    child.stdin.take().expect("bridge stdin").write_all(
+        br#"{"jsonrpc":"2.0","id":1,"method":"ping"}
+{"jsonrpc":"2.0","id":1,"method":"tools/list"}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+"#,
+    )?;
+    let out = child.wait_with_output()?;
+    server.abort();
+    assert!(out.status.success());
+    let replies = serde_json::Deserializer::from_slice(&out.stdout)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert!(
+        replies
+            .iter()
+            .any(|v| v["id"] == 1 && v["result"]["first"] == true)
+    );
+    assert!(
+        replies
+            .iter()
+            .any(|v| v.get("id") == Some(&Value::Null) && v["error"]["code"] == -32600),
+        "{replies:?}"
+    );
+    Ok(())
+}
