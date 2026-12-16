@@ -23,7 +23,7 @@ brew install cargo-dist        # optional: preview/regenerate .github/workflows/
 - **Debug build**: `cargo build --workspace --locked`
 - **Release binary** (the Dockerfile's build): `cargo build --release --locked --bin gemini-gateway` (or `--profile dist` for stripped `cargo-dist` artifacts). Release and `dist` builds keep overflow checks on.
 - **Release workflow (`cargo-dist` + `release-please`)**: `.github/workflows/release-please.yml` (`release-please-config.json`, `.release-please-manifest.json`) opens Release PRs on pushes to `main` and creates draft GitHub Releases + tags on merge, minting a token from `pymodel-release-bot` (`vars.RELEASE_BOT_CLIENT_ID` + `secrets.RELEASE_BOT_PRIVATE_KEY`) so Release PRs trigger CI and release tags trigger `release.yml`. Edit `dist-workspace.toml` (`create-release = false`), then run `dist generate` and `dist plan`; never hand-edit `.github/workflows/release.yml`.
-- **Multi-platform CI**: `.github/workflows/ci.yml` runs `Workspace Gate & MSRV` on `ubuntu-24.04`, native `fmt`/`clippy`/`test` across `[ubuntu-24.04, macos-15, windows-latest]`, and the PowerShell 5.1 & 7 installer suite on `windows-latest`.
+- **Multi-platform CI**: `.github/workflows/ci.yml` runs `Workspace Gate & MSRV` on `ubuntu-26.04`, native `fmt`/`clippy`/`test` across `ubuntu-26.04`, `macos-26`, and `windows-2025`, and the PowerShell 5.1 & 7 installer suite on `windows-2025`.
 - **Run the gateway**: `cargo run --locked --bin gemini-gateway -- <subcommand>`. Run `help` for the list (`init`, `start`, `login`, `mcp`, `setup-clients`, `create-key` and more).
 
 `./scripts/check.sh` runs these checks in order. Each one must pass.
