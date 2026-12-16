@@ -113,7 +113,7 @@ button:disabled, input:disabled, select:disabled, textarea:disabled { opacity: .
 .icon-button { width: 44px; height: 44px; min-width: 44px; padding: 0; border-radius: 50%; }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 4px; }
 :focus:not(:focus-visible) { outline: none; }
-#page-title:focus { outline: none; }
+#page-title:focus, #main:focus, #account-drawer:focus { outline: none; }
 .text-size-probe { position: absolute; width: 1rem; height: 1rem; visibility: hidden; pointer-events: none; overflow: hidden; }
 .skip { position: fixed; z-index: 200; top: 12px; left: 16px; padding: 12px 20px; border-radius: 12px; background: var(--surface); transform: translateY(-180%); box-shadow: var(--shadow); }
 .skip:focus { transform: none; }
@@ -308,14 +308,15 @@ pre { margin: 0; padding: 18px; border: 1px solid var(--code-border); border-rad
   padding-inline: max(clamp(16px, 3vw, 44px), env(safe-area-inset-left)) max(clamp(16px, 3vw, 44px), env(safe-area-inset-right));
 }
 .workspace-top {
-  position: sticky; top: max(8px, env(safe-area-inset-top)); z-index: 30;
+  position: sticky; top: 0; z-index: 30;
+  padding-top: env(safe-area-inset-top);
   display: flex; justify-content: space-between; align-items: center; gap: 14px;
-  min-height: clamp(60px, 5.5vw, 76px); width: 100%; max-width: 1380px; margin: 0 auto;
+  min-height: clamp(60px, 5.5vw, 74px); width: 100%; max-width: 1380px; margin: 0 auto;
   isolation: isolate;
 }
 .workspace-top::before {
-  content: ''; position: absolute; z-index: -1; inset: 6px -14px;
-  border-radius: 18px; border: 1px solid transparent; background: transparent;
+  content: ''; position: absolute; z-index: -1; inset: 0 -18px 4px;
+  border-radius: 0 0 18px 18px; border: 1px solid transparent; border-top-width: 0; background: transparent;
   box-shadow: none; opacity: 0; pointer-events: none;
   transition: opacity 200ms ease, background-color 200ms ease, border-color 200ms ease, box-shadow 200ms ease;
 }
