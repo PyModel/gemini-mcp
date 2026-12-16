@@ -10,8 +10,9 @@ create-release = false
 packages = ["gemini-gateway"]
 installers = ["shell", "powershell", "homebrew"]
 # Formula/gemini-gateway.rb is published automatically to PyModel/homebrew-tap
-# on release: published by .github/workflows/homebrew-tap.yml via
-# pymodel-release-bot (preserving custom caveats and test block).
+# via .github/workflows/homebrew-tap.yml (workflow_run on Release completion,
+# release: published, and workflow_dispatch) using pymodel-release-bot,
+# preserving custom caveats and test block.
 targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
