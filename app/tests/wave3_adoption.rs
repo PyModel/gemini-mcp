@@ -497,6 +497,7 @@ fn g10_g12_g16_g18_client_setup_launch_daemon_env_and_chat_attachments() {
     .unwrap();
     assert_eq!(read_pid_record(&data_dir).unwrap().unwrap().pid, 99999);
     let env_p = write_gateway_env_file(&data_dir, "http://127.0.0.1:47821", 47821).unwrap();
+    assert!(env_p.is_file());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
