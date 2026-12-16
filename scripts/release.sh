@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Sequential 0.Y.0 release helper: 0.1.0 -> 0.2.0 -> 0.3.0 -> 0.4.0 ...
-# Validates exact sequential progression, restores mutated files on any failure (`A-008`, `A-045`),
-# and never pushes commits or tags automatically.
+# SemVer release helper (manual fallback to Release Please).
+# Validates exact next patch/minor/major progression, restores mutated files on any failure
+# (`A-008`, `A-045`), and never pushes commits or tags automatically.
 
 usage() {
   cat <<'EOF'
-Usage: scripts/release.sh [--dry-run] [--next | --version 0.Y.0]
+Usage: scripts/release.sh [--dry-run] [--next | --version X.Y.Z]
 
-Bumps all workspace crates (app, openai-usage-rs, prompt-tool-schema-rs) and README
-version labels in strict sequential 0.Y.0 steps (0.1.0 -> 0.2.0 -> 0.3.0 -> 0.4.0 ...),
-syncs Cargo.lock, runs scripts/check.sh, and creates a local release commit + v0.Y.0 tag.
+Bumps all workspace crates (app, openai-usage-rs, prompt-tool-schema-rs),
+.release-please-manifest.json, and README version labels in SemVer steps,
+syncs Cargo.lock, runs scripts/check.sh, and creates a local release commit + vX.Y.Z tag.
 
 Options:
-  --next             Bump minor version by +1 (default: 0.1.0 -> 0.2.0 -> 0.3.0 ...)
-  --version 0.Y.0    Explicit next sequential version (must equal 0.(current_minor+1).0)
+  --next             Bump minor version by +1 (default: X.Y.Z -> X.(Y+1).0)
+  --version X.Y.Z    Explicit next SemVer (next patch, minor, or major)
   --dry-run          Print planned version and files without mutating git or disk
   -h, --help         Show this help
 EOF
@@ -63,22 +63,25 @@ if [[ -d "${HOME}/.cargo/bin" ]]; then
 fi
 
 CURRENT="$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' app/Cargo.toml | head -n1)"
-if [[ ! "$CURRENT" =~ ^0\.([0-9]+)\.0$ ]]; then
-  echo "error: expected app/Cargo.toml version in 0.Y.0 format, found '${CURRENT}'" >&2
+if [[ ! "$CURRENT" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+  echo "error: expected app/Cargo.toml version in X.Y.Z SemVer format, found '${CURRENT}'" >&2
   exit 1
 fi
-CUR_MINOR="${BASH_REMATCH[1]}"
-NEXT_MINOR=$((CUR_MINOR + 1))
-EXPECTED_NEXT="0.${NEXT_MINOR}.0"
+CUR_MAJOR="${BASH_REMATCH[1]}"
+CUR_MINOR="${BASH_REMATCH[2]}"
+CUR_PATCH="${BASH_REMATCH[3]}"
+NEXT_PATCH="${CUR_MAJOR}.${CUR_MINOR}.$((CUR_PATCH + 1))"
+NEXT_MINOR="${CUR_MAJOR}.$((CUR_MINOR + 1)).0"
+NEXT_MAJOR="$((CUR_MAJOR + 1)).0.0"
 
 if [[ -n "$EXPLICIT_VERSION" ]]; then
-  if [[ "$EXPLICIT_VERSION" != "$EXPECTED_NEXT" ]]; then
-    echo "error: release version must advance sequentially (${CURRENT} -> ${EXPECTED_NEXT}), got '${EXPLICIT_VERSION}'" >&2
+  if [[ "$EXPLICIT_VERSION" != "$NEXT_PATCH" && "$EXPLICIT_VERSION" != "$NEXT_MINOR" && "$EXPLICIT_VERSION" != "$NEXT_MAJOR" ]]; then
+    echo "error: release version must advance to ${NEXT_PATCH}, ${NEXT_MINOR}, or ${NEXT_MAJOR}, got '${EXPLICIT_VERSION}'" >&2
     exit 2
   fi
   TARGET="$EXPLICIT_VERSION"
 else
-  TARGET="$EXPECTED_NEXT"
+  TARGET="$NEXT_MINOR"
 fi
 
 if git rev-parse "refs/tags/v${TARGET}" >/dev/null 2>&1; then
@@ -88,7 +91,7 @@ fi
 
 echo "Release progression: ${CURRENT} -> ${TARGET} (tag: v${TARGET})"
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "[dry-run] Would update: app/Cargo.toml, openai-usage-rs/Cargo.toml, prompt-tool-schema-rs/Cargo.toml, README.md, Cargo.lock"
+  echo "[dry-run] Would update: app/Cargo.toml, openai-usage-rs/Cargo.toml, prompt-tool-schema-rs/Cargo.toml, .release-please-manifest.json, README.md, Cargo.lock"
   echo "[dry-run] Would run: cargo check --workspace --quiet && ./scripts/check.sh"
   echo "[dry-run] Would commit: release: v${TARGET} and tag v${TARGET} (no push)"
   exit 0
@@ -99,7 +102,7 @@ if [[ -n "$(git status --porcelain)" ]]; then
   exit 1
 fi
 
-RELEASE_FILES=(app/Cargo.toml openai-usage-rs/Cargo.toml prompt-tool-schema-rs/Cargo.toml Cargo.lock README.md)
+RELEASE_FILES=(app/Cargo.toml openai-usage-rs/Cargo.toml prompt-tool-schema-rs/Cargo.toml .release-please-manifest.json Cargo.lock README.md)
 COMMITTED=0
 cleanup_on_error() {
   if [[ "$COMMITTED" -eq 0 ]]; then
@@ -135,6 +138,14 @@ rtxt, c3 = re.subn(
 if c1 != 1 or c2 != 1 or c3 != 1:
     raise SystemExit(f"failed to update all README version references ({c1}, {c2}, {c3})")
 readme.write_text(rtxt)
+
+manifest = Path(".release-please-manifest.json")
+if manifest.is_file():
+    mtxt = manifest.read_text()
+    mtxt, mc = re.subn(r'("\."\s*:\s*")[0-9]+\.[0-9]+\.[0-9]+(")', rf'\g<1>{target}\g<2>', mtxt, count=1)
+    if mc != 1:
+        raise SystemExit("failed to update .release-please-manifest.json")
+    manifest.write_text(mtxt)
 PYEOF
 
 cargo check --workspace --quiet
@@ -145,4 +156,10 @@ git commit -m "release: v${TARGET}"
 COMMITTED=1
 git tag -a "v${TARGET}" -m "Gemini-mcp v${TARGET}"
 
-echo "Created local release commit and tag v${TARGET}. Review and push explicitly when ready."
+RELEASE_SHA="$(git rev-parse HEAD)"
+echo "Created local release commit (${RELEASE_SHA}) and tag v${TARGET}."
+echo "To publish manually with dist-workspace.toml (create-release = false):"
+echo "  1. Push the release commit first: git push origin main"
+echo "  2. Create the draft release targeting that commit:"
+echo "     gh release create \"v${TARGET}\" --draft --target \"${RELEASE_SHA}\" --title \"Gemini-mcp v${TARGET}\" --generate-notes"
+echo "  3. Push the tag to trigger cargo-dist: git push origin \"v${TARGET}\""

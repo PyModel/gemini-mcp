@@ -6,6 +6,7 @@ members = ["cargo:."]
 cargo-dist-version = "0.34.0"
 ci = "github"
 hosting = "github"
+create-release = false
 packages = ["gemini-gateway"]
 installers = ["shell", "powershell", "homebrew"]
 # To publish the generated Homebrew formula automatically on tag releases,
