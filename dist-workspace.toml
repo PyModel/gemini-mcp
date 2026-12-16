@@ -27,7 +27,7 @@ install-path = "~/.local/bin"
 install-updater = false
 cache-builds = true
 github-attestations = true
-pr-run-mode = "upload"
+pr-run-mode = "plan"
 precise-builds = true
 include = [".env.example"]
 
