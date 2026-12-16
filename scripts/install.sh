@@ -398,5 +398,10 @@ esac
 echo ""
 echo "Next steps:"
 echo "  1. Configure GATEWAY_OAUTH_CLIENT_ID and GATEWAY_OAUTH_CLIENT_SECRET in a 0600 .env file (or run \`gemini-gateway import-profile\`)."
-echo "  2. Run \`gemini-gateway init && gemini-gateway start --daemon\`."
+if [ -n "${WSL_DISTRO_NAME:-}" ]; then
+  echo "  2. In WSL, run \`gemini-gateway init\`, then \`gemini-gateway start\`. Leave that window open."
+  echo "     In Windows PowerShell, run \`Invoke-RestMethod http://127.0.0.1:47821/health\`."
+else
+  echo "  2. Run \`gemini-gateway init && gemini-gateway start --daemon\`."
+fi
 echo "  3. Open http://127.0.0.1:47821/admin/ to connect Google accounts and create API keys."

@@ -603,6 +603,33 @@ async fn daemon_start_is_idempotent_preserves_log_and_fails_fast_on_early_exit()
     assert_eq!(first_json["started"], json!(true));
     assert_eq!(first_json["alreadyRunning"], json!(false));
     let first_pid = first_json["pid"].as_u64().unwrap();
+    // A different state directory can retain both PID files across a VM restart.
+    let stale = tmp.path().join("stale");
+    let record = read_pid_record(&data_dir).unwrap().unwrap();
+    write_pid_record(&stale, &record).unwrap();
+    fs::copy(data_dir.join("runtime.lock"), stale.join("runtime.lock")).unwrap();
+    let stale_stop = Command::new(bin)
+        .arg("stop")
+        .env("GATEWAY_DATA_DIR", &stale)
+        .output()
+        .unwrap();
+    let stopped: Value = serde_json::from_slice(&stale_stop.stdout).unwrap();
+    assert_eq!(stopped["reason"], "STALE_PID_REMOVED");
+    assert!(read_pid_record(&stale).unwrap().is_none());
+
+    #[cfg(unix)]
+    {
+        let group = Command::new("ps")
+            .args(["-o", "pgid=", "-p", &first_pid.to_string()])
+            .output()
+            .unwrap();
+        assert!(group.status.success());
+        assert_eq!(
+            String::from_utf8(group.stdout).unwrap().trim(),
+            first_pid.to_string(),
+            "a launcher process-group hangup must not reach the daemon"
+        );
+    }
     let first_url = first_json["url"].as_str().unwrap().to_string();
     let log_path = data_dir.join("gateway.log");
     let log_before = fs::read_to_string(&log_path).unwrap();
@@ -671,4 +698,33 @@ async fn daemon_start_is_idempotent_preserves_log_and_fails_fast_on_early_exit()
     );
     let err_json: Value = serde_json::from_slice(&failed.stderr).unwrap();
     assert_eq!(err_json["error"]["code"], json!("DAEMON_START_FAILED"));
+}
+
+#[test]
+fn stale_daemon_pid_reused_by_another_process_does_not_block_start() {
+    use std::process::Command;
+
+    let tmp = TempDir::new("daemon-stale");
+    let data_dir = tmp.path().join("data");
+    let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = blocker.local_addr().unwrap().port();
+    let stale = DaemonPidRecord {
+        pid: std::process::id(),
+        host: "127.0.0.1".into(),
+        port,
+        url: format!("http://127.0.0.1:{port}"),
+        log_file: data_dir.join("gateway.log").display().to_string(),
+    };
+    write_pid_record(&data_dir, &stale).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_gemini-gateway"))
+        .args(["start", "--daemon"])
+        .env("GEMINI_GATEWAY_API_KEY", "test-only-loopback")
+        .env("GATEWAY_DATA_DIR", &data_dir)
+        .env("PORT", port.to_string())
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let error: Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "DAEMON_START_FAILED");
+    assert!(read_pid_record(&data_dir).unwrap().is_none());
 }

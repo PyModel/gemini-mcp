@@ -47,7 +47,8 @@ Every connected account is exposed locally over **OpenAI** (`/v1/chat/completion
 2. Configure    Set GATEWAY_OAUTH_CLIENT_ID & GATEWAY_OAUTH_CLIENT_SECRET in a 0600 .env file
                 (or pipe a profile JSON into `gemini-gateway import-profile`)
                     │
-3. Start        gemini-gateway init && gemini-gateway start --daemon
+3. Start        gemini-gateway init
+                gemini-gateway start  (leave this window open)
                     │
 4. Sign in      Open http://127.0.0.1:47821/admin/ → click "+ Add account"
                     │
@@ -131,9 +132,11 @@ brew install gemini-gateway
 
 ### Windows
 
+For Windows without WSL or Docker, see [Native Windows x64](#native-windows-x64). The v0.1.0 release has no Windows binary.
+
 ```powershell
 # Works in Windows PowerShell 5.1 and PowerShell 7+.
-# Auto-selects a glibc WSL2 distro (skipping docker-desktop) or prepares Docker Compose.
+# Auto-selects a user glibc WSL2 distro (skipping docker-desktop and nod-<12 hex digits>) or prepares Docker Compose.
 # Downloads and SHA-256 verifies on Windows, so WSL does not need curl.
 irm https://pymodel.github.io/gemini-mcp/install.ps1 | iex
 ```
@@ -144,7 +147,9 @@ To pass options with the one-liner, use a scriptblock or environment variables (
 & ([scriptblock]::Create((irm https://pymodel.github.io/gemini-mcp/install.ps1))) -Mode wsl -Distro Ubuntu
 ```
 
-WSL2 gives you POSIX `0700`/`0600` secret permissions, `flock` state locking, Unix daemon signals, and automatic `localhost:47821` and `localhost:18765` forwarding to your Windows browser. Starting with `v0.2.0`, `cargo-dist` also publishes native Windows (`x86_64-pc-windows-msvc`) archives and a PowerShell installer (`gemini-gateway-installer.ps1`) on GitHub Releases.
+For the first WSL2 start, follow the printed commands. Run `start` in the foreground and leave that window open.
+Check `Invoke-RestMethod http://127.0.0.1:47821/health` from another Windows PowerShell window before opening the Admin UI.
+A successful daemon start confirms that the gateway answered inside Linux at that time. A WSL shutdown stops the gateway.
 
 ### Verify Release Downloads
 
@@ -166,6 +171,22 @@ gh attestation verify gemini-gateway-v0.1.0-*.tar.gz --repo PyModel/gemini-mcp
 - **Default gateway address:** `http://127.0.0.1:47821`
 - **OAuth loopback callback port:** `127.0.0.1:18765`
 - **Private state directory:** `~/.gemini-mcp` (`0700` dir, `0600` `state.json`; override with `GATEWAY_DATA_DIR`)
+
+### Native Windows x64
+
+Install Git and Rust with the MSVC toolchain. Select **Desktop development with C++** in Visual Studio Build Tools, including the Windows SDK.
+Run each command separately in Windows PowerShell 5.1 or PowerShell 7. Stop if any command fails.
+
+```powershell
+git clone https://github.com/PyModel/gemini-mcp.git
+Set-Location gemini-mcp
+cargo build --release --locked --bin gemini-gateway
+.\target\release\gemini-gateway.exe init
+.\target\release\gemini-gateway.exe start
+```
+
+Keep that window open. Run `Invoke-RestMethod http://127.0.0.1:47821/health` in another PowerShell window.
+When the status is `ok`, open <http://127.0.0.1:47821/admin/>. Configure the OAuth profile before signing in.
 
 ### macOS & Linux
 

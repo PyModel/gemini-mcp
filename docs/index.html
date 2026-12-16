@@ -223,7 +223,7 @@ wsl -d Ubuntu -e sh -c "if command -v curl >/dev/null; then curl -fsSL https://p
             </div>
             <div class="notice">
               <strong>WSL2, Docker, or native Windows?</strong>
-              <span>WSL2 gives you strict POSIX <code>0700</code>/<code>0600</code> secret modes, <code>flock</code> state locking, and Unix daemon signals, forwarding <code>localhost:47821</code> and <code>localhost:18765</code> directly to your Windows browser. The PowerShell helper skips internal container VM distros such as <code>docker-desktop</code>, verifies release SHA-256 checksums on Windows, and installs into your glibc WSL2 distro (or prepares Docker Compose). Starting with <code>v0.2.0</code>, <code>cargo-dist</code> also publishes native Windows (<code>x86_64-pc-windows-msvc</code>) builds and <code>gemini-gateway-installer.ps1</code> on GitHub Releases.</span>
+              <span>The PowerShell helper uses a user WSL2 distribution or Docker Compose. For WSL2, run <code>gemini-gateway start</code> in the foreground. Keep the window open and check <code>Invoke-RestMethod http://127.0.0.1:47821/health</code> from another PowerShell window. For native Windows without WSL, use the Source tab. The v0.1.0 release has no Windows binary.</span>
             </div>
           </div>
 
@@ -231,12 +231,16 @@ wsl -d Ubuntu -e sh -c "if command -v curl >/dev/null; then curl -fsSL https://p
             <div class="code-box">
               <div class="code-head">
                 <span>Compile from source (Rust 1.89+, pinned toolchain 1.100.1)</span>
-                <button class="copy-btn" type="button" data-copy="git clone https://github.com/PyModel/gemini-mcp.git && cd gemini-mcp && cargo build --release --locked --bin gemini-gateway">Copy</button>
+                <button class="copy-btn" type="button" data-copy="git clone https://github.com/PyModel/gemini-mcp.git&#10;cd gemini-mcp&#10;cargo build --release --locked --bin gemini-gateway&#10;./target/release/gemini-gateway --version">Copy</button>
               </div>
               <pre><code>git clone https://github.com/PyModel/gemini-mcp.git
 cd gemini-mcp
 cargo build --release --locked --bin gemini-gateway
 ./target/release/gemini-gateway --version</code></pre>
+            </div>
+            <div class="notice">
+              <strong>Native Windows x64</strong>
+              <span>Install Git, Rust with the MSVC toolchain, and Visual Studio Build Tools with Desktop development with C++. Run each command separately in PowerShell 5.1. After the build, run <code>.\target\release\gemini-gateway.exe init</code>, then <code>.\target\release\gemini-gateway.exe start</code>. Keep that window open.</span>
             </div>
           </div>
 
@@ -268,7 +272,7 @@ gh attestation verify gemini-gateway-*.tar.gz --repo PyModel/gemini-mcp</code></
           <div class="step-card">
             <span class="step-num">2</span>
             <h3>Initialize &amp; Start</h3>
-            <p>Run <code>gemini-gateway init</code> to create <code>~/.gemini-mcp</code> (<code>0700</code>), then launch with <code>gemini-gateway start --daemon</code>.</p>
+            <p>Run <code>gemini-gateway init</code> to create <code>~/.gemini-mcp</code> (<code>0700</code>), then run <code>gemini-gateway start</code>. Keep the window open during setup.</p>
           </div>
           <div class="step-card">
             <span class="step-num">3</span>
