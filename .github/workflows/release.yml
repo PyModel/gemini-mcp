@@ -1,0 +1,272 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Release Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify tag matches workspace crate versions
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          expected = tag.removeprefix("v")
+          for rel in ("app/Cargo.toml", "openai-usage-rs/Cargo.toml", "prompt-tool-schema-rs/Cargo.toml"):
+              text = Path(rel).read_text(encoding="utf-8")
+              m = re.search(r'^version\s*=\s*"([^"]+)"$', text, re.M)
+              if not m or m.group(1) != expected:
+                  found = m.group(1) if m else "<missing>"
+                  raise SystemExit(f"Tag {tag} does not match {rel} version {found}")
+          print(f"Verified workspace version matches tag {tag}")
+          PY
+
+      - name: Ensure pinned Rust toolchain
+        run: rustc --version && cargo --version
+
+      - name: Install minimum supported Rust versions
+        run: rustup toolchain install 1.88.0 1.89.0 --profile minimal
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-release-verify
+
+      - name: Install prebuilt cargo-deny
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: Run canonical workspace gate
+        run: ./scripts/check.sh
+
+  build-linux:
+    name: Build Linux (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure pinned Rust toolchain
+        run: rustc --version && cargo --version
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-release-${{ matrix.target }}
+
+      - name: Build release binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo build --release --locked --target "$TARGET" --bin gemini-gateway
+          "target/$TARGET/release/gemini-gateway" --version
+
+      - name: Package release archive
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist
+          PKG="gemini-gateway-${RELEASE_TAG}-${TARGET}"
+          mkdir -p "stage/${PKG}"
+          install -m 0755 "target/${TARGET}/release/gemini-gateway" "stage/${PKG}/gemini-gateway"
+          cp README.md LICENSE CHANGELOG.md .env.example "stage/${PKG}/"
+          tar -czf "dist/${PKG}.tar.gz" -C stage "${PKG}"
+          ls -lh "dist/${PKG}.tar.gz"
+
+      - name: Upload Linux archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  build-macos:
+    name: Build macOS (arm64, x86_64 & universal)
+    needs: verify
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure pinned Rust toolchain and Apple targets
+        run: |
+          rustc --version && cargo --version
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-release-macos
+
+      - name: Build Apple Silicon, Intel, and combined Universal binaries
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin --bin gemini-gateway
+          cargo build --release --locked --target x86_64-apple-darwin --bin gemini-gateway
+
+          target/aarch64-apple-darwin/release/gemini-gateway --version
+
+          mkdir -p dist stage/universal
+          lipo -create \
+            target/aarch64-apple-darwin/release/gemini-gateway \
+            target/x86_64-apple-darwin/release/gemini-gateway \
+            -output stage/universal/gemini-gateway
+          chmod 0755 stage/universal/gemini-gateway
+          lipo -info stage/universal/gemini-gateway
+          stage/universal/gemini-gateway --version
+
+          package_target() {
+            local target="$1"
+            local bin="$2"
+            local pkg="gemini-gateway-${RELEASE_TAG}-${target}"
+            mkdir -p "stage/${pkg}"
+            install -m 0755 "$bin" "stage/${pkg}/gemini-gateway"
+            cp README.md LICENSE CHANGELOG.md .env.example "stage/${pkg}/"
+            tar -czf "dist/${pkg}.tar.gz" -C stage "${pkg}"
+          }
+
+          package_target aarch64-apple-darwin target/aarch64-apple-darwin/release/gemini-gateway
+          package_target x86_64-apple-darwin target/x86_64-apple-darwin/release/gemini-gateway
+          package_target universal-apple-darwin stage/universal/gemini-gateway
+          ls -lh dist/
+
+      - name: Upload macOS archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-macos
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  publish:
+    name: Attest & Publish GitHub Release
+    needs: [build-linux, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download release archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Generate and verify SHA-256 checksums
+        run: |
+          cd dist
+          LC_ALL=C sha256sum gemini-gateway-*.tar.gz > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*"
+
+      - name: Prepare release notes from CHANGELOG.md
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os, re, textwrap
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          repo = os.environ["REPO"]
+          version = tag.removeprefix("v")
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"(?ms)^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", changelog)
+          section = m.group(1).strip() if m else f"Release `{tag}`."
+
+          verification = textwrap.dedent(f"""
+          ### Prebuilt Binaries & Verification
+
+          Each archive contains the standalone pure-Rust `gemini-gateway` binary (with embedded Operations Console and `rustls` + `ring` TLS, zero Node.js, zero OpenSSL), plus `README.md`, `LICENSE`, `CHANGELOG.md`, and `.env.example`.
+
+          | Platform | Archive |
+          |---|---|
+          | macOS Universal (Apple Silicon + Intel) | `gemini-gateway-{tag}-universal-apple-darwin.tar.gz` |
+          | macOS Apple Silicon (arm64) | `gemini-gateway-{tag}-aarch64-apple-darwin.tar.gz` |
+          | macOS Intel (x86_64) | `gemini-gateway-{tag}-x86_64-apple-darwin.tar.gz` |
+          | Linux x86_64 (glibc) | `gemini-gateway-{tag}-x86_64-unknown-linux-gnu.tar.gz` |
+          | Linux ARM64 (glibc) | `gemini-gateway-{tag}-aarch64-unknown-linux-gnu.tar.gz` |
+
+          Verify checksums and GitHub SLSA build provenance after downloading:
+
+          ```bash
+          sha256sum -c SHA256SUMS.txt --ignore-missing
+          gh attestation verify gemini-gateway-{tag}-*.tar.gz --repo {repo}
+          ```
+          """).strip()
+
+          Path("release-notes.md").write_text(f"{section}\n\n{verification}\n", encoding="utf-8")
+          PY
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          name: "Gemini-mcp ${{ github.ref_name }}"
+          body_path: release-notes.md
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}
