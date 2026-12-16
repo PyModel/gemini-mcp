@@ -823,6 +823,9 @@ async fn login_pending_recovery_replace_and_cancel_regressions() {
     assert!(js_text.contains("NATIVE_TERMS_REQUIRED:"));
     assert!(js_text.contains("CLIENT_DISCONNECTED:"));
     assert!(js_text.contains("termsEvidence"));
+    assert!(js_text.contains("function setSidebarCollapsed("));
+    assert!(js_text.contains("gemini_sidebar_collapsed"));
+    assert!(js_text.contains("nav-tooltip"));
 
     let css_resp = gw
         .handle_with_remote(
@@ -846,4 +849,6 @@ async fn login_pending_recovery_replace_and_cancel_regressions() {
     assert!(css_text.contains(".terms-page-banner"));
     assert!(css_text.contains(".account-terms-strip"));
     assert!(css_text.contains(".daily-account.is-terms-required"));
+    assert!(css_text.contains("[data-sidebar-collapsed='true']"));
+    assert!(css_text.contains(".nav-tooltip"));
 }

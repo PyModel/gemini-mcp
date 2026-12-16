@@ -25,7 +25,8 @@ const S = {
   settingsBusy: false, settingsError: '', settingsSaved: false, loginError: '', setupClientsBusy: false,
   configCopied: false, lastInspectedRequestId: '', accountNotice: '', loginAcceptTerms: false,
   enterRoute: true, pendingRouteFocus: false, deepLink: {}, diagnosticsOpen: false, capabilitiesOpen: false, folds: {}, accountCategory: '',
-  accountQuickFilter: '', selectedAccountId: '', pendingAccountLookup: '', preset: 'opencode', drawerReturnFocus: null, sidebarOpen: false,
+  accountQuickFilter: '', selectedAccountId: '', pendingAccountLookup: '', preset: 'opencode', drawerReturnFocus: null,
+  sidebarCollapsed: pref('gemini_sidebar_collapsed') === '1',
   starPromptDismissed: pref('gemini_star_prompt_dismissed') === '1',
 };
 const GITHUB_REPO_URL = '';
@@ -338,7 +339,7 @@ function expireSession() {
   modelTests.clear(); revealedKeys.clear();
   quotaRefreshErrors.clear(); subscriptionRefreshErrors.clear(); accountDisclosures.clear();
   S.epoch++; S.routeEpoch++; S.authenticated = false; S.csrf = ''; S.overview = null; S.accounts = null; S.keys = null; S.settings = null; S.draft = null; S.diagnostics = null; S.configCopied = false; S.lastInspectedRequestId = ''; S.folds = {}; S.deepLink = {}; S.accountNotice = '';
-  S.accountQuery = ''; S.accountStatus = ''; S.accountAttention = false; S.accountCategory = ''; S.accountQuickFilter = ''; S.selectedAccountId = ''; S.pendingAccountLookup = ''; S.sidebarOpen = false; closeAccountDrawer(false);
+  S.accountQuery = ''; S.accountStatus = ''; S.accountAttention = false; S.accountCategory = ''; S.accountQuickFilter = ''; S.selectedAccountId = ''; S.pendingAccountLookup = ''; closeAccountDrawer(false);
   S.loginAcceptTerms = false;
   S.lastLoaded = null; S.error = ''; S.settingsError = ''; S.settingsSaved = false; S.diagnosticsError = ''; S.testError = '';
   S.prompt = ''; S.output = ''; S.testResult = null; S.loginError = 'Your session has expired. Sign in again.';
@@ -468,9 +469,23 @@ function fold(id, title, content, initiallyOpen = false, attrs = {}) {
   return el('details', { id, ...attrs, open, onToggle: event => { if (event.currentTarget.isConnected) S.folds[id] = event.currentTarget.open; } }, el('summary', { id: `${id}-toggle`, onClick: event => { S.folds[id] = !event.currentTarget.parentElement.open; } }, title), content);
 }
 function navigation() {
+  const accounts = S.accounts || S.overview?.accounts || [];
+  const hasAccountAlert = accounts.some(a => accountTermsRequired(a) || accountNeedsSignIn(a));
   const group = (label, routes) => el('div', { class: 'nav-group' }, el('span', { class: 'nav-group-label' }, label),
-    routes.map(route => link(route, [el('span', { class: `nav-icon nav-icon-${route}` }, icon(route)), el('span', {}, ({ requests: 'Requests', sessions: 'Sessions' })[route] || t(route))],
-      { 'data-route': route, 'aria-current': S.route === route ? 'page' : null })));
+    routes.map(route => {
+      const text = ({ requests: 'Requests', sessions: 'Sessions' })[route] || t(route);
+      const alert = route === 'accounts' && hasAccountAlert;
+      return link(route, [
+        el('span', { class: `nav-icon nav-icon-${route}` }, icon(route)),
+        el('span', { class: 'nav-label' }, text),
+        alert && el('span', { class: 'nav-alert-dot', 'aria-hidden': true }),
+        el('span', { class: 'nav-tooltip', 'aria-hidden': true }, text),
+      ], {
+        'data-route': route,
+        'aria-current': S.route === route ? 'page' : null,
+        'aria-label': alert ? `${text} (action required)` : text,
+      });
+    }));
   return el('nav', { class: 'daily-nav', 'aria-label': 'Main navigation' }, group('Workspace', ['accounts', 'overview', 'requests', 'sessions']), group('Tools', ['keys', 'models', 'playground', 'settings']));
 }
 function openMoreNavigation() {
@@ -555,13 +570,18 @@ function starPromptBanner() {
     ),
   );
 }
-function setSidebarOpen(open) {
-  const next = Boolean(open);
-  S.sidebarOpen = next;
+function setSidebarCollapsed(collapsed) {
+  const next = Boolean(collapsed);
+  S.sidebarCollapsed = next;
+  savePref('gemini_sidebar_collapsed', next ? '1' : '0');
   const shell = document.querySelector('.shell');
-  if (shell) shell.dataset.sidebarOpen = next ? 'true' : 'false';
+  if (shell) shell.dataset.sidebarCollapsed = next ? 'true' : 'false';
   const toggle = $('sidebar-toggle');
-  if (toggle) toggle.setAttribute('aria-expanded', String(next));
+  if (toggle) {
+    toggle.setAttribute('aria-expanded', String(!next));
+    toggle.setAttribute('aria-label', next ? 'Expand navigation sidebar' : 'Collapse navigation sidebar to icons');
+    toggle.setAttribute('title', next ? 'Expand sidebar' : 'Collapse sidebar to icons');
+  }
 }
 function render() {
   const savedFocus = captureFocus(); applyPreferences();
@@ -571,21 +591,18 @@ function render() {
   const topbar = el('aside', {
     class: 'topbar',
     'aria-label': 'Workspace sidebar',
-    onMouseLeave: () => { if (S.sidebarOpen) setSidebarOpen(false); },
   }, brand(), navigation(),
     el('div', { class: 'sidebar-bottom' },
       el('div', { class: 'sidebar-connection' }, el('div', { class: 'sidebar-connection-label' }, icon('lock'), 'Gateway endpoint'),
-        btn([el('span', { class: 'mono', title: base }, base), icon('copy')], () => copy(base), { id: 'topbar-endpoint', class: 'endpoint-pill quiet', 'aria-label': 'Copy gateway base URL', title: `Copy ${base}` })),
-      el('div', { class: 'workspace-profile' }, el('span', { class: 'workspace-avatar', 'aria-hidden': true }, 'G'), el('div', {}, el('strong', {}, 'Local workspace'), el('span', {}, DEMO ? 'Preview environment' : 'Gateway operations')))));
-  const sidebarDock = el('div', { class: 'sidebar-dock' },
-    el('span', { class: 'sidebar-edge-hint', 'aria-hidden': true }),
-    topbar);
-  const sidebarToggle = btn(icon('sidebar'), () => setSidebarOpen(!S.sidebarOpen), {
+        btn([el('span', { class: 'mono', title: base }, base), icon('copy'), el('span', { class: 'nav-tooltip', 'aria-hidden': true }, 'Copy gateway endpoint')], () => copy(base), { id: 'topbar-endpoint', class: 'endpoint-pill quiet', 'aria-label': 'Copy gateway base URL', title: `Copy ${base}` })),
+      el('div', { class: 'workspace-profile', title: 'Local workspace' }, el('span', { class: 'workspace-avatar', 'aria-hidden': true }, 'G'), el('div', { class: 'workspace-profile-copy' }, el('strong', {}, 'Local workspace'), el('span', {}, DEMO ? 'Preview environment' : 'Gateway operations')))));
+  const sidebarDock = el('div', { class: 'sidebar-dock' }, topbar);
+  const sidebarToggle = btn(icon('sidebar'), () => setSidebarCollapsed(!S.sidebarCollapsed), {
     id: 'sidebar-toggle',
     class: 'icon-button quiet sidebar-toggle',
-    'aria-label': 'Toggle navigation sidebar',
-    'aria-expanded': String(S.sidebarOpen),
-    title: 'Navigation sidebar (hover left edge)',
+    'aria-label': S.sidebarCollapsed ? 'Expand navigation sidebar' : 'Collapse navigation sidebar to icons',
+    'aria-expanded': String(!S.sidebarCollapsed),
+    title: S.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar to icons',
   });
   const workspaceTop = el('header', { class: 'workspace-top' },
     el('div', { class: 'workspace-leading' },
@@ -608,7 +625,7 @@ function render() {
     el('div', { id: 'page-error', hidden: !S.error, role: 'alert', class: 'notice rose page-error' }, el('span', {}, S.error), btn(t('retry'), () => refresh())),
     starPromptBanner(),
     el('div', { id: 'page-content', 'data-page': S.route, 'aria-busy': String(S.loading) }, renderPage()));
-  $('app').replaceChildren(el('div', { class: 'shell', 'data-sidebar-open': S.sidebarOpen ? 'true' : 'false' }, sidebarDock, el('div', { class: 'workspace' }, workspaceTop, demoBanner, main), mobileNavigation()));
+  $('app').replaceChildren(el('div', { class: 'shell', 'data-sidebar-collapsed': S.sidebarCollapsed ? 'true' : 'false' }, sidebarDock, el('div', { class: 'workspace' }, workspaceTop, demoBanner, main), mobileNavigation()));
   renderAccountDrawer();
   restoreFocus(savedFocus);
   restoreDisplacedAccountFocus(savedFocus);
@@ -792,7 +809,6 @@ async function logout() {
 }
 function applyRouteFromHash() {
   S.routeEpoch++;
-  S.sidebarOpen = false;
   const { route, params } = readRouteHash(), clean = key => (params.get(key) || '').slice(0, 180);
   const account = route === 'accounts' ? clean('account') : '';
   const model = account ? clean('model') : '';
@@ -839,17 +855,6 @@ function focusRouteTarget() {
 }
 function goto(route, params = {}) { const next = routeHash(route, params); if (location.hash === next) { applyRouteFromHash(); render(); focusRouteTarget(); refresh(); } else location.hash = next.slice(1); }
 window.addEventListener('hashchange', () => { if (!S.authenticated) return; applyRouteFromHash(); render(); focusRouteTarget(); refresh(); });
-document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && S.sidebarOpen) {
-    setSidebarOpen(false);
-    $('sidebar-toggle')?.focus({ preventScroll: true });
-  }
-});
-document.addEventListener('pointerdown', event => {
-  if (!S.sidebarOpen) return;
-  if (event.target.closest?.('.sidebar-dock, #sidebar-toggle')) return;
-  setSidebarOpen(false);
-});
 function syncScrollHeader() {
   document.documentElement.dataset.scrolled = window.scrollY > 12 ? 'true' : 'false';
 }
