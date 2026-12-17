@@ -233,6 +233,27 @@ impl AccountPool {
         }
     }
 
+    /// This pool narrowed to `bound` account IDs: the routing allowlist becomes its
+    /// intersection with `bound`, so an empty intersection routes nowhere. In-flight counts stay
+    /// shared with this pool. `None` returns an unrestricted clone.
+    #[must_use]
+    pub fn restricted_to(&self, bound: Option<&BTreeSet<String>>) -> Self {
+        let Some(bound) = bound else {
+            return self.clone();
+        };
+        let routing = match &self.policy.routing_account_ids {
+            Some(global) => global.intersection(bound).cloned().collect(),
+            None => bound.clone(),
+        };
+        Self {
+            policy: PoolPolicy {
+                routing_account_ids: Some(routing),
+                ..self.policy.clone()
+            },
+            in_flight: Arc::clone(&self.in_flight),
+        }
+    }
+
     #[must_use]
     pub fn in_flight_count(&self, account_id: &str) -> usize {
         self.in_flight
@@ -429,5 +450,45 @@ impl AccountPool {
                 Value::Object(m)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(id: &str) -> Value {
+        json!({ "id": id, "refreshToken": "rt" })
+    }
+
+    #[test]
+    fn restriction_intersects_the_routing_allowlist_and_shares_in_flight_counts() {
+        let ids =
+            |list: &[&str]| -> BTreeSet<String> { list.iter().map(|s| (*s).to_string()).collect() };
+        let open = AccountPool::new(PoolPolicy::default());
+        let bound = open.restricted_to(Some(&ids(&["b"])));
+        assert!(!bound.is_account_routable(&account("a"), false));
+        assert!(bound.is_account_routable(&account("b"), false));
+        assert!(
+            bound.is_account_routable(&account("a"), true),
+            "forced routes ignore the allowlist"
+        );
+        assert!(
+            open.restricted_to(None)
+                .is_account_routable(&account("a"), false)
+        );
+
+        let global = AccountPool::new(PoolPolicy {
+            routing_account_ids: Some(ids(&["a", "c"])),
+            ..PoolPolicy::default()
+        });
+        let narrowed = global.restricted_to(Some(&ids(&["a", "b"])));
+        assert_eq!(narrowed.policy.routing_account_ids, Some(ids(&["a"])));
+        let disjoint = global.restricted_to(Some(&ids(&["b"])));
+        assert_eq!(disjoint.policy.routing_account_ids, Some(BTreeSet::new()));
+        assert!(!disjoint.is_account_routable(&account("a"), false));
+
+        let _slot = narrowed.acquire_account_slot("a");
+        assert_eq!(global.in_flight_count("a"), 1);
     }
 }

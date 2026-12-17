@@ -550,6 +550,7 @@ impl crate::gateway::http::GatewayApp {
         args: &Value,
         max_prompt_bytes: usize,
         thinking: crate::openai::thinking::ThinkingPolicy,
+        grant: &crate::gateway::api_auth::ApiGrant,
     ) -> crate::gateway::mcp::McpToolOutcome {
         use std::sync::atomic::Ordering;
         use std::time::Instant;
@@ -704,6 +705,9 @@ impl crate::gateway::http::GatewayApp {
                         ));
                     }
                 };
+                if let Err(e) = grant.check_model(norm.model.id) {
+                    return McpToolOutcome::Refused(e);
+                }
 
                 let (rec, notify) = match self
                     .mcp_tasks
@@ -724,7 +728,7 @@ impl crate::gateway::http::GatewayApp {
                 let total_errors = Arc::clone(&self.metrics.total_errors);
                 let metrics_active = Arc::clone(&self.metrics.active);
                 let metrics_notify = Arc::clone(&self.metrics.slot_freed);
-                let pool = self.pool.clone();
+                let pool = grant.pool(&self.pool);
                 let endpoints = self.endpoints.clone();
                 let env = self.env.clone();
                 let task_id_bg = task_id.clone();

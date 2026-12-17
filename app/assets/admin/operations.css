@@ -54,6 +54,13 @@
   user-select: all;
 }
 .key-actions { justify-content: flex-start; gap: .5rem; flex-wrap: wrap; }
+.key-label-cell { min-width: 9rem; overflow-wrap: anywhere; }
+.key-meta-cell { min-width: 8rem; overflow-wrap: anywhere; }
+.key-limits-cell { min-width: 13rem; }
+.key-policy-form .key-checklist { padding: 1rem 1.125rem; }
+.key-policy-form .key-checklist > .help { margin: .25rem 0 .5rem; }
+.key-check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 12rem), 1fr)); gap: 0 1rem; }
+.key-check-grid .check-label { color: var(--text); overflow-wrap: anywhere; }
 
 .account-name { display: flex; align-items: center; gap: .875rem; min-width: 0; }
 .account-name > div { min-width: 0; overflow-wrap: anywhere; }

@@ -106,8 +106,13 @@ function makeDemo() {
     failovers: [{ at: ago(285), sessionId: 'sess_demo_003', from: 'acct_reserve', to: 'acct_primary', reason: 'rate_limit' }, { at: ago(2140), sessionId: 'sess_demo_006', from: 'acct_primary', to: 'acct_secondary', reason: 'network_error' }],
     requests,
     audit: [{ id: 'audit_demo_4', at: ago(340), action: 'account.disabled', target: 'acct_reconnect' }, { id: 'audit_demo_3', at: ago(1250), action: 'key.created', target: 'Development client' }, { id: 'audit_demo_2', at: ago(5400), action: 'settings.updated', target: 'runtime' }, { id: 'audit_demo_1', at: ago(7200), action: 'admin.login', target: 'admin-session' }],
-    models, modelTelemetry: summarizeDemoModelTelemetry(accounts, models), settings, keyCount: 2,
-    keys: [{ id: 'key_demo_client', label: 'Development client', secret: 'DEMO_ONLY_CLIENT_KEY_9f2b', preview: 'DEMO_O••••••9f2b', copyable: true, createdAt: ago(1250), lastUsedAt: ago(12), revokedAt: null }, { id: 'key_demo_automation', label: 'Local automation', secret: 'DEMO_ONLY_AUTOMATION_KEY_4c8a', preview: 'DEMO_O••••••4c8a', copyable: true, createdAt: ago(86400), lastUsedAt: ago(76), revokedAt: null }, { id: 'key_demo_retired', label: 'Retired test client', preview: null, copyable: false, createdAt: ago(172800), lastUsedAt: ago(86400), revokedAt: ago(7200) }],
+    models, modelTelemetry: summarizeDemoModelTelemetry(accounts, models), settings, keyCount: 3,
+    keys: [
+      { id: 'key_demo_client', label: 'Development client', secret: 'DEMO_ONLY_CLIENT_KEY_9f2b', preview: 'DEMO_O••••••9f2b', copyable: true, createdAt: ago(1250), lastUsedAt: ago(12), revokedAt: null, requestCount: 1840, requestLimit: 5000 },
+      { id: 'key_demo_automation', label: 'Local automation', secret: 'DEMO_ONLY_AUTOMATION_KEY_4c8a', preview: 'DEMO_O••••••4c8a', copyable: true, createdAt: ago(86400), lastUsedAt: null, revokedAt: null, durationDays: 30, allowedModels: ['gemini-neon', 'gemini-flash-lite'], boundAccountIds: ['acct_primary'] },
+      { id: 'key_demo_ci', label: 'CI runner', secret: 'DEMO_ONLY_CI_KEY_2d6e', preview: 'DEMO_O••••••2d6e', copyable: true, createdAt: ago(604800), lastUsedAt: ago(3600), revokedAt: null, requestCount: 500, requestLimit: 500, expiresAt: now + 14 * 86400000 },
+      { id: 'key_demo_retired', label: 'Retired test client', preview: null, copyable: false, createdAt: ago(172800), lastUsedAt: ago(86400), revokedAt: ago(7200) },
+    ],
   });
 }
 const demo = DEMO ? makeDemo() : null;
@@ -158,6 +163,19 @@ function setDemoScenario(value) {
   Object.keys(demo).forEach(key => delete demo[key]); Object.assign(demo, fixture);
   S.keys = null; S.settings = null; S.draft = null; S.diagnostics = null; S.settingsError = ''; S.settingsSaved = false; S.output = ''; S.testError = ''; refresh();
 }
+/* Mirrors the gateway's key list entry: state order is disabled, expired, quota_exceeded, pending, valid. */
+function demoKeyEntry({ secret: _secret, ...k }, now = Date.now()) {
+  const finiteOr = value => (Number.isFinite(value) ? value : null);
+  const effectiveExpiresAt = finiteOr(k.expiresAt) ?? (Number.isFinite(k.durationDays) && Number.isFinite(k.activatedAt) ? k.activatedAt + k.durationDays * 86400000 : null);
+  const requestCount = k.requestCount || 0, enabled = k.enabled !== false;
+  const state = !enabled ? 'disabled' : effectiveExpiresAt !== null && now >= effectiveExpiresAt ? 'expired' : Number.isFinite(k.requestLimit) && requestCount >= k.requestLimit ? 'quota_exceeded' : Number.isFinite(k.durationDays) && !Number.isFinite(k.activatedAt) ? 'pending' : 'valid';
+  return { ...k, enabled, state, requestCount, effectiveExpiresAt, expiresAt: finiteOr(k.expiresAt), durationDays: finiteOr(k.durationDays), activatedAt: finiteOr(k.activatedAt), requestLimit: finiteOr(k.requestLimit), allowedModels: k.allowedModels ?? null, boundAccountIds: k.boundAccountIds ?? null };
+}
+function demoActiveKey(rawId) {
+  const id = decodeURIComponent(rawId), key = demo.keys.find(k => k.id === id && !k.revokedAt);
+  if (!key) throw { code: 'KEY_NOT_FOUND', status: 404 };
+  return key;
+}
 async function demoApi(path, method, data) {
   const epoch = S.epoch;
   await new Promise(resolve => setTimeout(resolve, 180));
@@ -180,7 +198,7 @@ async function demoApi(path, method, data) {
     if (path === '/session') return { authenticated: true, csrf: 'demo-csrf-not-a-real-session' };
     if (path === '/overview') { syncDemoState(); const { keys, ...overview } = demo; return clone(overview); }
     if (path === '/accounts') { syncDemoState(); return { accounts: clone(demo.accounts) }; }
-    if (path === '/keys') return { keys: demo.keys.filter(k => !k.revokedAt).map(({ secret: _secret, ...rest }) => clone(rest)) };
+    if (path === '/keys') return { keys: demo.keys.filter(k => !k.revokedAt).map(k => clone(demoKeyEntry(k))) };
     if (path === '/settings') return clone(demo.settings);
     if (path === '/diagnostics') { syncDemoState(); return { demo: true, version: demo.version, mode: demo.mode, toolProtocol: demo.toolProtocol, ready: demo.ready, metrics: clone(demo.metrics), modelTelemetry: clone(demo.modelTelemetry), accountCounts: { total: demo.accounts.length, ready: demo.accounts.filter(accountRoutingEligible).length }, settings: clone(demo.settings) }; }
   }
@@ -211,7 +229,26 @@ async function demoApi(path, method, data) {
     }
     return {};
   }
-  if (path === '/keys' && method === 'POST') { const id = `key_demo_${Date.now()}`, secret = 'DEMO_ONLY_NOT_A_REAL_KEY_7a4e9f2b'; demo.keys.push({ id, label: data.label, secret, preview: 'DEMO_O••••••9f2b', copyable: true, createdAt: new Date().toISOString(), lastUsedAt: null, revokedAt: null }); demo.keyCount++; audit('key.created', data.label); return { id, label: data.label, key: secret, preview: 'DEMO_O••••••9f2b', copyable: true }; }
+  if (path === '/keys' && method === 'POST') {
+    const { label, count, ...limits } = data, total = count ?? 1, stamp = Date.now();
+    const issued = Array.from({ length: total }, (_, i) => {
+      const id = `key_demo_${stamp}_${i + 1}`, secret = 'DEMO_ONLY_NOT_A_REAL_KEY_7a4e9f2b', name = total > 1 ? `${label}-${i + 1}` : label;
+      demo.keys.push({ id, label: name, secret, preview: 'DEMO_O••••••9f2b', copyable: true, createdAt: new Date().toISOString(), lastUsedAt: null, revokedAt: null, ...clone(limits) });
+      return { id, label: name, key: secret, preview: 'DEMO_O••••••9f2b', copyable: true };
+    });
+    demo.keyCount += total; audit('key.created', label);
+    return count === undefined ? issued[0] : { keys: issued };
+  }
+  const keyUsageReset = /^\/keys\/([^/]+)\/reset-usage$/.exec(path);
+  if (keyUsageReset && method === 'POST') { const key = demoActiveKey(keyUsageReset[1]); key.requestCount = 0; audit('key.usage_reset', key.label); return clone(demoKeyEntry(key)); }
+  const keyPatch = /^\/keys\/([^/]+)$/.exec(path);
+  if (keyPatch && method === 'PATCH') {
+    const key = demoActiveKey(keyPatch[1]), { clear = [], ...set } = data;
+    for (const field of clear) { delete key[field]; if (field === 'durationDays') delete key.activatedAt; }
+    for (const [field, value] of Object.entries(set)) if (value !== null) key[field] = clone(value);
+    if (Number.isFinite(key.expiresAt) && Number.isFinite(key.durationDays)) throw { code: 'KEY_EXPIRY_CONFLICT', status: 400 };
+    audit('key.updated', key.label); return clone(demoKeyEntry(key));
+  }
   const keyReveal = /^\/keys\/([^/]+)\/reveal$/.exec(path);
   if (keyReveal && method === 'POST') { const id = decodeURIComponent(keyReveal[1]), key = demo.keys.find(k => k.id === id && !k.revokedAt); if (!key) throw { code: 'KEY_NOT_FOUND', status: 404 }; if (!key.secret) throw { code: 'KEY_SECRET_UNAVAILABLE', status: 409 }; audit('key.revealed', key.label); return { id: key.id, label: key.label, key: key.secret }; }
   if (path.startsWith('/keys/') && method === 'DELETE') { const id = decodeURIComponent(path.slice('/keys/'.length)); const key = demo.keys.find(k => k.id === id); if (!key) throw { code: 'KEY_NOT_FOUND', status: 404 }; key.revokedAt = new Date().toISOString(); delete key.secret; demo.keyCount--; audit('key.revoked', key.label); return {}; }

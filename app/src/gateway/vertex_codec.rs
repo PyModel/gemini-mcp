@@ -13,7 +13,7 @@ use crate::gateway::error::GatewayFault;
 use crate::gateway::http::json_response;
 use crate::gateway::security::single_header_str;
 use crate::openai::contract::{NormalizedChatRequest, normalize_chat_request_with_policy};
-use crate::openai::models::{MODEL_SPECS, resolve_native_model_alias};
+use crate::openai::models::{ModelSpec, resolve_native_model_alias};
 use crate::openai::response::TurnResult;
 use crate::openai::stop_filter::parse_stop_sequences;
 use crate::openai::thinking::{ReasoningOutput, ThinkingPolicy, split_think_suffix};
@@ -116,8 +116,8 @@ pub fn vertex_error_response(fault: &GatewayFault, retry_after_secs: Option<u64>
 }
 
 #[must_use]
-pub(crate) fn vertex_models_list_json() -> Value {
-    let models: Vec<Value> = MODEL_SPECS
+pub(crate) fn vertex_models_list_json(specs: &[&ModelSpec]) -> Value {
+    let models: Vec<Value> = specs
         .iter()
         .map(|s| {
             json!({

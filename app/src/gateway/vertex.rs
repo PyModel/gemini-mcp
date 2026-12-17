@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 
 use crate::gateway::error::GatewayFault;
 use crate::gateway::http::{GatewayApp, json_response, read_json_object};
+use crate::gateway::pool::AccountPool;
 use crate::gateway::provider::{
     CANDIDATE_FINISH_IDLE_TIMEOUT, OpenedCandidateStream, StreamOpenContext,
     TERMINAL_TRAILER_DRAIN_TIMEOUT, check_resolved_mode, execute_chat_turn, extract_grpc_message,
@@ -95,13 +96,17 @@ impl GatewayApp {
             return Err(GatewayFault::new("IP_TEMPORARILY_BANNED", 429));
         }
         let raw_key = extract_vertex_api_key(headers, query)?;
-        let scope = self.authenticate_raw_credential(&raw_key, peer_ip, path)?;
+        let grant = self.authenticate_raw_credential(&raw_key, peer_ip, path)?;
 
         if path == "/v1beta/models" {
             if method != Method::GET {
                 return Err(GatewayFault::new("METHOD_NOT_ALLOWED", 405));
             }
-            return Ok(json_response(200, &vertex_models_list_json(), &[]));
+            return Ok(json_response(
+                200,
+                &vertex_models_list_json(&grant.visible_models()),
+                &[],
+            ));
         }
 
         let parsed_route =
@@ -120,6 +125,7 @@ impl GatewayApp {
             is_stream,
             settings.thinking_policy(),
         )?;
+        grant.check_model(compiled.normalized.model.id)?;
 
         if parsed_route.action == VertexAction::CountTokens {
             return Ok(json_response(
@@ -128,9 +134,10 @@ impl GatewayApp {
                 &[],
             ));
         }
-        if !scope.allows_write() {
+        if !grant.allows_write() {
             return Err(GatewayFault::new("TOKEN_SCOPE_INSUFFICIENT", 403));
         }
+        let pool = grant.pool(&self.pool);
 
         let slot = self.acquire_concurrency_slot().await?;
         let started = Instant::now();
@@ -141,7 +148,7 @@ impl GatewayApp {
 
         if is_stream && alt_sse {
             return self
-                .start_vertex_sse_stream(compiled, path.to_string(), started, slot)
+                .start_vertex_sse_stream(compiled, &pool, path.to_string(), started, slot)
                 .await;
         }
 
@@ -154,7 +161,7 @@ impl GatewayApp {
             &self.store,
             &self.accounts,
             Some(&self.telemetry),
-            &self.pool,
+            &pool,
             &self.endpoints,
             &self.env,
             &compiled.chat_body,
@@ -213,13 +220,14 @@ impl GatewayApp {
     async fn start_vertex_sse_stream(
         &self,
         compiled: CompiledVertexRequest,
+        pool: &AccountPool,
         telemetry_path: String,
         started: Instant,
         active_guard: OwnedActiveGuard,
     ) -> Result<Response, GatewayFault> {
         let prep = prepare_chat_turn(
             &self.store,
-            &self.pool,
+            pool,
             &self.endpoints,
             &compiled.chat_body,
             &compiled.normalized,
@@ -237,7 +245,7 @@ impl GatewayApp {
         let open_ctx = StreamOpenContext {
             store_mu: &self.store,
             accounts_mu: &self.accounts,
-            pool: &self.pool,
+            pool,
             profile: prep.profile.as_ref(),
             token_endpoint: &self.endpoints.token_endpoint,
             allow_insecure_test_downloads: self.endpoints.allow_insecure_test_downloads,
@@ -300,7 +308,7 @@ impl GatewayApp {
         let total_errors = Arc::clone(&self.metrics.total_errors);
         let token_endpoint = self.endpoints.token_endpoint.clone();
         let allow_insecure_test_downloads = self.endpoints.allow_insecure_test_downloads;
-        let pool_bg = self.pool.clone();
+        let pool_bg = pool.clone();
         let env_bg = self.env.clone();
 
         tokio::spawn(async move {

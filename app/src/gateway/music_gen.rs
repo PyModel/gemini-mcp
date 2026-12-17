@@ -203,6 +203,11 @@ fn music_model_spec(model: &str) -> (Option<&'static str>, Option<u8>, Option<u8
     }
 }
 
+/// Native chat model a music request runs on; per-key model allowlists apply to it.
+pub(crate) fn music_native_model(model: &str) -> &'static str {
+    music_model_spec(model).0.unwrap_or("gemini-auto")
+}
+
 /// Executes Lyria 3.5 music generation via streaming `ProcessQuery`, verifying requested
 /// `mp3`/`mp4` readiness, enforcing strict `contribution.usercontent.google.com/download`
 /// allowlists + container checks, and optionally fetching best-effort cover art.

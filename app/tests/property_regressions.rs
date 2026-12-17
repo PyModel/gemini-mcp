@@ -10,6 +10,10 @@ use gemini_gateway::gateway::native_tool_diag::{
     NativeToolMode, NativeToolTurnTracker, is_safe_web_url, is_thought_summary_status,
 };
 use gemini_gateway::gateway::security::parse_host_header;
+use gemini_gateway::gateway::state::{
+    ClearableField, KeyLimits, MAX_DURATION_DAYS, MAX_KEY_BATCH, canonical_key_model,
+    parse_key_create, parse_key_patch,
+};
 use gemini_gateway::openai::contract::ToolChoice;
 use gemini_gateway::openai::media_validate::{
     decode_inline_image_data_url, decode_inline_pdf_data_url, decode_inline_video_data_url,
@@ -104,6 +108,76 @@ fn model_name() -> impl Strategy<Value = String> {
     prop::collection::vec(token, 0..8).prop_map(|parts| parts.concat())
 }
 
+/// Values for the key policy fields: in-range, boundary, wrong-typed and nested inputs.
+fn policy_value() -> impl Strategy<Value = Value> {
+    let edges = prop_oneof![
+        Just(0u64),
+        Just(1),
+        Just(50),
+        Just(51),
+        Just(36_500),
+        Just(36_501),
+        Just(9_007_199_254_740_991),
+        Just(9_007_199_254_740_992),
+        Just(u64::MAX),
+    ];
+    let names = prop_oneof![
+        Just("acct_a"),
+        Just(""),
+        Just("bad id"),
+        Just("expiresAt"),
+        Just("durationDays"),
+        Just("requestLimit"),
+        Just("allowedModels"),
+        Just("boundAccountIds"),
+        Just("label"),
+    ];
+    let leaf = prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::Bool),
+        any::<i64>().prop_map(Value::from),
+        any::<f64>().prop_map(Value::from),
+        edges.prop_map(Value::from),
+        model_name().prop_map(Value::String),
+        names.prop_map(|n| Value::String(n.into())),
+    ];
+    leaf.prop_recursive(2, 24, 6, |inner| {
+        prop::collection::vec(inner, 0..6).prop_map(Value::Array)
+    })
+}
+
+fn policy_body() -> impl Strategy<Value = Value> {
+    let field = prop_oneof![
+        Just("label"),
+        Just("count"),
+        Just("enabled"),
+        Just("expiresAt"),
+        Just("durationDays"),
+        Just("requestLimit"),
+        Just("allowedModels"),
+        Just("boundAccountIds"),
+        Just("clear"),
+        Just("other"),
+    ];
+    prop::collection::vec((field, policy_value()), 0..6).prop_map(|pairs| {
+        Value::Object(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    })
+}
+
+/// Bounds every accepted limit must meet, whatever the body held.
+fn limits_hold(limits: &KeyLimits, now: u64) -> bool {
+    limits
+        .duration_days
+        .is_none_or(|d| (1..=MAX_DURATION_DAYS).contains(&d))
+        && limits.expires_at.is_none_or(|t| t > now)
+        && limits.request_limit.is_none_or(|n| n >= 1)
+        && limits.allowed_models.as_ref().is_none_or(|models| {
+            models
+                .iter()
+                .all(|m| canonical_key_model(m) == Some(m.as_str()))
+        })
+}
+
 fn tool_choice() -> impl Strategy<Value = ToolChoice> {
     prop_oneof![
         Just(ToolChoice::Auto),
@@ -187,6 +261,34 @@ proptest! {
         } else {
             prop_assert!(path == "/v1" || path == "/v1beta" || path.starts_with("/v1/") || path.starts_with("/v1beta/"));
             prop_assert_eq!(raw.len() - path.len(), prefix.len());
+        }
+    }
+
+    #[test]
+    fn key_policy_parsers_never_panic_and_keep_their_bounds(
+        body in policy_body(),
+        raw in model_name(),
+        now in prop_oneof![Just(1_800_000_000_000u64), Just(u64::MAX), any::<u64>()],
+    ) {
+        if let Some(id) = canonical_key_model(&raw) {
+            prop_assert_eq!(canonical_key_model(id), Some(id));
+        }
+        if let Ok(req) = parse_key_create(&body, now) {
+            prop_assert!(req.count.is_none_or(|n| (1..=MAX_KEY_BATCH).contains(&n)));
+            prop_assert!(limits_hold(&req.limits, now));
+            prop_assert!(req.limits.expires_at.is_none() || req.limits.duration_days.is_none());
+        }
+        if let Ok(patch) = parse_key_patch(&body, now) {
+            prop_assert!(limits_hold(&patch.set, now));
+            for (field, is_set) in [
+                (ClearableField::ExpiresAt, patch.set.expires_at.is_some()),
+                (ClearableField::DurationDays, patch.set.duration_days.is_some()),
+                (ClearableField::RequestLimit, patch.set.request_limit.is_some()),
+                (ClearableField::AllowedModels, patch.set.allowed_models.is_some()),
+                (ClearableField::BoundAccountIds, patch.set.bound_account_ids.is_some()),
+            ] {
+                prop_assert!(!(is_set && patch.clear.contains(&field)));
+            }
         }
     }
 

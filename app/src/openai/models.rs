@@ -183,9 +183,10 @@ pub fn openai_model_json(spec: &ModelSpec) -> Value {
     Value::Object(m)
 }
 
+/// Builds the `GET /v1/models` list of `specs`.
 #[must_use]
-pub fn models_list_json() -> Value {
-    let data: Vec<Value> = MODEL_SPECS.iter().map(openai_model_json).collect();
+pub fn models_list_json(specs: &[&ModelSpec]) -> Value {
+    let data: Vec<Value> = specs.iter().copied().map(openai_model_json).collect();
     json!({
         "object": "list",
         "data": data,

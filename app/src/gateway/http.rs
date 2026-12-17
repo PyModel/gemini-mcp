@@ -381,9 +381,11 @@ impl GatewayApp {
             .abort_all_listeners();
     }
 
-    /// Releases the exclusive `StateStore` POSIX lock and removes `runtime.lock` cleanly.
+    /// Writes pending key usage, then releases the exclusive `StateStore` POSIX lock and
+    /// removes `runtime.lock` cleanly. A poisoned store is released without writing.
     pub fn shutdown(&self) {
         self.begin_shutdown();
+        self.flush_key_usage();
         self.store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

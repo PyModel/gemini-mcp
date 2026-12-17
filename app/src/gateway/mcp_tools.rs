@@ -4,6 +4,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::gateway::error::GatewayFault;
+use crate::gateway::image_gen::image_native_model;
 use crate::gateway::mcp::{McpToolOutcome, YoutubeToolMode};
 pub use crate::gateway::mcp_format::{
     MAX_HTTP_MCP_INLINE_IMAGE_BYTES, MAX_HTTP_MCP_INLINE_MUSIC_BYTES,
@@ -13,9 +14,12 @@ pub use crate::gateway::mcp_format::{
 pub(crate) use crate::gateway::mcp_format::{
     format_mcp_image_result, format_mcp_music_result, format_mcp_video_result,
 };
-use crate::gateway::music_gen::{NormalizedMusicGenRequest, normalize_music_generation_request};
+use crate::gateway::music_gen::{
+    NormalizedMusicGenRequest, music_native_model, normalize_music_generation_request,
+};
 use crate::gateway::video_gen::{
-    MAX_VIDEO_GEN_REFERENCE_IMAGES, NormalizedVideoGenRequest, normalize_video_generation_request,
+    MAX_VIDEO_GEN_REFERENCE_IMAGES, NormalizedVideoGenRequest, VIDEO_NATIVE_MODEL,
+    normalize_video_generation_request,
 };
 use crate::openai::contract::{
     NormalizedChatRequest, NormalizedImageGenRequest, normalize_chat_request_with_policy,
@@ -42,6 +46,18 @@ pub(crate) enum PreparedMcpTool {
     Image(NormalizedImageGenRequest),
     Music(NormalizedMusicGenRequest),
     Video(NormalizedVideoGenRequest),
+}
+
+impl PreparedMcpTool {
+    /// Native chat model the call runs on; per-key model allowlists apply to it.
+    pub(crate) fn native_model(&self) -> &str {
+        match self {
+            Self::Chat { norm, .. } => norm.model.id,
+            Self::Image(req) => image_native_model(&req.model),
+            Self::Music(req) => music_native_model(&req.model),
+            Self::Video(_) => VIDEO_NATIVE_MODEL,
+        }
+    }
 }
 
 /// Builds compact MCP `tools/list` schemas.

@@ -12,6 +12,7 @@ use axum::response::Response;
 use serde_json::Value;
 
 use super::{GatewayApp, json_response, model_routes, read_json_object};
+use crate::gateway::api_auth::ApiGrant;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::provider::execute_chat_turn;
 use crate::gateway::streaming::start_streaming_chat_or_responses;
@@ -73,6 +74,7 @@ impl GatewayApp {
         route: &str,
         telemetry_path: &str,
         raw_body: &Value,
+        grant: &ApiGrant,
         forced_account_id: Option<&str>,
     ) -> Result<Response, GatewayFault> {
         let settings = self.store.lock()?.settings();
@@ -87,6 +89,8 @@ impl GatewayApp {
         } else {
             normalize_chat_request_with_policy(raw_body, policy)?
         };
+        grant.check_model(normalized.model.id)?;
+        let pool = grant.pool(&self.pool);
         if normalized.native_youtube && !settings.native_youtube_enabled {
             return Err(GatewayFault::new("NATIVE_YOUTUBE_DISABLED", 403));
         }
@@ -113,7 +117,7 @@ impl GatewayApp {
                 Arc::clone(&self.accounts),
                 Arc::clone(&self.telemetry),
                 Arc::clone(&self.metrics.total_errors),
-                &self.pool,
+                &pool,
                 &self.endpoints,
                 &self.env,
                 raw_body.clone(),
@@ -149,7 +153,7 @@ impl GatewayApp {
             &self.store,
             &self.accounts,
             Some(&self.telemetry),
-            &self.pool,
+            &pool,
             &self.endpoints,
             &self.env,
             raw_body,
@@ -222,16 +226,16 @@ impl GatewayApp {
         body: &mut Option<Body>,
         peer_ip: Option<IpAddr>,
     ) -> Result<Response, GatewayFault> {
-        let scope = self.authenticate_bearer_header(headers, peer_ip, path)?;
+        let grant = self.authenticate_bearer_header(headers, peer_ip, path)?;
         if query.is_some() {
             return Err(GatewayFault::bad_request("UNSUPPORTED_QUERY_PARAMETER"));
         }
         if method == Method::GET
             && let Some(route) = model_routes::model_route(path)
         {
-            return Ok(model_routes::openai_models_response(route));
+            return Ok(model_routes::openai_models_response(route, &grant));
         }
-        if !scope.allows_write() {
+        if !grant.allows_write() {
             return Err(GatewayFault::new("TOKEN_SCOPE_INSUFFICIENT", 403));
         }
 
@@ -247,18 +251,18 @@ impl GatewayApp {
                 "chat"
             };
             return self
-                .render_chat_or_responses(route, path, &parsed, None)
+                .render_chat_or_responses(route, path, &parsed, &grant, None)
                 .await;
         }
 
         if method == Method::POST && path == "/v1/images/generations" {
-            return self.handle_image_generations(headers, body).await;
+            return self.handle_image_generations(headers, body, &grant).await;
         }
         if method == Method::POST && path == "/v1/music/generations" {
-            return self.handle_music_generations(headers, body).await;
+            return self.handle_music_generations(headers, body, &grant).await;
         }
         if method == Method::POST && path == "/v1/videos/generations" {
-            return self.handle_video_generations(headers, body).await;
+            return self.handle_video_generations(headers, body, &grant).await;
         }
 
         Err(GatewayFault::new("UNSUPPORTED_ENDPOINT", 404))

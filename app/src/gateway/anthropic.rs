@@ -20,7 +20,7 @@ use crate::gateway::anthropic_codec::{
 };
 use crate::gateway::error::GatewayFault;
 use crate::gateway::http::{GatewayApp, json_response, read_json_object};
-use crate::gateway::pool::account_supports_model;
+use crate::gateway::pool::{AccountPool, account_supports_model};
 use crate::gateway::provider::{
     CANDIDATE_FINISH_IDLE_TIMEOUT, OpenedCandidateStream, StreamOpenContext,
     TERMINAL_TRAILER_DRAIN_TIMEOUT, check_resolved_mode, execute_chat_turn, extract_grpc_message,
@@ -100,21 +100,22 @@ impl GatewayApp {
             return Err(GatewayFault::new("IP_TEMPORARILY_BANNED", 429));
         }
         let api_key = extract_anthropic_api_key(headers)?;
-        let scope = self.authenticate_raw_credential(&api_key, peer_ip, path)?;
+        let grant = self.authenticate_raw_credential(&api_key, peer_ip, path)?;
+        let pool = grant.pool(&self.pool);
         let (settings, caps) = {
             let store = self.store.lock()?;
             let has_ultra = store.data.accounts.iter().any(|a| {
-                self.pool.is_account_routable(a, false)
-                    && account_supports_model(a, "gemini-carbon")
+                pool.is_account_routable(a, false) && account_supports_model(a, "gemini-carbon")
             });
             let has_pro = store.data.accounts.iter().any(|a| {
-                self.pool.is_account_routable(a, false) && account_supports_model(a, "gemini-neon")
+                pool.is_account_routable(a, false) && account_supports_model(a, "gemini-neon")
             });
             (store.settings(), PoolTierCaps { has_ultra, has_pro })
         };
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(1_048_576);
         let raw_body = read_json_object(headers, body, limit, true).await?;
         let compiled = translate_anthropic_request(&raw_body, caps, settings.thinking_policy())?;
+        grant.check_model(compiled.normalized.model.id)?;
 
         if path == "/v1/messages/count_tokens" {
             return Ok(json_response(
@@ -123,7 +124,7 @@ impl GatewayApp {
                 &[],
             ));
         }
-        if !scope.allows_write() {
+        if !grant.allows_write() {
             return Err(GatewayFault::new("TOKEN_SCOPE_INSUFFICIENT", 403));
         }
 
@@ -141,7 +142,7 @@ impl GatewayApp {
                 &self.store,
                 &self.accounts,
                 Some(&self.telemetry),
-                &self.pool,
+                &pool,
                 &self.endpoints,
                 &self.env,
                 &compiled.chat_body,
@@ -219,20 +220,21 @@ impl GatewayApp {
             }
         }
 
-        self.start_anthropic_stream(compiled, msg_id, started, slot)
+        self.start_anthropic_stream(compiled, &pool, msg_id, started, slot)
             .await
     }
 
     async fn start_anthropic_stream(
         &self,
         compiled: CompiledAnthropicRequest,
+        pool: &AccountPool,
         msg_id: String,
         started: Instant,
         active_guard: OwnedActiveGuard,
     ) -> Result<Response, GatewayFault> {
         let prep = prepare_chat_turn(
             &self.store,
-            &self.pool,
+            pool,
             &self.endpoints,
             &compiled.chat_body,
             &compiled.normalized,
@@ -250,7 +252,7 @@ impl GatewayApp {
         let open_ctx = StreamOpenContext {
             store_mu: &self.store,
             accounts_mu: &self.accounts,
-            pool: &self.pool,
+            pool,
             profile: prep.profile.as_ref(),
             token_endpoint: &self.endpoints.token_endpoint,
             allow_insecure_test_downloads: self.endpoints.allow_insecure_test_downloads,
@@ -317,7 +319,7 @@ impl GatewayApp {
         let total_errors = Arc::clone(&self.metrics.total_errors);
         let token_endpoint = self.endpoints.token_endpoint.clone();
         let allow_insecure_test_downloads = self.endpoints.allow_insecure_test_downloads;
-        let pool_bg = self.pool.clone();
+        let pool_bg = pool.clone();
         let env_bg = self.env.clone();
 
         tokio::spawn(async move {

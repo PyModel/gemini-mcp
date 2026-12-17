@@ -82,6 +82,11 @@ fn image_model_spec(model: &str) -> (&'static str, Option<u8>, Option<u8>, bool)
     }
 }
 
+/// Native chat model an image request runs on; per-key model allowlists apply to it.
+pub(crate) fn image_native_model(model: &str) -> &'static str {
+    image_model_spec(model).0
+}
+
 fn strip_image_placeholders(text: &str) -> String {
     strip_placeholder_urls(text, &IMAGE_PLACEHOLDER_PREFIXES)
 }

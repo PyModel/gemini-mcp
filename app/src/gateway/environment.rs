@@ -359,6 +359,15 @@ pub fn apply_settings_env_defaults(
     Ok(())
 }
 
+/// Account ID syntax accepted in routing allowlists: 1 to 128 ASCII letters, digits, `_` or `-`.
+#[must_use]
+pub fn is_valid_account_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Parses the `GATEWAY_ROUTING_ACCOUNT_IDS` JSON array allowlist.
 pub fn parse_routing_account_ids(
     raw: Option<&str>,
@@ -385,11 +394,7 @@ pub fn parse_routing_account_ids(
     }
     let mut set = BTreeSet::new();
     for item in arr {
-        let Some(id) = item.as_str().filter(|s| {
-            (1..=128).contains(&s.len())
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        }) else {
+        let Some(id) = item.as_str().filter(|s| is_valid_account_id(s)) else {
             return Err(GatewayFault::bad_request("INVALID_ROUTING_ACCOUNT_IDS"));
         };
         if !set.insert(id.to_string()) {

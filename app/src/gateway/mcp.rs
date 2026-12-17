@@ -227,6 +227,8 @@ pub(crate) enum McpToolOutcome {
     InvalidParams(String),
     ExecutionError(crate::gateway::error::GatewayFault),
     InternalFault(crate::gateway::error::GatewayFault),
+    /// The credential may not make this call; answered at the HTTP layer like a scope refusal.
+    Refused(crate::gateway::error::GatewayFault),
 }
 
 fn validate_mcp_protocol_header(
@@ -275,7 +277,7 @@ impl crate::gateway::http::GatewayApp {
         {
             return Err(GatewayFault::new("ORIGIN_REJECTED", 403));
         }
-        let scope = self.authenticate_bearer_header(headers, peer_ip, "/mcp")?;
+        let grant = self.authenticate_bearer_header(headers, peer_ip, "/mcp")?;
         let settings = self.store.lock()?.settings();
         if !settings.mcp_enabled {
             return Err(GatewayFault::new("MCP_DISABLED", 403));
@@ -323,7 +325,7 @@ impl crate::gateway::http::GatewayApp {
         self.execute_mcp_jsonrpc_post(
             headers,
             body,
-            scope,
+            &grant,
             crate::gateway::mcp_sessions::McpSessionMint::MintOnInitialize,
         )
         .await
@@ -333,7 +335,7 @@ impl crate::gateway::http::GatewayApp {
         &self,
         headers: &axum::http::HeaderMap,
         body: &mut Option<axum::body::Body>,
-        scope: crate::gateway::tokens::TokenScope,
+        grant: &crate::gateway::api_auth::ApiGrant,
         session_mint: crate::gateway::mcp_sessions::McpSessionMint,
     ) -> Result<axum::response::Response, crate::gateway::error::GatewayFault> {
         use crate::gateway::error::GatewayFault;
@@ -403,7 +405,7 @@ impl crate::gateway::http::GatewayApp {
                     | "gemini_task_status"
                     | "gemini_task_cancel"
             ) {
-                if !scope.allows_write() && tool_name != "gemini_task_status" {
+                if !grant.allows_write() && tool_name != "gemini_task_status" {
                     return Err(GatewayFault::new("TOKEN_SCOPE_INSUFFICIENT", 403));
                 }
                 let raw_args = params.get("arguments");
@@ -429,10 +431,11 @@ impl crate::gateway::http::GatewayApp {
                         &args,
                         max_prompt,
                         settings.thinking_policy(),
+                        grant,
                     )
                     .await
                 } else {
-                    self.execute_mcp_tool(&id, tool_name, &args, &settings)
+                    self.execute_mcp_tool(&id, tool_name, &args, &settings, grant)
                         .await
                 };
                 let mut extra_headers: Vec<(&str, &str)> = Vec::new();
@@ -462,7 +465,9 @@ impl crate::gateway::http::GatewayApp {
                         json_rpc_result(id, Value::Object(res_obj))
                     }
                     // Propagate poisoned state / shutdown / internal server failures at HTTP layer (`A-017`).
-                    McpToolOutcome::InternalFault(e) => return Err(e),
+                    McpToolOutcome::InternalFault(e) | McpToolOutcome::Refused(e) => {
+                        return Err(e);
+                    }
                 };
                 return Ok(json_response(200, &reply, &extra_headers));
             }
@@ -470,10 +475,11 @@ impl crate::gateway::http::GatewayApp {
 
         // Sanitized pool-level quota summary (zero emails, labels, tokens, or account IDs).
         let quota_summary = {
+            let pool = grant.pool(&self.pool);
             let store = self.store.lock()?;
-            let avail = self.pool.availability(&store);
-            let ready = self.pool.ready(&store, self.shutdown_phase());
-            let accounts_list = self.pool.snapshot_accounts(&store);
+            let avail = pool.availability(&store);
+            let ready = pool.ready(&store, self.shutdown_phase());
+            let accounts_list = pool.snapshot_accounts(&store);
             format_gateway_pool_quota_summary(PACKAGE_VERSION, ready, &avail, &accounts_list)
         };
         let yt_mode = if settings.native_youtube_enabled {
@@ -509,6 +515,7 @@ impl crate::gateway::http::GatewayApp {
         tool_name: &str,
         args: &Value,
         settings: &crate::gateway::state::GatewaySettings,
+        grant: &crate::gateway::api_auth::ApiGrant,
     ) -> McpToolOutcome {
         use std::sync::atomic::Ordering;
         use std::time::Instant;
@@ -536,6 +543,10 @@ impl crate::gateway::http::GatewayApp {
             Ok(p) => p,
             Err(outcome) => return outcome,
         };
+        if let Err(e) = grant.check_model(prepared.native_model()) {
+            return McpToolOutcome::Refused(e);
+        }
+        let pool = grant.pool(&self.pool);
 
         let _slot = match self.acquire_concurrency_slot().await {
             Ok(slot) => slot,
@@ -602,7 +613,7 @@ impl crate::gateway::http::GatewayApp {
                     &self.store,
                     &self.accounts,
                     Some(&self.telemetry),
-                    &self.pool,
+                    &pool,
                     &self.endpoints,
                     &self.env,
                     &chat_body,
@@ -730,7 +741,7 @@ impl crate::gateway::http::GatewayApp {
                     &self.store,
                     &self.accounts,
                     Some(&self.telemetry),
-                    &self.pool,
+                    &pool,
                     &self.endpoints,
                     &self.env,
                     &req,
@@ -783,7 +794,7 @@ impl crate::gateway::http::GatewayApp {
                     &self.store,
                     &self.accounts,
                     Some(&self.telemetry),
-                    &self.pool,
+                    &pool,
                     &self.endpoints,
                     &self.env,
                     &req,
@@ -847,7 +858,7 @@ impl crate::gateway::http::GatewayApp {
                     &self.store,
                     &self.accounts,
                     Some(&self.telemetry),
-                    &self.pool,
+                    &pool,
                     &self.endpoints,
                     &self.env,
                     &req,

@@ -22,9 +22,14 @@ use crate::openai::thinking::{DefaultThinkingLevel, ExtendedThinking, ThinkingPo
 use crate::wire::oauth::OAuthProfile;
 
 mod fs_guard;
+mod key_policy;
 mod keys;
 
-pub use keys::ApiKeyRecord;
+pub use key_policy::{
+    ClearableField, DAY_MS, KeyCreateRequest, KeyLimits, KeyPatch, MAX_DURATION_DAYS,
+    MAX_KEY_BATCH, canonical_key_model, parse_key_create, parse_key_patch,
+};
+pub use keys::{ApiKeyRecord, KeyGrant, KeyState};
 
 #[cfg(unix)]
 use fs_guard::{FileIdentity, file_identity, meta_identity};
@@ -310,6 +315,8 @@ pub struct StateStore {
     #[cfg(unix)]
     pid_identity: Option<FileIdentity>,
     closed: bool,
+    /// Admitted key usage not yet written; see [`StateStore::flush_key_usage`].
+    key_usage_dirty: bool,
 }
 
 impl fmt::Debug for StateStore {
@@ -384,6 +391,7 @@ impl StateStore {
             #[cfg(unix)]
             pid_identity: None,
             closed: false,
+            key_usage_dirty: false,
         };
         store.data.admin = store.runtime_admin.clone();
         match fs::symlink_metadata(&store.file) {
