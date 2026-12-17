@@ -10,7 +10,7 @@ use crate::gateway::error::GatewayFault;
 use crate::gateway::http::json_response;
 use crate::gateway::security::single_header_str;
 use crate::gateway::state::{TokenTally, random_hex};
-use crate::gateway::streaming_format::SseSender;
+use crate::gateway::streaming_format::{SseSender, compute_unsent_suffix};
 use crate::openai::contract::{NormalizedChatRequest, normalize_chat_request_with_policy};
 use crate::openai::models::{ExternalTier, MODEL_SPECS, resolve_anthropic_model_alias};
 use crate::openai::response::TurnResult;
@@ -601,6 +601,88 @@ pub(crate) fn build_anthropic_message_json(
             "output_tokens": output_tokens,
         }
     })
+}
+
+/// Ends a streamed message: the answer text not yet sent, each tool call as a `tool_use`
+/// block, then `message_delta` with the stop reason and `message_stop`.
+pub(crate) async fn finish_anthropic_stream(
+    sse: &SseSender,
+    active_block: &mut Option<ActiveBlock>,
+    next_block_idx: &mut usize,
+    emitted_text: &str,
+    turn: &TurnResult,
+) {
+    let tail = compute_unsent_suffix(&turn.content, emitted_text);
+    if !tail.is_empty() && !emit_anthropic_text(sse, active_block, next_block_idx, tail).await {
+        return;
+    }
+    if !close_anthropic_block(sse, active_block).await {
+        return;
+    }
+    for call in &turn.calls {
+        let idx = *next_block_idx;
+        *next_block_idx += 1;
+        let cid = to_anthropic_tool_id(call.get("id").and_then(Value::as_str).unwrap_or(""));
+        let name = call
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let args_str = call
+            .pointer("/function/arguments")
+            .and_then(Value::as_str)
+            .unwrap_or("{}");
+        let start_b = format_anthropic_sse(
+            "content_block_start",
+            &json!({
+                "type": "content_block_start",
+                "index": idx,
+                "content_block": { "type": "tool_use", "id": cid, "name": name, "input": {} }
+            }),
+        );
+        let delta_b = format_anthropic_sse(
+            "content_block_delta",
+            &json!({
+                "type": "content_block_delta",
+                "index": idx,
+                "delta": { "type": "input_json_delta", "partial_json": args_str }
+            }),
+        );
+        let stop_b = format_anthropic_sse(
+            "content_block_stop",
+            &json!({ "type": "content_block_stop", "index": idx }),
+        );
+        if !sse.send(Bytes::from(start_b)).await
+            || !sse.send(Bytes::from(delta_b)).await
+            || !sse.send(Bytes::from(stop_b)).await
+        {
+            return;
+        }
+    }
+
+    let (stop_reason, stop_seq) = if !turn.calls.is_empty() {
+        ("tool_use", Value::Null)
+    } else if let Some(ref seq) = turn.matched_stop_sequence {
+        ("stop_sequence", Value::String(seq.clone()))
+    } else {
+        ("end_turn", Value::Null)
+    };
+    let output_tokens = turn
+        .usage
+        .as_ref()
+        .and_then(|u| u.get("completion_tokens").and_then(Value::as_u64))
+        .unwrap_or(1)
+        .max(1);
+    let md = format_anthropic_sse(
+        "message_delta",
+        &json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": stop_reason, "stop_sequence": stop_seq },
+            "usage": { "output_tokens": output_tokens }
+        }),
+    );
+    let ms_ev = format_anthropic_sse("message_stop", &json!({ "type": "message_stop" }));
+    let _ = sse.send(Bytes::from(md)).await;
+    let _ = sse.send(Bytes::from(ms_ev)).await;
 }
 
 pub(crate) async fn close_anthropic_block(

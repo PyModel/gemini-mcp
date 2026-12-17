@@ -555,6 +555,12 @@ Map a model name that clients already send to a model this gateway serves, for e
 - Every protocol applies the mapping once, before model resolution: Chat Completions, Responses, Anthropic messages and `count_tokens`, the Vertex model path, the media routes (the target without its `@think=` suffix) and MCP tool `model` arguments. Mappings never chain. A `@think=` suffix on the request, such as `gpt-4o@think=low`, replaces the target's.
 - Responses name the alias the client sent. `allowedModels` checks the target. Model lists show an alias only to keys that may use its target. The MCP `tools/list` schemas still advertise only native model IDs.
 
+### Upstream failure replies and timeouts
+
+During outages the upstream can answer with a canned sentence, such as "I seem to be encountering an error. Can I try something else for you?" or a "language model" refusal. When a whole text answer is exactly one of these (case-sensitive, surrounding whitespace ignored), the gateway treats it as a failure. It tries the next account like an empty response, without a cooldown or auth mark. With no other account, it returns `502 UPSTREAM_GENERIC_FAILURE` in the protocol's error format, or as the in-stream error event for streams. The sentence is never returned. Streams hold text back while it could still become one of the sentences and send it as soon as it differs. The **Overview** audit log records the class (`failure` or `refusal`) and the account, never the text. Add sentences with `GATEWAY_FAILURE_REPLIES` (`|`-separated, up to 32 entries of 512 bytes; empty entries are skipped and others ignored by index).
+
+`GATEWAY_GENERATE_TIMEOUTS` sets text turn budgets per model family in seconds (1 to 3600), for example `neon=300,hydrogen=120,flash-lite=60,carbon=300`. Family names match after canonicalization, so `pro` names Neon and `flash` names Hydrogen. An override replaces `timeoutMs` for that family: whole turns get it as a total budget, and streams get it for the first and each next new text or reasoning, so heartbeat frames do not extend a stream. Expiry returns `504 NATIVE_TURN_TIMEOUT`. Families without an override keep `timeoutMs` as a total budget. Bad entries are ignored and logged by index.
+
 ---
 
 ## CLI Reference

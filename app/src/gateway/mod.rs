@@ -12,6 +12,8 @@ pub mod contribution_download;
 pub mod environment;
 pub mod error;
 pub mod fail2ban;
+pub mod generate_timeouts;
+pub mod generic_replies;
 pub mod http;
 pub mod image_gen;
 pub mod mcp;

@@ -320,7 +320,7 @@ fn classify_error_category(code: &str) -> &'static str {
         "precondition"
     } else if up.contains("TIMEOUT") || up.contains("UNAVAILABLE") || up.contains("CONNECTION") {
         "transient"
-    } else if up.contains("EMPTY") {
+    } else if up.contains("EMPTY") || up.contains("GENERIC") {
         "soft_error"
     } else if up.contains("INVALID") || up.contains("PROTOCOL") || up.contains("STREAM") {
         "protocol"

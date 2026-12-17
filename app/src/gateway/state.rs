@@ -18,6 +18,8 @@ use subtle::ConstantTimeEq;
 
 use crate::gateway::environment::check_no_symlink_ancestors;
 use crate::gateway::error::GatewayFault;
+use crate::gateway::generate_timeouts::GenerateTimeouts;
+use crate::gateway::generic_replies::GenericReplies;
 use crate::openai::thinking::{DefaultThinkingLevel, ExtendedThinking, ThinkingPolicy};
 use crate::wire::oauth::OAuthProfile;
 
@@ -327,6 +329,10 @@ pub struct StateStore {
     pub extended_thinking_default: Option<bool>,
     /// `GATEWAY_TOKEN_PRICES`, used to estimate key costs in the key list.
     pub runtime_token_prices: TokenPrices,
+    /// `GATEWAY_GENERATE_TIMEOUTS`, per-family overrides of `timeoutMs` for text turns.
+    pub runtime_generate_timeouts: GenerateTimeouts,
+    /// Built-in canned replies plus `GATEWAY_FAILURE_REPLIES`.
+    pub runtime_generic_replies: GenericReplies,
     lock_file: Option<File>,
     #[cfg(unix)]
     pid_identity: Option<FileIdentity>,
@@ -404,6 +410,8 @@ impl StateStore {
             default_thinking_level_default: None,
             extended_thinking_default: None,
             runtime_token_prices: TokenPrices::default(),
+            runtime_generate_timeouts: GenerateTimeouts::default(),
+            runtime_generic_replies: GenericReplies::default(),
             lock_file: None,
             #[cfg(unix)]
             pid_identity: None,

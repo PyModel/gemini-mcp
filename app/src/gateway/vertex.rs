@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 
 use crate::gateway::api_auth::UsageCredit;
 use crate::gateway::error::GatewayFault;
+use crate::gateway::generate_timeouts::ProgressDeadline;
 use crate::gateway::http::{GatewayApp, json_response, read_json_object};
 use crate::gateway::pool::AccountPool;
 use crate::gateway::provider::{
@@ -33,7 +34,8 @@ use crate::gateway::streaming_format::{
 use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample, now_iso};
 use crate::gateway::vertex_codec::{
     CompiledVertexRequest, VertexAction, build_vertex_generate_json, extract_vertex_api_key,
-    parse_vertex_route, translate_vertex_request, vertex_error_response, vertex_models_list_json,
+    parse_vertex_route, translate_vertex_request, vertex_error_json, vertex_error_response,
+    vertex_models_list_json,
 };
 use crate::openai::contract::ToolChoice;
 use crate::openai::stop_filter::StopSequenceFilter;
@@ -321,6 +323,8 @@ impl GatewayApp {
 
         tokio::spawn(async move {
             let _guard = active_guard;
+            let (mut deadline, mut progress) =
+                (deadline, ProgressDeadline::new(prep.progress_budget));
             let mut model_flight = ModelInFlightGuard::enter(
                 Arc::clone(&telemetry_mu),
                 compiled.normalized.model.id,
@@ -481,9 +485,12 @@ impl GatewayApp {
                                                         false,
                                                     ),
                                                 };
-                                                let ready = prep.tool_nonce.is_none()
+                                                let ready = (prep.tool_nonce.is_none()
                                                     || !emitted_text.is_empty()
-                                                    || tool_end >= PRE_COMMIT_TOOL_BUFFER_BYTES;
+                                                    || tool_end >= PRE_COMMIT_TOOL_BUFFER_BYTES)
+                                                    && !prep
+                                                        .generic_replies
+                                                        .holds(&emitted_text, &final_text);
                                                 if ready
                                                     && tool_end > raw_emitted.len()
                                                     && let Some(raw_prefix) =
@@ -537,6 +544,13 @@ impl GatewayApp {
                                     }
                                 }
                             }
+                            let thoughts = latest_thought.len();
+                            progress.observe(
+                                final_text.len(),
+                                thoughts,
+                                &mut deadline,
+                                &mut h2_stream,
+                            );
                             if stream_err.is_some() || completed || saw_code_exec || stop_matched {
                                 break;
                             }
@@ -616,8 +630,9 @@ impl GatewayApp {
                 {
                     stream_err = Some(e);
                 }
-                if stream_err.is_none() && final_text.is_empty() && !saw_code_exec {
-                    stream_err = Some(GatewayFault::new("EMPTY_NATIVE_RESPONSE", 502));
+                if stream_err.is_none() && !saw_code_exec {
+                    let (replies, telem) = (&prep.generic_replies, Some(telemetry_mu.as_ref()));
+                    stream_err = replies.finished_text_fault(&final_text, &account_id, telem);
                 }
                 if stream_err.is_none()
                     && let Some(ref nonce) = prep.tool_nonce
@@ -838,9 +853,7 @@ impl GatewayApp {
                 Ok(t) => t,
                 Err(err) => {
                     total_errors.fetch_add(1, Ordering::Relaxed);
-                    let err_json = json!({
-                        "error": { "code": err.http_status(), "message": err.to_string(), "status": "INTERNAL" }
-                    });
+                    let err_json = vertex_error_json(&err);
                     let _ = sse.send(Bytes::from(format!("data: {err_json}\n\n"))).await;
                     return;
                 }

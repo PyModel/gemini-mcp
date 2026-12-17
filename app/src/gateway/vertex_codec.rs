@@ -87,9 +87,9 @@ pub(crate) fn extract_vertex_api_key(
     Err(GatewayFault::new("API_KEY_REQUIRED", 401))
 }
 
-/// Formats a `GatewayFault` into the Google/Vertex AI JSON error envelope (`G-08`).
+/// The Google/Vertex AI JSON error envelope for `fault`, also sent as an in-stream SSE event.
 #[must_use]
-pub fn vertex_error_response(fault: &GatewayFault, retry_after_secs: Option<u64>) -> Response {
+pub fn vertex_error_json(fault: &GatewayFault) -> Value {
     let status = fault.http_status();
     let status_name = match status {
         400 | 413 => "INVALID_ARGUMENT",
@@ -101,13 +101,20 @@ pub fn vertex_error_response(fault: &GatewayFault, retry_after_secs: Option<u64>
         504 => "DEADLINE_EXCEEDED",
         _ => "INTERNAL",
     };
-    let payload = json!({
+    json!({
         "error": {
             "code": status,
             "message": fault.to_string(),
             "status": status_name,
         }
-    });
+    })
+}
+
+/// Formats a `GatewayFault` into the Google/Vertex AI JSON error envelope (`G-08`).
+#[must_use]
+pub fn vertex_error_response(fault: &GatewayFault, retry_after_secs: Option<u64>) -> Response {
+    let status = fault.http_status();
+    let payload = vertex_error_json(fault);
     if let Some(secs) = retry_after_secs {
         let s = secs.to_string();
         json_response(status, &payload, &[("Retry-After", s.as_str())])

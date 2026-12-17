@@ -5,6 +5,8 @@
 use std::collections::BTreeMap;
 
 use gemini_gateway::gateway::environment::parse_dotenv;
+use gemini_gateway::gateway::generate_timeouts::GenerateTimeouts;
+use gemini_gateway::gateway::generic_replies::GenericReplies;
 use gemini_gateway::gateway::http::{ApiPathAlias, resolve_api_alias};
 use gemini_gateway::gateway::native_tool_diag::{
     NativeToolMode, NativeToolTurnTracker, is_safe_web_url, is_thought_summary_status,
@@ -397,5 +399,56 @@ proptest! {
         let end = safe_streaming_trigger_end(&raw, emitted, strip);
         prop_assert!(end >= emitted && end <= raw.len());
         prop_assert!(raw.is_char_boundary(end));
+    }
+
+    #[test]
+    fn failure_reply_parser_never_panics_and_every_match_is_held_while_it_streams(
+        entries in prop::collection::vec("[^|]{0,40}", 0..6),
+        text in prop_oneof![
+            ".{0,80}",
+            Just("I seem to be encountering an error. Can I try something else for you?".to_string()),
+            Just(" 我只是一个语言模型，无法提供这方面的帮助。\n".to_string()),
+        ],
+    ) {
+        let raw = entries.join("|");
+        let (replies, ignored) = GenericReplies::parse(&raw);
+        prop_assert!(ignored.iter().all(|&i| i < entries.len()));
+        prop_assert!(ignored.windows(2).all(|w| w[0] < w[1]));
+        for entry in entries.iter().map(|e| e.trim()).filter(|e| !e.is_empty()) {
+            prop_assert!(replies.classify(entry).is_some(), "{entry:?} in {raw:?}");
+        }
+        if replies.classify(&text).is_some() {
+            for prefix in text.char_indices().filter_map(|(at, _)| text.get(..at)) {
+                prop_assert!(replies.holds("", prefix), "{prefix:?} of {text:?} leaks");
+            }
+            prop_assert!(replies.holds("", &text));
+        }
+        prop_assert!(!replies.holds("x", &text), "nothing is held after text was sent");
+    }
+
+    #[test]
+    fn generate_timeout_parser_never_panics_and_keeps_budgets_in_range(
+        entries in prop::collection::vec(
+            prop_oneof![
+                (
+                    prop_oneof![model_name(), Just("pro".to_string()), Just("flash-lite".to_string())],
+                    "-?[0-9]{0,5}|x",
+                )
+                    .prop_map(|(m, s)| format!("{m}={s}")),
+                ".{0,24}",
+            ],
+            0..6,
+        ),
+        model in model_name(),
+    ) {
+        let raw = entries.join(",");
+        let (timeouts, ignored) = GenerateTimeouts::parse(&raw);
+        let count = if raw.trim().is_empty() { 0 } else { raw.split(',').count() };
+        prop_assert!(ignored.iter().all(|&i| i < count));
+        prop_assert!(ignored.windows(2).all(|w| w[0] < w[1]));
+        if let Some(budget) = timeouts.get(&model) {
+            prop_assert!((1..=3_600).contains(&budget.as_secs()), "{raw}");
+            prop_assert!(canonical_key_model(&model).is_some());
+        }
     }
 }

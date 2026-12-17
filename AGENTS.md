@@ -79,6 +79,7 @@ The live end-to-end test runs the CLI and the HTTP gateway on loopback with mock
 - `app/tests/key_limit_regressions.rs` and `app/tests/key_scope_regressions.rs`: per-key limits. The first covers derived states, counting, activation, persistence and the key Admin API. The second covers allowed models, filtered model lists, bound accounts and MCP task ownership. Both use the recording upstream and admin harness in `app/tests/key_support/mod.rs`.
 - `app/tests/key_usage_regressions.rs`: per-key token usage on every text protocol (streamed and whole), `GATEWAY_TOKEN_PRICES` costs, null cost for unpriced models, persistence and `reset-usage`. Uses `key_support`.
 - `app/tests/model_mapping_regressions.rs`: model aliases on every protocol, asserted on the native mode and thinking level the upstream receives; alias validation, per-key alias visibility and persistence. Uses `key_support`.
+- `app/tests/upstream_failure_regressions.rs`: canned failure and refusal replies (`UPSTREAM_GENERIC_FAILURE`, `GATEWAY_FAILURE_REPLIES`) across Chat, Responses, Anthropic, Vertex and MCP, streamed hold and release, failover; `GATEWAY_GENERATE_TIMEOUTS` total and per-progress budgets with heartbeat frames. Uses its own scripted mock upstream.
 - `app/tests/property_regressions.rs`: `proptest` properties. Parsers of untrusted bytes or model text never panic, and encoders round-trip.
 - `openai-usage-rs/tests/js_properties.rs`: `proptest` properties of the JavaScript shim, and the check that both `js.rs` copies are identical.
 
@@ -114,6 +115,7 @@ The integration files are close to the 1,000-line cap. When one would go over, s
 - `gateway/http.rs`, `gateway/http/`: the Axum router, request parsing, security headers, embedded admin assets.
 - `gateway/mcp.rs`, `gateway/mcp_tasks.rs`: the `/mcp` JSON-RPC dispatcher and the persisted async task engine.
 - `gateway/provider.rs`, `gateway/streaming.rs`, `gateway/image_gen.rs`: upstream turns, SSE streaming, image generation.
+- `gateway/generic_replies.rs`, `gateway/generate_timeouts.rs`: canned upstream replies treated as failures (with the stream hold), and per-family turn budgets with the stream progress deadline. The four text loops (`provider.rs`, `streaming.rs`, `anthropic.rs`, `vertex.rs`) call them; keep them in step.
 - `gateway/pool.rs`: multi-account routing, cooldowns and failover.
 - `gateway/accounts.rs`, `gateway/accounts_loopback.rs`, `gateway/account_meta.rs`: OAuth login flows, the loopback callback, account metadata.
 - `gateway/state.rs`: `state.json` persistence, `scrypt`. Writes roll back in memory when the save fails. `state/keys.rs` holds API key records and their counted admission; `state/key_policy.rs` parses per-key limits; `state/model_mappings.rs` validates and stores model aliases.

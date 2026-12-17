@@ -15,11 +15,12 @@ use tokio::sync::mpsc;
 pub use crate::gateway::anthropic_codec::anthropic_error_response;
 use crate::gateway::anthropic_codec::{
     ActiveBlock, CompiledAnthropicRequest, PoolTierCaps, build_anthropic_message_json,
-    close_anthropic_block, emit_anthropic_text, emit_anthropic_thinking, extract_anthropic_api_key,
-    format_anthropic_sse, to_anthropic_tool_id, translate_anthropic_request,
+    emit_anthropic_text, emit_anthropic_thinking, extract_anthropic_api_key,
+    finish_anthropic_stream, format_anthropic_sse, translate_anthropic_request,
 };
 use crate::gateway::api_auth::UsageCredit;
 use crate::gateway::error::GatewayFault;
+use crate::gateway::generate_timeouts::ProgressDeadline;
 use crate::gateway::http::{GatewayApp, json_response, read_json_object};
 use crate::gateway::model_mapping::MappedTarget;
 use crate::gateway::pool::{AccountPool, account_supports_model};
@@ -34,8 +35,8 @@ use crate::gateway::provider::{
 use crate::gateway::state::random_hex;
 use crate::gateway::streaming::OwnedActiveGuard;
 use crate::gateway::streaming_format::{
-    AbortTelemetryGuard, ChannelByteStream, SseSender, compute_unsent_suffix,
-    next_chunk_or_disconnect, resolve_sse_keepalive_interval, safe_tool_raw_prefix_end,
+    AbortTelemetryGuard, ChannelByteStream, SseSender, next_chunk_or_disconnect,
+    resolve_sse_keepalive_interval, safe_tool_raw_prefix_end,
 };
 use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample, now_iso};
 use crate::openai::contract::ToolChoice;
@@ -335,6 +336,8 @@ impl GatewayApp {
 
         tokio::spawn(async move {
             let _guard = active_guard;
+            let (mut deadline, mut progress) =
+                (deadline, ProgressDeadline::new(prep.progress_budget));
             let mut model_flight = ModelInFlightGuard::enter(
                 Arc::clone(&telemetry_mu),
                 compiled.normalized.model.id,
@@ -520,9 +523,13 @@ impl GatewayApp {
                                                             false,
                                                         ),
                                                     };
-                                                    let ready = prep.tool_nonce.is_none()
+                                                    let ready = (prep.tool_nonce.is_none()
                                                         || !emitted_text.is_empty()
-                                                        || tool_end >= PRE_COMMIT_TOOL_BUFFER_BYTES;
+                                                        || tool_end
+                                                            >= PRE_COMMIT_TOOL_BUFFER_BYTES)
+                                                        && !prep
+                                                            .generic_replies
+                                                            .holds(&emitted_text, &final_text);
                                                     if ready
                                                         && tool_end > raw_emitted.len()
                                                         && let Some(raw_prefix) =
@@ -578,6 +585,13 @@ impl GatewayApp {
                                     }
                                 }
                             }
+                            let thoughts = latest_thought.len();
+                            progress.observe(
+                                final_text.len(),
+                                thoughts,
+                                &mut deadline,
+                                &mut h2_stream,
+                            );
                             if stream_err.is_some() || completed || saw_code_exec || stop_matched {
                                 break;
                             }
@@ -665,8 +679,9 @@ impl GatewayApp {
                 {
                     stream_err = Some(e);
                 }
-                if stream_err.is_none() && final_text.is_empty() && !saw_code_exec {
-                    stream_err = Some(GatewayFault::new("EMPTY_NATIVE_RESPONSE", 502));
+                if stream_err.is_none() && !saw_code_exec {
+                    let (replies, telem) = (&prep.generic_replies, Some(telemetry_mu.as_ref()));
+                    stream_err = replies.finished_text_fault(&final_text, &account_id, telem);
                 }
                 if stream_err.is_none()
                     && let Some(ref nonce) = prep.tool_nonce
@@ -906,80 +921,8 @@ impl GatewayApp {
                 compiled.tokens(&turn),
             );
 
-            let tail = compute_unsent_suffix(&turn.content, &emitted_text);
-            if !tail.is_empty()
-                && !emit_anthropic_text(&sse, &mut active_block, &mut next_block_idx, tail).await
-            {
-                return;
-            }
-            if !close_anthropic_block(&sse, &mut active_block).await {
-                return;
-            }
-            for call in &turn.calls {
-                let idx = next_block_idx;
-                next_block_idx += 1;
-                let cid =
-                    to_anthropic_tool_id(call.get("id").and_then(Value::as_str).unwrap_or(""));
-                let name = call
-                    .pointer("/function/name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let args_str = call
-                    .pointer("/function/arguments")
-                    .and_then(Value::as_str)
-                    .unwrap_or("{}");
-                let start_b = format_anthropic_sse(
-                    "content_block_start",
-                    &json!({
-                        "type": "content_block_start",
-                        "index": idx,
-                        "content_block": { "type": "tool_use", "id": cid, "name": name, "input": {} }
-                    }),
-                );
-                let delta_b = format_anthropic_sse(
-                    "content_block_delta",
-                    &json!({
-                        "type": "content_block_delta",
-                        "index": idx,
-                        "delta": { "type": "input_json_delta", "partial_json": args_str }
-                    }),
-                );
-                let stop_b = format_anthropic_sse(
-                    "content_block_stop",
-                    &json!({ "type": "content_block_stop", "index": idx }),
-                );
-                if !sse.send(Bytes::from(start_b)).await
-                    || !sse.send(Bytes::from(delta_b)).await
-                    || !sse.send(Bytes::from(stop_b)).await
-                {
-                    return;
-                }
-            }
-
-            let (stop_reason, stop_seq) = if !turn.calls.is_empty() {
-                ("tool_use", Value::Null)
-            } else if let Some(ref seq) = turn.matched_stop_sequence {
-                ("stop_sequence", Value::String(seq.clone()))
-            } else {
-                ("end_turn", Value::Null)
-            };
-            let output_tokens = turn
-                .usage
-                .as_ref()
-                .and_then(|u| u.get("completion_tokens").and_then(Value::as_u64))
-                .unwrap_or(1)
-                .max(1);
-            let md = format_anthropic_sse(
-                "message_delta",
-                &json!({
-                    "type": "message_delta",
-                    "delta": { "stop_reason": stop_reason, "stop_sequence": stop_seq },
-                    "usage": { "output_tokens": output_tokens }
-                }),
-            );
-            let ms_ev = format_anthropic_sse("message_stop", &json!({ "type": "message_stop" }));
-            let _ = sse.send(Bytes::from(md)).await;
-            let _ = sse.send(Bytes::from(ms_ev)).await;
+            let (block, next) = (&mut active_block, &mut next_block_idx);
+            finish_anthropic_stream(&sse, block, next, &emitted_text, &turn).await;
         });
 
         Ok(response)

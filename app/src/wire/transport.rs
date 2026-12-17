@@ -184,6 +184,11 @@ impl H2Stream {
         }
     }
 
+    /// Replaces the turn deadline that bounds later reads, such as after streamed progress.
+    pub fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+    }
+
     /// Reads optional HTTP/2 trailers once the body stream reaches EOF (`A-009`).
     /// Preserves remote `RST_STREAM`, early-close, and timeout diagnostics.
     pub async fn trailers(&mut self) -> Result<Option<HeaderMap>, GatewayFault> {

@@ -20,6 +20,7 @@ use crate::gateway::accounts::AccountManager;
 use crate::gateway::api_auth::UsageCredit;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
+use crate::gateway::generate_timeouts::ProgressDeadline;
 use crate::gateway::pool::AccountPool;
 use crate::gateway::provider::{
     CANDIDATE_FINISH_IDLE_TIMEOUT, OpenedCandidateStream, StreamOpenContext,
@@ -249,9 +250,12 @@ pub(crate) async fn start_streaming_chat_or_responses(
     let env_bg = env.clone();
     let prompt_chars = prep.prompt_chars;
     let downgrade_backoff_retries = prep.downgrade_backoff_retries;
+    let generic_replies = prep.generic_replies;
+    let mut progress = ProgressDeadline::new(prep.progress_budget);
 
     tokio::spawn(async move {
         let _active_slot = active_guard;
+        let mut deadline = deadline;
         let mut model_flight = ModelInFlightGuard::enter(
             Arc::clone(&telemetry_mu),
             normalized.model.id,
@@ -476,9 +480,11 @@ pub(crate) async fn start_streaming_chat_or_responses(
                                                     ),
                                                 };
                                                 // G-02: pre-commit hold when client tools are active prevents leaking short drift refusals.
-                                                let ready_to_commit = tool_nonce.is_none()
+                                                let ready_to_commit = (tool_nonce.is_none()
                                                     || !emitted_text.is_empty()
-                                                    || tool_end >= PRE_COMMIT_TOOL_BUFFER_BYTES;
+                                                    || tool_end >= PRE_COMMIT_TOOL_BUFFER_BYTES)
+                                                    && !generic_replies
+                                                        .holds(&emitted_text, &final_text);
                                                 if ready_to_commit
                                                     && tool_end > raw_emitted.len()
                                                     && let Some(raw_prefix) =
@@ -541,6 +547,13 @@ pub(crate) async fn start_streaming_chat_or_responses(
                                 }
                             }
                         }
+                        let thought_len = latest_thought.len();
+                        progress.observe(
+                            final_text.len(),
+                            thought_len,
+                            &mut deadline,
+                            &mut h2_stream,
+                        );
                         if stream_err.is_some() || completed || saw_code_exec || stop_matched {
                             break;
                         }
@@ -628,9 +641,10 @@ pub(crate) async fn start_streaming_chat_or_responses(
                 stream_err = Some(e);
             }
 
-            // A-009: empty completion-only stream is still an empty upstream response.
-            if stream_err.is_none() && final_text.is_empty() && !saw_code_exec {
-                stream_err = Some(GatewayFault::new("EMPTY_NATIVE_RESPONSE", 502));
+            // A-009: an empty or canned generic answer is an upstream failure, not content.
+            if stream_err.is_none() && !saw_code_exec {
+                let telem = Some(telemetry_mu.as_ref());
+                stream_err = generic_replies.finished_text_fault(&final_text, &account_id, telem);
             }
 
             // G-02: streaming tool-drift recovery (early silent retry OR mid-stream tool splice).

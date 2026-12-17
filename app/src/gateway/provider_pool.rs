@@ -12,6 +12,7 @@ use url::Url;
 use crate::gateway::accounts::AccountManager;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
+use crate::gateway::generic_replies::UPSTREAM_GENERIC_FAILURE;
 use crate::gateway::media_upload::{
     DEFAULT_SCOTTY_UPLOAD_ENDPOINT, ExtractedMediaItem, ResolvedAttachments,
     is_stale_blob_rejection, resolve_native_image_attachments,
@@ -796,7 +797,7 @@ pub(crate) fn should_failover_fault(policy: &PoolPolicy, fault: &GatewayFault) -
         "NATIVE_QUOTA_EXHAUSTED" | "NATIVE_QUOTA_INSUFFICIENT" => {
             policy.allow_quota_failover || policy.allow_failover || policy.allow_automatic_recovery
         }
-        "EMPTY_NATIVE_RESPONSE" => {
+        "EMPTY_NATIVE_RESPONSE" | UPSTREAM_GENERIC_FAILURE => {
             policy.allow_empty_response_failover
                 || policy.allow_failover
                 || policy.allow_automatic_recovery
