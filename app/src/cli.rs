@@ -652,6 +652,7 @@ async fn run_mcp_stdio_bridge(env: &EnvSnapshot) -> Result<CliOutcome, GatewayFa
             }
             let body = serde_json::to_vec(&parsed)
                 .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
+            let unary_deadline = std::time::Instant::now() + Duration::from_secs(300);
             let result = send_http1_stream(
                 &url_clone,
                 Method::POST,
@@ -736,9 +737,14 @@ async fn run_mcp_stdio_bridge(env: &EnvSnapshot) -> Result<CliOutcome, GatewayFa
                         }
                     } else {
                         let status = resp.status;
-                        let body_res = resp
-                            .collect_limited(MAX_MCP_RESPONSE_BYTES, Duration::from_secs(300))
-                            .await;
+                        let body_budget =
+                            unary_deadline.saturating_duration_since(std::time::Instant::now());
+                        let body_res = if body_budget.is_zero() {
+                            Err(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))
+                        } else {
+                            resp.collect_limited(MAX_MCP_RESPONSE_BYTES, body_budget)
+                                .await
+                        };
                         drop(active_cleanup);
                         let body = match body_res {
                             Ok(b) => b,

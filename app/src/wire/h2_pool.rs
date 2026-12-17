@@ -52,24 +52,31 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Atomic deadline + terminal fault state shared between [`H2Stream`] and `finish_h2_upload`.
+struct UploadState {
+    deadline: Instant,
+    fault: Option<GatewayFault>,
+}
+
 /// Shared state between [`H2Stream`] and a background full-duplex `finish_h2_upload` task so
 /// dynamic deadline extensions (`ProgressDeadline`) apply to the upload and upload deadline
-/// expiry wakes `H2Stream::next_chunk` immediately instead of stalling until turn timeout.
+/// expiry wakes `H2Stream::next_chunk` immediately without a deadline/fault TOCTOU race.
 pub(super) struct UploadWatch {
-    deadline: Arc<Mutex<Instant>>,
-    fault: Arc<Mutex<Option<GatewayFault>>>,
+    state: Arc<Mutex<UploadState>>,
     rx: watch::Receiver<bool>,
 }
 
 impl UploadWatch {
     pub(super) fn set_deadline(&self, new_deadline: Instant) {
-        if let Ok(mut dl) = self.deadline.lock() {
-            *dl = new_deadline;
+        if let Ok(mut st) = self.state.lock()
+            && st.fault.is_none()
+        {
+            st.deadline = new_deadline;
         }
     }
 
     pub(super) fn take_fault(&self) -> Option<GatewayFault> {
-        self.fault.lock().ok().and_then(|g| g.clone())
+        self.state.lock().ok().and_then(|st| st.fault.clone())
     }
 
     pub(super) async fn wait_failed(&mut self) -> Option<GatewayFault> {
@@ -187,12 +194,21 @@ pub(super) enum PooledOpenError {
     Terminal(GatewayFault),
 }
 
+/// Outcome broadcast to tasks waiting on an in-flight singleflight HTTP/2 dial.
+#[derive(Debug, Clone)]
+pub(super) enum DialOutcome {
+    Pending,
+    Ready,
+    Reelect,
+    Failed(GatewayFault),
+}
+
 /// Result of attempting to acquire a pooled connection or join an in-flight dial.
 pub(super) enum PoolAcquire {
     /// Live pooled handle with an already-acquired `ActiveStreamGuard` (immune to idle expiry).
     Ready(PooledH2Handle, ActiveStreamGuard),
-    /// Another task is currently dialing this key; wait on this channel then re-acquire.
-    WaitForDial(watch::Receiver<bool>),
+    /// Another task is currently dialing this key; wait on this channel for its [`DialOutcome`].
+    WaitForDial(watch::Receiver<DialOutcome>),
     /// Caller owns the singleflight dial slot for this key.
     Dial(DialInflightGuard),
 }
@@ -200,7 +216,7 @@ pub(super) enum PoolAcquire {
 /// RAII singleflight dial guard guaranteeing waiters are always woken even on error or cancel.
 pub(super) struct DialInflightGuard {
     key: H2PoolKey,
-    tx: Option<watch::Sender<bool>>,
+    tx: Option<watch::Sender<DialOutcome>>,
 }
 
 impl Drop for DialInflightGuard {
@@ -209,7 +225,7 @@ impl Drop for DialInflightGuard {
             if let Ok(mut state) = pool_state().lock() {
                 state.in_flight_dials.remove(&self.key);
             }
-            let _ = tx.send(true);
+            let _ = tx.send(DialOutcome::Reelect);
         }
     }
 }
@@ -217,7 +233,7 @@ impl Drop for DialInflightGuard {
 #[derive(Default)]
 struct PoolState {
     conns: HashMap<H2PoolKey, PooledH2Handle>,
-    in_flight_dials: HashMap<H2PoolKey, watch::Receiver<bool>>,
+    in_flight_dials: HashMap<H2PoolKey, watch::Receiver<DialOutcome>>,
 }
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
@@ -241,7 +257,7 @@ pub(super) fn acquire_or_join_dial(key: &H2PoolKey) -> Option<PoolAcquire> {
     if let Some(rx) = state.in_flight_dials.get(key) {
         return Some(PoolAcquire::WaitForDial(rx.clone()));
     }
-    let (tx, rx) = watch::channel(false);
+    let (tx, rx) = watch::channel(DialOutcome::Pending);
     state.in_flight_dials.insert(key.clone(), rx);
     Some(PoolAcquire::Dial(DialInflightGuard {
         key: key.clone(),
@@ -282,9 +298,25 @@ pub(super) fn finish_dial_and_acquire(
         state.in_flight_dials.remove(&dial_guard.key);
     }
     if let Some(tx) = dial_guard.tx.take() {
-        let _ = tx.send(true);
+        let _ = tx.send(DialOutcome::Ready);
     }
     active_guard
+}
+
+/// Completes a failed singleflight dial, removing the in-flight slot so future callers start fresh
+/// while sharing upstream dial faults with currently waiting peers (re-electing on caller-local timeouts).
+pub(super) fn fail_dial(mut dial_guard: DialInflightGuard, err: &GatewayFault) {
+    if let Ok(mut state) = pool_state().lock() {
+        state.in_flight_dials.remove(&dial_guard.key);
+    }
+    if let Some(tx) = dial_guard.tx.take() {
+        let outcome = if err.code == "NATIVE_TURN_TIMEOUT" {
+            DialOutcome::Reelect
+        } else {
+            DialOutcome::Failed(err.clone())
+        };
+        let _ = tx.send(outcome);
+    }
 }
 
 pub(super) async fn dial_pooled_h2(
@@ -584,22 +616,22 @@ pub(super) async fn send_h2_on_sender(
     let resp_headers = response.headers().clone();
     let (upload_guard, upload_watch) =
         if upload_offset < payload.len() && !is_early_terminal_rejection(status, &resp_headers) {
-            let shared_deadline = Arc::new(Mutex::new(deadline));
-            let shared_fault = Arc::new(Mutex::new(None));
+            let shared_state = Arc::new(Mutex::new(UploadState {
+                deadline,
+                fault: None,
+            }));
             let (tx, rx) = watch::channel(false);
             let task = tokio::spawn(finish_h2_upload(
                 send_stream,
                 payload,
                 upload_offset,
-                Arc::clone(&shared_deadline),
-                Arc::clone(&shared_fault),
+                Arc::clone(&shared_state),
                 tx,
             ));
             (
                 Some(AbortOnDrop::new(task)),
                 Some(UploadWatch {
-                    deadline: shared_deadline,
-                    fault: shared_fault,
+                    state: shared_state,
                     rx,
                 }),
             )
@@ -640,23 +672,26 @@ async fn finish_h2_upload(
     mut send_stream: h2::SendStream<Bytes>,
     payload: Bytes,
     mut offset: usize,
-    shared_deadline: Arc<Mutex<Instant>>,
-    shared_fault: Arc<Mutex<Option<GatewayFault>>>,
+    shared_state: Arc<Mutex<UploadState>>,
     notify_tx: watch::Sender<bool>,
 ) {
     while offset < payload.len() {
         let need = payload.len() - offset;
         send_stream.reserve_capacity(need);
-        let cur_deadline = shared_deadline
-            .lock()
-            .map_or_else(|_| Instant::now(), |g| *g);
-        let Ok(wait) = remaining(cur_deadline) else {
-            if let Ok(mut f) = shared_fault.lock() {
-                *f = Some(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504));
+        let wait = {
+            let Ok(mut st) = shared_state.lock() else {
+                send_stream.send_reset(h2::Reason::CANCEL);
+                return;
+            };
+            if let Ok(rem) = remaining(st.deadline) {
+                rem
+            } else {
+                st.fault = Some(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504));
+                drop(st);
+                let _ = notify_tx.send(true);
+                send_stream.send_reset(h2::Reason::CANCEL);
+                return;
             }
-            let _ = notify_tx.send(true);
-            send_stream.send_reset(h2::Reason::CANCEL);
-            return;
         };
         match tokio::time::timeout(
             wait,
@@ -676,19 +711,24 @@ async fn finish_h2_upload(
                 offset += take;
             }
             Err(_) => {
-                // Re-check dynamic deadline in case ProgressDeadline extended it while waiting.
-                let latest = shared_deadline
-                    .lock()
-                    .map_or_else(|_| Instant::now(), |g| *g);
-                if remaining(latest).is_ok() {
-                    continue;
+                // Atomically check extended deadline and record fault under one lock (zero TOCTOU).
+                let expired = {
+                    let Ok(mut st) = shared_state.lock() else {
+                        send_stream.send_reset(h2::Reason::CANCEL);
+                        return;
+                    };
+                    if remaining(st.deadline).is_ok() {
+                        false
+                    } else {
+                        st.fault = Some(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504));
+                        true
+                    }
+                };
+                if expired {
+                    let _ = notify_tx.send(true);
+                    send_stream.send_reset(h2::Reason::CANCEL);
+                    return;
                 }
-                if let Ok(mut f) = shared_fault.lock() {
-                    *f = Some(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504));
-                }
-                let _ = notify_tx.send(true);
-                send_stream.send_reset(h2::Reason::CANCEL);
-                return;
             }
             Ok(None | Some(Err(_))) => return,
         }
@@ -706,7 +746,9 @@ mod tests {
     use tokio::net::TcpListener;
     use url::Url;
 
+    use super::{DialOutcome, H2PoolKey, PoolAcquire, acquire_or_join_dial, fail_dial};
     use crate::gateway::environment::EnvSnapshot;
+    use crate::gateway::error::GatewayFault;
     use crate::wire::transport::{H2Keepalive, open_h2_stream};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -863,5 +905,35 @@ mod tests {
             t0.elapsed()
         );
         srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn singleflight_shares_upstream_dial_failure_with_waiters_and_allows_fresh_retry() {
+        let key = H2PoolKey::new("https", "dial-fail-test.invalid", 443, None);
+        let PoolAcquire::Dial(leader_guard) = acquire_or_join_dial(&key).unwrap() else {
+            panic!("first caller must own the singleflight dial");
+        };
+        let PoolAcquire::WaitForDial(mut waiter_rx) = acquire_or_join_dial(&key).unwrap() else {
+            panic!("second caller must wait on the in-flight dial");
+        };
+
+        let waiter = tokio::spawn(async move {
+            waiter_rx.changed().await.unwrap();
+            waiter_rx.borrow().clone()
+        });
+
+        fail_dial(
+            leader_guard,
+            &GatewayFault::new("PROXY_CONNECT_TIMEOUT", 504),
+        );
+        let outcome = waiter.await.unwrap();
+        match outcome {
+            DialOutcome::Failed(err) => assert_eq!(err.code, "PROXY_CONNECT_TIMEOUT"),
+            other => panic!("expected shared Failed(PROXY_CONNECT_TIMEOUT), got {other:?}"),
+        }
+
+        // Subsequent caller after failure must start a fresh dial slot.
+        let next = acquire_or_join_dial(&key).unwrap();
+        assert!(matches!(next, PoolAcquire::Dial(_)));
     }
 }

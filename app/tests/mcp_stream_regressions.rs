@@ -390,7 +390,7 @@ async fn mcp_sse_client_disconnect_cancels_upstream_and_frees_slot() {
 
     // Poll with a bounded deadline (no fixed sleep) until the sole concurrency slot is released.
     let deadline = Instant::now() + Duration::from_secs(3);
-    let second_body = loop {
+    let jbody = loop {
         let resp = gw
             .handle_with_remote(
                 Request::builder()
@@ -417,20 +417,28 @@ async fn mcp_sse_client_disconnect_cancels_upstream_and_frees_slot() {
                 lo,
             )
             .await;
-        if resp.status() == StatusCode::OK {
-            break axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-                .await
-                .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
+        let slot_busy = status == StatusCode::TOO_MANY_REQUESTS
+            || parsed.as_ref().is_some_and(|v| {
+                v["result"]["isError"] == json!(true)
+                    && v["result"]["content"][0]["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("MAX_CONCURRENT_REQUESTS"))
+            });
+        if status == StatusCode::OK && !slot_busy {
+            break parsed.unwrap();
         }
         assert!(
             Instant::now() < deadline,
-            "concurrency slot was not released promptly after MCP SSE disconnect (last status {})",
-            resp.status()
+            "concurrency slot was not released promptly after MCP SSE disconnect (status={status}, body={parsed:?})"
         );
         tokio::task::yield_now().await;
     };
 
-    let jbody: Value = serde_json::from_slice(&second_body).unwrap();
     assert_eq!(jbody["id"], json!(102));
     assert_eq!(
         jbody["result"]["content"][0]["text"],

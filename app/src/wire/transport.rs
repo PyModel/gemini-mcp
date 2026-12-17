@@ -24,9 +24,9 @@ use url::Url;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
 use crate::wire::h2_pool::{
-    AbortOnDrop, ActiveStreamGuard, H2_INITIAL_CONN_WINDOW, H2_INITIAL_STREAM_WINDOW,
+    AbortOnDrop, ActiveStreamGuard, DialOutcome, H2_INITIAL_CONN_WINDOW, H2_INITIAL_STREAM_WINDOW,
     H2_MAX_FRAME_SIZE, H2PoolKey, PoolAcquire, PooledOpenError, UploadWatch, acquire_or_join_dial,
-    dial_pooled_h2, evict_pooled_handle, finish_dial_and_acquire, open_stream_on_pooled,
+    dial_pooled_h2, evict_pooled_handle, fail_dial, finish_dial_and_acquire, open_stream_on_pooled,
     send_h2_on_sender,
 };
 use crate::wire::protobuf::MAX_MESSAGE_BYTES;
@@ -327,10 +327,12 @@ pub async fn open_h2_stream_with_method(
     if use_pool {
         let pool_key = H2PoolKey::new(target.scheme(), &bare_host, port, proxy.as_ref());
         let mut stale_retries = 0u8;
+        let mut joined_cold_dial = false;
         loop {
             match acquire_or_join_dial(&pool_key) {
                 Some(PoolAcquire::Ready(handle, active_guard)) => {
-                    let allow_retry = stale_retries < 1;
+                    // Never replay a POST on a freshly joined cold dial (matches dial owner rule).
+                    let allow_retry = !joined_cold_dial && stale_retries < 1;
                     match open_stream_on_pooled(
                         &handle,
                         active_guard,
@@ -347,6 +349,7 @@ pub async fn open_h2_stream_with_method(
                         Err(PooledOpenError::Stale) => {
                             evict_pooled_handle(&pool_key, handle.id);
                             stale_retries += 1;
+                            joined_cold_dial = false;
                         }
                         Err(PooledOpenError::Terminal(err)) => return Err(err),
                     }
@@ -356,9 +359,14 @@ pub async fn open_h2_stream_with_method(
                     if tokio::time::timeout(wait, rx.changed()).await.is_err() {
                         return Err(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504));
                     }
+                    match rx.borrow().clone() {
+                        DialOutcome::Failed(err) => return Err(err),
+                        DialOutcome::Ready => joined_cold_dial = true,
+                        DialOutcome::Reelect | DialOutcome::Pending => joined_cold_dial = false,
+                    }
                 }
                 Some(PoolAcquire::Dial(dial_guard)) => {
-                    let handle = dial_pooled_h2(
+                    let handle = match dial_pooled_h2(
                         pool_key.clone(),
                         target.scheme(),
                         &bare_host,
@@ -367,7 +375,14 @@ pub async fn open_h2_stream_with_method(
                         deadline,
                         keepalive,
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(h) => h,
+                        Err(err) => {
+                            fail_dial(dial_guard, &err);
+                            return Err(err);
+                        }
+                    };
                     let active_guard = finish_dial_and_acquire(dial_guard, handle.clone());
                     return open_stream_on_pooled(
                         &handle,

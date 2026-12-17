@@ -29,11 +29,14 @@ fn spawn_session_sse_keepalive(weak: mpsc::WeakSender<Result<Bytes, std::io::Err
             let Some(tx) = weak.upgrade() else {
                 break;
             };
-            if tx
-                .send(Ok(Bytes::from_static(b": keepalive\n\n")))
-                .await
-                .is_err()
-            {
+            if !matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))),
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
         }
