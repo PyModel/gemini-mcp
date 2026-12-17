@@ -265,6 +265,56 @@ pub fn run_env_cmd(
     Ok(CliOutcome::ExitOk)
 }
 
+fn open_private_append_log(path: &Path) -> Result<fs::File, GatewayFault> {
+    if let Some(parent) = path.parent() {
+        let clean = check_no_symlink_ancestors(parent, "UNSAFE_STATE_PATH")?;
+        if !clean.exists() {
+            fs::create_dir_all(&clean).map_err(|_| GatewayFault::new("UNSAFE_STATE_PATH", 503))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&clean, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(GatewayFault::new("UNSAFE_STATE_PATH", 503));
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+        .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))
+}
+
+async fn emit_already_running_if_healthy(
+    data_dir: &Path,
+    env: &EnvSnapshot,
+) -> Result<Option<CliOutcome>, GatewayFault> {
+    let Some(rec) = read_pid_record(data_dir)? else {
+        return Ok(None);
+    };
+    if StateStore::runtime_owns_pid(data_dir, rec.pid)? && probe_daemon_health(&rec.url, env).await
+    {
+        write_cli_output(json!({
+            "started": false,
+            "alreadyRunning": true,
+            "pid": rec.pid,
+            "url": rec.url,
+            "port": rec.port,
+            "logFile": rec.log_file,
+        }))?;
+        return Ok(Some(CliOutcome::ExitOk));
+    }
+    Ok(None)
+}
+
 pub async fn run_daemon_start(
     opts: &StartOptions,
     env: &EnvSnapshot,
@@ -286,15 +336,23 @@ pub async fn run_daemon_start(
             return Err(GatewayFault::new("DAEMON_ALREADY_RUNNING", 409));
         }
         remove_pid_record_if_pid(data_dir, rec.pid);
+    } else if StateStore::runtime_locked(data_dir)? {
+        // Another concurrent `start --daemon` holds the runtime lock and is finishing boot;
+        // wait briefly for its PID record and /health instead of spawning a doomed duplicate.
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some(outcome) = emit_already_running_if_healthy(data_dir, env).await? {
+                return Ok(outcome);
+            }
+            if !StateStore::runtime_locked(data_dir)? {
+                break;
+            }
+        }
     }
 
     let exe = std::env::current_exe().map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
     let log_path = log_file_path(data_dir);
-    write_private_file(&log_path, "")?;
-    let log_out = OpenOptions::new()
-        .append(true)
-        .open(&log_path)
-        .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
+    let log_out = open_private_append_log(&log_path)?;
     let log_err = log_out
         .try_clone()
         .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
@@ -331,9 +389,12 @@ pub async fn run_daemon_start(
     let pid = child.id();
 
     // Poll up to 4s for the child to write gateway.pid and respond on /health, failing fast
-    // if the spawned child exits early.
+    // if the spawned child exits early (unless a racing `start --daemon` winner became healthy).
     for _ in 0..40 {
         if child.try_wait().ok().flatten().is_some() {
+            if let Some(outcome) = emit_already_running_if_healthy(data_dir, env).await? {
+                return Ok(outcome);
+            }
             return Err(GatewayFault::new("DAEMON_START_FAILED", 500));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -353,6 +414,9 @@ pub async fn run_daemon_start(
         }
     }
     if child.try_wait().ok().flatten().is_some() {
+        if let Some(outcome) = emit_already_running_if_healthy(data_dir, env).await? {
+            return Ok(outcome);
+        }
         return Err(GatewayFault::new("DAEMON_START_FAILED", 500));
     }
     Err(GatewayFault::new("DAEMON_START_TIMEOUT", 504))
