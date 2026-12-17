@@ -551,4 +551,37 @@ proptest! {
             prop_assert!(canonical_key_model(&model).is_some());
         }
     }
+
+    #[test]
+    fn sse_event_decoder_never_panics_and_is_chunk_boundary_invariant(
+        bytes in prop::collection::vec(any::<u8>(), 0..512),
+        split_at in 0usize..512,
+    ) {
+        use gemini_gateway::wire::http1_stream::SseEventDecoder;
+
+        let mut single = SseEventDecoder::new(2048);
+        let mut out_single = single.push(&bytes);
+        if let Ok(ref mut evs) = out_single
+            && let Ok(Some(tail)) = single.finish()
+        {
+            evs.push(tail);
+        }
+
+        let cut = split_at.min(bytes.len());
+        let (left, right) = bytes.split_at(cut);
+        let mut chunked = SseEventDecoder::new(2048);
+        let out_chunked = chunked.push(left).and_then(|mut evs| {
+            evs.extend(chunked.push(right)?);
+            if let Some(tail) = chunked.finish()? {
+                evs.push(tail);
+            }
+            Ok(evs)
+        });
+
+        match (out_single, out_chunked) {
+            (Ok(a), Ok(b)) => prop_assert_eq!(a, b),
+            (Err(a), Err(b)) => prop_assert_eq!(a.code, b.code),
+            (a, b) => prop_assert!(false, "chunk split changed outcome: {a:?} vs {b:?}"),
+        }
+    }
 }

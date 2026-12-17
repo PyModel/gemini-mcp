@@ -281,3 +281,52 @@ async fn duplicate_in_flight_id_cannot_replace_the_original_request() -> io::Res
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdio_bridge_streams_sse_progress_notifications_and_final_reply() -> io::Result<()> {
+    use axum::body::Body;
+    use axum::response::Response;
+    use serde_json::json;
+
+    let app = Router::new().route(
+        "/mcp",
+        post(|Json(request): Json<Value>| async move {
+            let id = request["id"].clone();
+            let sse = format!(
+                ": connected\n\n: keepalive\n\nevent: message\ndata: {}\n\nevent: message\ndata: {}\n\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": { "progressToken": "tok-1", "progress": 1, "message": "working" }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "content": [{ "type": "text", "text": "SSE_STDIO_OK" }] }
+                }),
+            );
+            Response::builder()
+                .status(http::StatusCode::OK)
+                .header("Content-Type", "text/event-stream; charset=utf-8")
+                .body(Body::from(sse))
+                .unwrap()
+        }),
+    );
+    let (mut child, server) = bridge_with_mock(app).await?;
+    child.stdin.take().expect("bridge stdin").write_all(
+        br#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"ask_gemini","arguments":{"prompt":"hi"},"_meta":{"progressToken":"tok-1"}}}
+"#,
+    )?;
+    let out = child.wait_with_output()?;
+    server.abort();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let messages = serde_json::Deserializer::from_slice(&out.stdout)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(messages[0]["method"], "notifications/progress");
+    assert_eq!(messages[0]["params"]["progressToken"], "tok-1");
+    assert_eq!(messages[1]["id"], 42);
+    assert_eq!(messages[1]["result"]["content"][0]["text"], "SSE_STDIO_OK");
+    Ok(())
+}

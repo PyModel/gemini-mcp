@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod h2_pool;
+pub mod http1_stream;
 pub mod oauth;
 pub mod protobuf;
 pub mod proxy;

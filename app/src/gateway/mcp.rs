@@ -423,53 +423,107 @@ impl crate::gateway::http::GatewayApp {
                 };
                 let args = self.map_tool_args(tool_name, args)?;
                 let max_prompt = usize::try_from(settings.max_prompt_bytes).unwrap_or(0);
-                let outcome = if matches!(
+                if matches!(
                     tool_name,
                     "gemini_task_start" | "gemini_task_status" | "gemini_task_cancel"
                 ) {
-                    self.execute_mcp_task_tool(
-                        tool_name,
-                        &args,
-                        max_prompt,
-                        settings.thinking_policy(),
-                        grant,
-                    )
-                    .await
-                } else {
-                    self.execute_mcp_tool(&id, tool_name, &args, &settings, grant)
-                        .await
-                };
-                let mut extra_headers: Vec<(&str, &str)> = Vec::new();
-                let reply = match outcome {
-                    McpToolOutcome::Ok(v) => json_rpc_result(id, v),
-                    McpToolOutcome::InvalidParams(msg) => json_rpc_error(id, -32602, msg),
-                    McpToolOutcome::ExecutionError(e) => {
-                        if e.code == "SERVER_SHUTDOWN" {
-                            return Err(e);
-                        }
-                        let committed = e.is_generation_committed();
+                    let outcome = self
+                        .execute_mcp_task_tool(
+                            tool_name,
+                            &args,
+                            max_prompt,
+                            settings.thinking_policy(),
+                            grant,
+                        )
+                        .await;
+                    let (reply, committed) =
+                        crate::gateway::mcp_stream::format_mcp_tool_reply(id, outcome)?;
+                    let mut extra_headers: Vec<(&str, &str)> = Vec::new();
+                    if committed {
+                        extra_headers.push(("X-Should-Retry", "false"));
+                    }
+                    return Ok(json_response(200, &reply, &extra_headers));
+                }
+
+                // A-017 / A-018: validate arguments, model allowlist, and concurrency slot BEFORE
+                // committing either JSON 200 or Streamable HTTP SSE 200.
+                let prepared = match crate::gateway::mcp_tools::prepare_mcp_tool_call(
+                    tool_name,
+                    &args,
+                    settings.native_youtube_enabled,
+                    max_prompt,
+                    usize::try_from(settings.max_request_images).unwrap_or(0),
+                    settings.thinking_policy(),
+                ) {
+                    Ok(p) => p,
+                    Err(outcome) => {
+                        let (reply, committed) =
+                            crate::gateway::mcp_stream::format_mcp_tool_reply(id, outcome)?;
+                        let mut extra_headers: Vec<(&str, &str)> = Vec::new();
                         if committed {
                             extra_headers.push(("X-Should-Retry", "false"));
                         }
-                        let mut res_obj = Map::new();
-                        res_obj.insert("isError".into(), Value::Bool(true));
-                        res_obj.insert(
-                            "content".into(),
-                            json!([{ "type": "text", "text": e.format_mcp_error_text() }]),
-                        );
-                        if committed {
-                            res_obj.insert(
-                                "_meta".into(),
-                                json!({ "retryable": false, "generationCommitted": true }),
-                            );
-                        }
-                        json_rpc_result(id, Value::Object(res_obj))
-                    }
-                    // Propagate poisoned state / shutdown / internal server failures at HTTP layer (`A-017`).
-                    McpToolOutcome::InternalFault(e) | McpToolOutcome::Refused(e) => {
-                        return Err(e);
+                        return Ok(json_response(200, &reply, &extra_headers));
                     }
                 };
+                grant.check_model(prepared.native_model())?;
+                let slot = match self.acquire_concurrency_slot().await {
+                    Ok(slot) => slot,
+                    Err(e)
+                        if e.code == "SERVER_SHUTDOWN"
+                            || (e.http_status() == 500 && e.code == "INTERNAL_ERROR") =>
+                    {
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        let (reply, committed) = crate::gateway::mcp_stream::format_mcp_tool_reply(
+                            id,
+                            McpToolOutcome::ExecutionError(e),
+                        )?;
+                        let mut extra_headers: Vec<(&str, &str)> = Vec::new();
+                        if committed {
+                            extra_headers.push(("X-Should-Retry", "false"));
+                        }
+                        return Ok(json_response(200, &reply, &extra_headers));
+                    }
+                };
+                let run_ctx = crate::gateway::mcp_stream::McpToolRunContext {
+                    rpc_id: id.clone(),
+                    store: std::sync::Arc::clone(&self.store),
+                    accounts: std::sync::Arc::clone(&self.accounts),
+                    telemetry: std::sync::Arc::clone(&self.telemetry),
+                    total_errors: std::sync::Arc::clone(&self.metrics.total_errors),
+                    pool: grant.pool(&self.pool),
+                    endpoints: self.endpoints.clone(),
+                    env: self.env.clone(),
+                    credit: grant.usage_credit(),
+                    slot,
+                };
+                if session_mint == crate::gateway::mcp_sessions::McpSessionMint::MintOnInitialize
+                    && crate::gateway::mcp_stream::wants_mcp_sse_stream(headers)
+                {
+                    let progress_token = crate::gateway::mcp_stream::extract_progress_token(params);
+                    let keepalive =
+                        crate::gateway::streaming_format::resolve_sse_keepalive_interval(&self.env);
+                    let send_timeout =
+                        crate::gateway::streaming_format::resolve_sse_send_timeout(&self.env);
+                    return crate::gateway::mcp_stream::spawn_mcp_sse_tool_response(
+                        run_ctx,
+                        prepared,
+                        progress_token,
+                        req_session_id.as_deref(),
+                        keepalive,
+                        send_timeout,
+                    );
+                }
+                let outcome =
+                    crate::gateway::mcp_stream::run_prepared_mcp_tool(run_ctx, prepared).await;
+                let (reply, committed) =
+                    crate::gateway::mcp_stream::format_mcp_tool_reply(id, outcome)?;
+                let mut extra_headers: Vec<(&str, &str)> = Vec::new();
+                if committed {
+                    extra_headers.push(("X-Should-Retry", "false"));
+                }
                 return Ok(json_response(200, &reply, &extra_headers));
             }
         }
@@ -507,422 +561,6 @@ impl crate::gateway::http::GatewayApp {
                 }
             }
             None => Ok(empty_response(202, &[])),
-        }
-    }
-
-    async fn execute_mcp_tool(
-        &self,
-        rpc_id: &Value,
-        tool_name: &str,
-        args: &Value,
-        settings: &crate::gateway::state::GatewaySettings,
-        grant: &crate::gateway::api_auth::ApiGrant,
-    ) -> McpToolOutcome {
-        use std::sync::atomic::Ordering;
-        use std::time::Instant;
-
-        use crate::gateway::error::GatewayFault;
-        use crate::gateway::mcp_tools::{
-            PreparedMcpTool, format_mcp_image_result, format_mcp_music_result,
-            format_mcp_video_result, prepare_mcp_tool_call,
-        };
-        use crate::gateway::music_gen::execute_music_generation_with_limit;
-        use crate::gateway::native_tool_diag::format_mcp_citations_markdown;
-        use crate::gateway::provider::{execute_chat_turn, execute_image_generation};
-        use crate::gateway::state::TokenTally;
-        use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample, now_iso};
-        use crate::gateway::video_gen::execute_video_generation;
-
-        // A-017 / A-018: validate tool arguments BEFORE acquiring a concurrency slot.
-        let prepared = match prepare_mcp_tool_call(
-            tool_name,
-            args,
-            settings.native_youtube_enabled,
-            usize::try_from(settings.max_prompt_bytes).unwrap_or(0),
-            usize::try_from(settings.max_request_images).unwrap_or(0),
-            settings.thinking_policy(),
-        ) {
-            Ok(p) => p,
-            Err(outcome) => return outcome,
-        };
-        if let Err(e) = grant.check_model(prepared.native_model()) {
-            return McpToolOutcome::Refused(e);
-        }
-        let pool = grant.pool(&self.pool);
-
-        let _slot = match self.acquire_concurrency_slot().await {
-            Ok(slot) => slot,
-            Err(e)
-                if e.code == "SERVER_SHUTDOWN"
-                    || (e.http_status() == 500 && e.code == "INTERNAL_ERROR") =>
-            {
-                return McpToolOutcome::InternalFault(e);
-            }
-            Err(e) => return McpToolOutcome::ExecutionError(e),
-        };
-        let started = Instant::now();
-        let record_failovers =
-            |events: &[(String, String, String)], req_id: &str| -> Result<(), GatewayFault> {
-                if !events.is_empty() {
-                    let mut telem = self.telemetry.lock()?;
-                    for (from_id, to_id, reason) in events {
-                        telem.record_failover(from_id, to_id, reason, req_id);
-                    }
-                }
-                Ok(())
-            };
-        let record_media_telem = |id_prefix: &str,
-                                  model: String,
-                                  account_id: Option<String>,
-                                  output_bytes: usize,
-                                  err: Option<&GatewayFault>|
-         -> Result<(), GatewayFault> {
-            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            if err.is_some() {
-                self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-            }
-            let mut telem = self.telemetry.lock()?;
-            telem.record_request_with_metrics(
-                RequestSample {
-                    id: format!("{id_prefix}_{}", crate::gateway::state::random_hex(8)),
-                    at: now_iso(),
-                    path: "/mcp".into(),
-                    model,
-                    account_id,
-                    status: err.map_or(200, GatewayFault::http_status),
-                    duration_ms: elapsed_ms,
-                    error_code: err.map(|e| e.code.clone()),
-                },
-                u64::try_from(output_bytes).unwrap_or(u64::MAX),
-                0,
-            );
-            Ok(())
-        };
-
-        match prepared {
-            PreparedMcpTool::Chat {
-                chat_body,
-                norm,
-                is_search,
-                is_youtube,
-            } => {
-                let _model_flight = ModelInFlightGuard::enter(
-                    std::sync::Arc::clone(&self.telemetry),
-                    norm.model.id,
-                    None,
-                );
-                match execute_chat_turn(
-                    &self.store,
-                    &self.accounts,
-                    Some(&self.telemetry),
-                    &pool,
-                    &self.endpoints,
-                    &self.env,
-                    &chat_body,
-                    &norm,
-                    None,
-                )
-                .await
-                {
-                    Ok(out) => {
-                        let elapsed_ms =
-                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        if let Err(e) = record_failovers(&out.failover_events, &out.request_id) {
-                            return McpToolOutcome::InternalFault(e);
-                        }
-                        match self.telemetry.lock() {
-                            Ok(mut telem) => telem.record_request_with_metrics(
-                                RequestSample {
-                                    id: out.request_id,
-                                    at: now_iso(),
-                                    path: "/mcp".into(),
-                                    model: norm.model.id.into(),
-                                    account_id: Some(out.account_id),
-                                    status: 200,
-                                    duration_ms: elapsed_ms,
-                                    error_code: None,
-                                },
-                                out.turn.output_bytes(),
-                                u64::try_from(out.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
-                            ),
-                            Err(err) => return McpToolOutcome::InternalFault(err.into()),
-                        }
-                        let tokens = TokenTally::turn(&out.turn);
-                        grant
-                            .usage_credit()
-                            .record(&self.store, norm.model.id, tokens);
-                        let base_text = if out.turn.content.is_empty() {
-                            "(empty response)".to_string()
-                        } else {
-                            out.turn.content.clone()
-                        };
-                        let text = if is_search {
-                            format!(
-                                "{base_text}{}",
-                                format_mcp_citations_markdown(&out.turn.annotations)
-                            )
-                        } else {
-                            base_text
-                        };
-                        let mut meta = Map::new();
-                        meta.insert("model".into(), Value::String(out.turn.model));
-                        if is_search {
-                            meta.insert(
-                                "citations".into(),
-                                Value::from(out.turn.annotations.len()),
-                            );
-                        }
-                        if is_youtube
-                            && let Some(cleaned) = out
-                                .turn
-                                .native_youtube
-                                .as_ref()
-                                .and_then(|v| v.get("conversationCleanedUp"))
-                        {
-                            meta.insert("conversationCleanedUp".into(), cleaned.clone());
-                        }
-                        if let Some(usage) = out.turn.usage {
-                            meta.insert("usage".into(), usage);
-                        }
-                        if out.turn.incomplete {
-                            meta.insert("incomplete".into(), Value::Bool(true));
-                            let reason = out
-                                .turn
-                                .incomplete_details
-                                .as_ref()
-                                .and_then(|d| d.get("reason"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let prefix = if reason.is_empty() {
-                                "[INCOMPLETE]".to_string()
-                            } else {
-                                format!("[INCOMPLETE: {reason}]")
-                            };
-                            return McpToolOutcome::Ok(json!({
-                                "isError": true,
-                                "content": [{ "type": "text", "text": format!("{prefix} {text}") }],
-                                "_meta": Value::Object(meta),
-                            }));
-                        }
-                        McpToolOutcome::Ok(json!({
-                            "content": [{ "type": "text", "text": text }],
-                            "_meta": Value::Object(meta),
-                        }))
-                    }
-                    Err(e) => {
-                        if e.fault.code == "SERVER_SHUTDOWN"
-                            || (e.fault.http_status() == 500 && e.fault.code == "INTERNAL_ERROR")
-                        {
-                            return McpToolOutcome::InternalFault(e.fault);
-                        }
-                        self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                        if let Err(err) = record_failovers(&e.failover_events, &e.request_id) {
-                            return McpToolOutcome::InternalFault(err);
-                        }
-                        let elapsed_ms =
-                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        match self.telemetry.lock() {
-                            Ok(mut telem) => telem.record_request_with_metrics(
-                                RequestSample {
-                                    id: e.request_id,
-                                    at: now_iso(),
-                                    path: "/mcp".into(),
-                                    model: norm.model.id.into(),
-                                    account_id: None,
-                                    status: e.fault.http_status(),
-                                    duration_ms: elapsed_ms,
-                                    error_code: Some(e.fault.code.clone()),
-                                },
-                                0,
-                                u64::try_from(e.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
-                            ),
-                            Err(err) => return McpToolOutcome::InternalFault(err.into()),
-                        }
-                        McpToolOutcome::ExecutionError(e.fault)
-                    }
-                }
-            }
-            PreparedMcpTool::Image(req) => {
-                match execute_image_generation(
-                    &self.store,
-                    &self.accounts,
-                    Some(&self.telemetry),
-                    &pool,
-                    &self.endpoints,
-                    &self.env,
-                    &req,
-                )
-                .await
-                {
-                    Ok(img) => match format_mcp_image_result(&img) {
-                        Ok(payload) => {
-                            if let Err(e) = record_media_telem(
-                                "mcp_img",
-                                req.model,
-                                Some(img.account_id),
-                                img.bytes_len,
-                                None,
-                            ) {
-                                return McpToolOutcome::InternalFault(e);
-                            }
-                            McpToolOutcome::Ok(payload)
-                        }
-                        Err(err) => {
-                            if let Err(e) = record_media_telem(
-                                "mcp_img",
-                                req.model,
-                                Some(img.account_id),
-                                0,
-                                Some(&err),
-                            ) {
-                                return McpToolOutcome::InternalFault(e);
-                            }
-                            McpToolOutcome::ExecutionError(err)
-                        }
-                    },
-                    Err(err) => {
-                        if err.code == "SERVER_SHUTDOWN"
-                            || (err.http_status() == 500 && err.code == "INTERNAL_ERROR")
-                        {
-                            return McpToolOutcome::InternalFault(err);
-                        }
-                        if let Err(e) =
-                            record_media_telem("mcp_img", req.model, None, 0, Some(&err))
-                        {
-                            return McpToolOutcome::InternalFault(e);
-                        }
-                        McpToolOutcome::ExecutionError(err)
-                    }
-                }
-            }
-            PreparedMcpTool::Music(req) => {
-                match execute_music_generation_with_limit(
-                    &self.store,
-                    &self.accounts,
-                    Some(&self.telemetry),
-                    &pool,
-                    &self.endpoints,
-                    &self.env,
-                    &req,
-                    Some(MAX_HTTP_MCP_INLINE_MUSIC_BYTES),
-                )
-                .await
-                {
-                    Ok(music) => match format_mcp_music_result(&music, rpc_id) {
-                        Ok(payload) => {
-                            if let Err(e) = record_media_telem(
-                                "mcp_mus",
-                                req.model,
-                                Some(music.account_id),
-                                music.bytes_len,
-                                None,
-                            ) {
-                                return McpToolOutcome::InternalFault(e);
-                            }
-                            McpToolOutcome::Ok(payload)
-                        }
-                        Err(err) => {
-                            if let Err(e) = record_media_telem(
-                                "mcp_mus",
-                                req.model,
-                                Some(music.account_id),
-                                0,
-                                Some(&err),
-                            ) {
-                                return McpToolOutcome::InternalFault(e);
-                            }
-                            McpToolOutcome::ExecutionError(err)
-                        }
-                    },
-                    Err(mut err) => {
-                        if matches!(
-                            err.code.as_str(),
-                            "GENERATED_MEDIA_TOO_LARGE" | "GENERATED_IMAGE_TOO_LARGE"
-                        ) {
-                            err = GatewayFault::new("MCP_MUSIC_RESPONSE_TOO_LARGE", 502)
-                                .with_generation_committed(true)
-                                .with_public_message(format!(
-                                    "Generated music track exceeds HTTP /mcp inline delivery limit ({MAX_HTTP_MCP_INLINE_MUSIC_BYTES} bytes)."
-                                ));
-                        }
-                        if err.code == "SERVER_SHUTDOWN"
-                            || (err.http_status() == 500 && err.code == "INTERNAL_ERROR")
-                        {
-                            return McpToolOutcome::InternalFault(err);
-                        }
-                        if let Err(e) =
-                            record_media_telem("mcp_mus", req.model, None, 0, Some(&err))
-                        {
-                            return McpToolOutcome::InternalFault(e);
-                        }
-                        McpToolOutcome::ExecutionError(err)
-                    }
-                }
-            }
-            PreparedMcpTool::Video(req) => {
-                match execute_video_generation(
-                    &self.store,
-                    &self.accounts,
-                    Some(&self.telemetry),
-                    &pool,
-                    &self.endpoints,
-                    &self.env,
-                    &req,
-                    MAX_HTTP_MCP_INLINE_VIDEO_BYTES,
-                )
-                .await
-                {
-                    Ok(video) => match format_mcp_video_result(&video, rpc_id) {
-                        Ok(payload) => {
-                            if let Err(e) = record_media_telem(
-                                "mcp_vid",
-                                req.model,
-                                Some(video.account_id),
-                                video.bytes_len,
-                                None,
-                            ) {
-                                return McpToolOutcome::InternalFault(e);
-                            }
-                            McpToolOutcome::Ok(payload)
-                        }
-                        Err(err) => {
-                            if let Err(e) = record_media_telem(
-                                "mcp_vid",
-                                req.model,
-                                Some(video.account_id),
-                                0,
-                                Some(&err),
-                            ) {
-                                return McpToolOutcome::InternalFault(e);
-                            }
-                            McpToolOutcome::ExecutionError(err)
-                        }
-                    },
-                    Err(mut err) => {
-                        if matches!(
-                            err.code.as_str(),
-                            "GENERATED_MEDIA_TOO_LARGE" | "GENERATED_IMAGE_TOO_LARGE"
-                        ) {
-                            err = GatewayFault::new("MCP_VIDEO_RESPONSE_TOO_LARGE", 502)
-                                .with_generation_committed(true)
-                                .with_public_message(format!(
-                                    "Generated video exceeds HTTP /mcp inline delivery limit ({MAX_HTTP_MCP_INLINE_VIDEO_BYTES} bytes)."
-                                ));
-                        }
-                        if err.code == "SERVER_SHUTDOWN"
-                            || (err.http_status() == 500 && err.code == "INTERNAL_ERROR")
-                        {
-                            return McpToolOutcome::InternalFault(err);
-                        }
-                        if let Err(e) =
-                            record_media_telem("mcp_vid", req.model, None, 0, Some(&err))
-                        {
-                            return McpToolOutcome::InternalFault(e);
-                        }
-                        McpToolOutcome::ExecutionError(err)
-                    }
-                }
-            }
         }
     }
 }

@@ -14,9 +14,38 @@ use crate::gateway::state::random_hex;
 
 const MAX_MCP_SESSIONS: usize = 64;
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+const MCP_SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+fn spawn_session_sse_keepalive(weak: mpsc::WeakSender<Result<Bytes, std::io::Error>>) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let mut ticker = tokio::time::interval(MCP_SSE_KEEPALIVE_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let Some(tx) = weak.upgrade() else {
+                break;
+            };
+            if !matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))),
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
+                break;
+            }
+        }
+    });
+}
 
 struct SessionEntry {
     last_seen: Instant,
+    is_legacy_sse: bool,
     sse_tx: Option<mpsc::Sender<Result<Bytes, std::io::Error>>>,
 }
 
@@ -63,6 +92,7 @@ impl McpSessionManager {
             id.clone(),
             SessionEntry {
                 last_seen: Instant::now(),
+                is_legacy_sse: false,
                 sse_tx: None,
             },
         );
@@ -85,10 +115,12 @@ impl McpSessionManager {
             "event: endpoint\ndata: /messages?sessionId={id}\n\n"
         ));
         let _ = tx.try_send(Ok(endpoint_ev));
+        spawn_session_sse_keepalive(tx.downgrade());
         map.insert(
             id.clone(),
             SessionEntry {
                 last_seen: Instant::now(),
+                is_legacy_sse: true,
                 sse_tx: Some(tx),
             },
         );
@@ -111,6 +143,7 @@ impl McpSessionManager {
         entry.last_seen = Instant::now();
         let (tx, rx) = mpsc::channel(32);
         let _ = tx.try_send(Ok(Bytes::from_static(b": connected\n\n")));
+        spawn_session_sse_keepalive(tx.downgrade());
         entry.sse_tx = Some(tx);
         Ok(rx)
     }
@@ -126,6 +159,29 @@ impl McpSessionManager {
             .get_mut(session_id)
             .ok_or_else(|| GatewayFault::new("MCP_SESSION_NOT_FOUND", 404))?;
         entry.last_seen = Instant::now();
+        Ok(())
+    }
+
+    /// Verifies that a Legacy SSE session is still connected before running `POST /messages`.
+    /// Returns `410 MCP_SSE_DISCONNECTED` (and reclaims the slot) if the `/sse` reader dropped.
+    pub fn touch_legacy_sse(&self, session_id: &str) -> Result<(), GatewayFault> {
+        if !is_valid_session_id(session_id) {
+            return Err(GatewayFault::new("MCP_SESSION_NOT_FOUND", 404));
+        }
+        let mut map = self.sessions.lock()?;
+        let now = Instant::now();
+        if let Some(entry) = map.get(session_id)
+            && now.duration_since(entry.last_seen) < SESSION_IDLE_TTL
+            && entry.sse_tx.as_ref().is_none_or(mpsc::Sender::is_closed)
+        {
+            map.remove(session_id);
+            return Err(GatewayFault::new("MCP_SSE_DISCONNECTED", 410));
+        }
+        sweep_sessions(&mut map);
+        let entry = map
+            .get_mut(session_id)
+            .ok_or_else(|| GatewayFault::new("MCP_SESSION_NOT_FOUND", 404))?;
+        entry.last_seen = now;
         Ok(())
     }
 
@@ -180,7 +236,18 @@ impl McpSessionManager {
 
 fn sweep_sessions(map: &mut BTreeMap<String, SessionEntry>) {
     let now = Instant::now();
-    map.retain(|_, v| now.duration_since(v.last_seen) < SESSION_IDLE_TTL);
+    map.retain(|_, v| {
+        if now.duration_since(v.last_seen) >= SESSION_IDLE_TTL {
+            return false;
+        }
+        if v.sse_tx.as_ref().is_some_and(mpsc::Sender::is_closed) {
+            if v.is_legacy_sse {
+                return false;
+            }
+            v.sse_tx = None;
+        }
+        true
+    });
 }
 
 impl crate::gateway::http::GatewayApp {
@@ -244,7 +311,7 @@ impl crate::gateway::http::GatewayApp {
             })
             .filter(|s| is_valid_session_id(s))
             .ok_or_else(|| GatewayFault::bad_request("INVALID_SESSION_ID"))?;
-        self.mcp_sessions.touch(&session_id)?;
+        self.mcp_sessions.touch_legacy_sse(&session_id)?;
 
         // Reuse the canonical POST /mcp JSON-RPC handler without minting a duplicate session (`G-17`).
         let resp = self
@@ -268,5 +335,32 @@ impl crate::gateway::http::GatewayApp {
             ));
         }
         Ok(empty_response(202, &[]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reclaims_closed_legacy_sse_sessions_while_enforcing_live_capacity() {
+        let mgr = McpSessionManager::default();
+        let mut live_rxs = Vec::new();
+        for _ in 0..MAX_MCP_SESSIONS {
+            let (_id, rx) = mgr.create_sse_session().unwrap();
+            live_rxs.push(rx);
+        }
+        assert_eq!(mgr.active_session_count(), MAX_MCP_SESSIONS);
+        let err = mgr.create_sse_session().unwrap_err();
+        assert_eq!(err.code, "MCP_SESSION_CAPACITY");
+        assert_eq!(err.http_status(), 429);
+
+        // Drop 4 disconnected legacy SSE clients; new sessions must reclaim them immediately.
+        live_rxs.truncate(MAX_MCP_SESSIONS - 4);
+        for _ in 0..4 {
+            let (_id, rx) = mgr.create_sse_session().unwrap();
+            live_rxs.push(rx);
+        }
+        assert_eq!(mgr.active_session_count(), MAX_MCP_SESSIONS);
     }
 }

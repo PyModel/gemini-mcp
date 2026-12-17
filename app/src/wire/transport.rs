@@ -24,9 +24,9 @@ use url::Url;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
 use crate::wire::h2_pool::{
-    AbortOnDrop, ActiveStreamGuard, H2_INITIAL_CONN_WINDOW, H2_INITIAL_STREAM_WINDOW,
-    H2_MAX_FRAME_SIZE, H2PoolKey, PooledH2Handle, PooledOpenError, evict_pooled_handle,
-    get_pooled_handle, handshake_pooled_h2, insert_pooled_handle, open_stream_on_pooled,
+    AbortOnDrop, ActiveStreamGuard, DialOutcome, H2_INITIAL_CONN_WINDOW, H2_INITIAL_STREAM_WINDOW,
+    H2_MAX_FRAME_SIZE, H2PoolKey, PoolAcquire, PooledOpenError, UploadWatch, acquire_or_join_dial,
+    dial_pooled_h2, evict_pooled_handle, fail_dial, finish_dial_and_acquire, open_stream_on_pooled,
     send_h2_on_sender,
 };
 use crate::wire::protobuf::MAX_MESSAGE_BYTES;
@@ -96,7 +96,7 @@ pub fn build_h2_tls_config() -> Result<Arc<ClientConfig>, GatewayFault> {
         .clone()
 }
 
-fn build_http1_tls_config() -> Result<Arc<ClientConfig>, GatewayFault> {
+pub(super) fn build_http1_tls_config() -> Result<Arc<ClientConfig>, GatewayFault> {
     static H1_TLS: OnceLock<Result<Arc<ClientConfig>, GatewayFault>> = OnceLock::new();
     H1_TLS
         .get_or_init(|| build_tls_config(vec![b"http/1.1".to_vec()]))
@@ -130,6 +130,7 @@ pub struct H2Stream {
     _conn_guard: Option<AbortOnDrop>,
     _active_stream: Option<ActiveStreamGuard>,
     _upload_guard: Option<AbortOnDrop>,
+    upload_watch: Option<UploadWatch>,
 }
 
 impl std::fmt::Debug for H2Stream {
@@ -153,6 +154,7 @@ impl H2Stream {
         conn_guard: Option<AbortOnDrop>,
         active_stream: Option<ActiveStreamGuard>,
         upload_guard: Option<AbortOnDrop>,
+        upload_watch: Option<UploadWatch>,
     ) -> Self {
         Self {
             status,
@@ -164,6 +166,7 @@ impl H2Stream {
             _conn_guard: conn_guard,
             _active_stream: active_stream,
             _upload_guard: upload_guard,
+            upload_watch,
         }
     }
 
@@ -172,12 +175,24 @@ impl H2Stream {
         &mut self,
         idle_wait: Option<Duration>,
     ) -> Result<H2ChunkPoll, GatewayFault> {
+        if let Some(fault) = self.upload_watch.as_ref().and_then(UploadWatch::take_fault) {
+            return Err(fault);
+        }
         let left = remaining(self.deadline)?;
         let (wait, is_idle_bound) = match idle_wait {
             Some(iw) if iw < left => (iw, true),
             _ => (left, false),
         };
-        match tokio::time::timeout(wait, self.body.data()).await {
+        let poll_res = if let Some(ref mut watch) = self.upload_watch {
+            tokio::select! {
+                biased;
+                res = tokio::time::timeout(wait, self.body.data()) => res,
+                Some(fault) = watch.wait_failed() => return Err(fault),
+            }
+        } else {
+            tokio::time::timeout(wait, self.body.data()).await
+        };
+        match poll_res {
             Ok(Some(Ok(chunk))) => {
                 let elapsed =
                     u64::try_from(self.opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -188,16 +203,24 @@ impl H2Stream {
                     .map_err(|_| GatewayFault::new("NATIVE_STREAM_FAILED", 502))?;
                 Ok(H2ChunkPoll::Data(chunk))
             }
-            Ok(Some(Err(err))) => Err(map_h2_error(&err)),
+            Ok(Some(Err(err))) => {
+                if let Some(fault) = self.upload_watch.as_ref().and_then(UploadWatch::take_fault) {
+                    return Err(fault);
+                }
+                Err(map_h2_error(&err))
+            }
             Ok(None) => Ok(H2ChunkPoll::Eof),
             Err(_) if is_idle_bound => Ok(H2ChunkPoll::IdleTimeout),
             Err(_) => Err(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504)),
         }
     }
 
-    /// Replaces the turn deadline that bounds later reads, such as after streamed progress.
+    /// Replaces the turn deadline that bounds later reads and any active background upload.
     pub fn set_deadline(&mut self, deadline: Instant) {
         self.deadline = deadline;
+        if let Some(ref watch) = self.upload_watch {
+            watch.set_deadline(deadline);
+        }
     }
 
     /// Reads optional HTTP/2 trailers once the body stream reaches EOF (`A-009`).
@@ -303,42 +326,86 @@ pub async fn open_h2_stream_with_method(
 
     if use_pool {
         let pool_key = H2PoolKey::new(target.scheme(), &bare_host, port, proxy.as_ref());
-        if let Some(handle) = get_pooled_handle(&pool_key) {
-            match open_stream_on_pooled(
-                &handle,
-                method.clone(),
-                target,
-                headers.clone(),
-                payload.clone(),
-                deadline,
-                true,
-            )
-            .await
-            {
-                Ok(stream) => return Ok(stream),
-                Err(PooledOpenError::Stale) => {
-                    evict_pooled_handle(&pool_key, handle.id);
+        let mut stale_retries = 0u8;
+        let mut joined_cold_dial = false;
+        loop {
+            match acquire_or_join_dial(&pool_key) {
+                Some(PoolAcquire::Ready(handle, active_guard)) => {
+                    // Never replay a POST on a freshly joined cold dial (matches dial owner rule).
+                    let allow_retry = !joined_cold_dial && stale_retries < 1;
+                    match open_stream_on_pooled(
+                        &handle,
+                        active_guard,
+                        method.clone(),
+                        target,
+                        headers.clone(),
+                        payload.clone(),
+                        deadline,
+                        allow_retry,
+                    )
+                    .await
+                    {
+                        Ok(stream) => return Ok(stream),
+                        Err(PooledOpenError::Stale) => {
+                            evict_pooled_handle(&pool_key, handle.id);
+                            stale_retries += 1;
+                            joined_cold_dial = false;
+                        }
+                        Err(PooledOpenError::Terminal(err)) => return Err(err),
+                    }
                 }
-                Err(PooledOpenError::Terminal(err)) => return Err(err),
+                Some(PoolAcquire::WaitForDial(mut rx)) => {
+                    let wait = remaining(deadline)?;
+                    if tokio::time::timeout(wait, rx.changed()).await.is_err() {
+                        return Err(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504));
+                    }
+                    match rx.borrow().clone() {
+                        DialOutcome::Failed(err) => return Err(err),
+                        DialOutcome::Ready => joined_cold_dial = true,
+                        DialOutcome::Reelect | DialOutcome::Pending => joined_cold_dial = false,
+                    }
+                }
+                Some(PoolAcquire::Dial(dial_guard)) => {
+                    let handle = match dial_pooled_h2(
+                        pool_key.clone(),
+                        target.scheme(),
+                        &bare_host,
+                        port,
+                        proxy.as_ref(),
+                        deadline,
+                        keepalive,
+                    )
+                    .await
+                    {
+                        Ok(h) => h,
+                        Err(err) => {
+                            fail_dial(dial_guard, &err);
+                            return Err(err);
+                        }
+                    };
+                    let active_guard = finish_dial_and_acquire(dial_guard, handle.clone());
+                    return open_stream_on_pooled(
+                        &handle,
+                        active_guard,
+                        method,
+                        target,
+                        headers,
+                        payload,
+                        deadline,
+                        false,
+                    )
+                    .await
+                    .map_err(|e| match e {
+                        PooledOpenError::Stale => {
+                            GatewayFault::new("NATIVE_STREAM_CLOSED_EARLY", 502)
+                                .with_transport_closed_early()
+                        }
+                        PooledOpenError::Terminal(err) => err,
+                    });
+                }
+                None => break,
             }
         }
-        let handle = dial_pooled_h2(
-            target.scheme(),
-            &bare_host,
-            port,
-            proxy.as_ref(),
-            deadline,
-            keepalive,
-        )
-        .await?;
-        insert_pooled_handle(pool_key, handle.clone());
-        return open_stream_on_pooled(&handle, method, target, headers, payload, deadline, false)
-            .await
-            .map_err(|e| match e {
-                PooledOpenError::Stale => GatewayFault::new("NATIVE_STREAM_CLOSED_EARLY", 502)
-                    .with_transport_closed_early(),
-                PooledOpenError::Terminal(err) => err,
-            });
     }
 
     if target.scheme() == "http" {
@@ -721,7 +788,7 @@ pub(super) fn remaining(deadline: Instant) -> Result<Duration, GatewayFault> {
     Ok(deadline - now)
 }
 
-async fn establish_connect_tunnel(
+pub(super) async fn establish_connect_tunnel(
     proxy: &ProxyConfig,
     target_host: &str,
     target_port: u16,
@@ -810,52 +877,6 @@ where
     Ok(upgraded)
 }
 
-async fn dial_pooled_h2(
-    scheme: &str,
-    bare_host: &str,
-    port: u16,
-    proxy: Option<&ProxyConfig>,
-    deadline: Instant,
-    keepalive: H2Keepalive,
-) -> Result<PooledH2Handle, GatewayFault> {
-    if scheme == "http" {
-        let tcp = tokio::time::timeout(remaining(deadline)?, TcpStream::connect((bare_host, port)))
-            .await
-            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
-            .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
-        let _ = tcp.set_nodelay(true);
-        return handshake_pooled_h2(tcp, deadline, keepalive).await;
-    }
-
-    let tls_cfg = build_h2_tls_config()?;
-    let server_name = ServerName::try_from(bare_host.to_string())
-        .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
-    let connector = TlsConnector::from(tls_cfg);
-
-    if let Some(proxy_cfg) = proxy {
-        let upgraded = establish_connect_tunnel(proxy_cfg, bare_host, port, deadline).await?;
-        let tls = tokio::time::timeout(
-            remaining(deadline)?,
-            connector.connect(server_name, TokioIo::new(upgraded)),
-        )
-        .await
-        .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
-        .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
-        handshake_pooled_h2(tls, deadline, keepalive).await
-    } else {
-        let tcp = tokio::time::timeout(remaining(deadline)?, TcpStream::connect((bare_host, port)))
-            .await
-            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
-            .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
-        let _ = tcp.set_nodelay(true);
-        let tls = tokio::time::timeout(remaining(deadline)?, connector.connect(server_name, tcp))
-            .await
-            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
-            .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
-        handshake_pooled_h2(tls, deadline, keepalive).await
-    }
-}
-
 async fn open_h2_over_stream<S>(
     stream: S,
     method: Method,
@@ -921,6 +942,7 @@ where
         opened_at,
         last_inbound_ms,
         Some(conn_guard),
+        None,
         None,
         false,
     )

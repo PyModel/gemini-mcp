@@ -143,6 +143,10 @@ impl SseSender {
         self.tx.is_closed()
     }
 
+    pub async fn closed(&self) {
+        self.tx.closed().await;
+    }
+
     /// Sleeps for the full `wait` duration while aborting immediately on client disconnect and
     /// emitting periodic keepalives so multi-second quota backoffs stay below client idle limits.
     pub async fn sleep_or_disconnect(

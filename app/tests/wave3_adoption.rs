@@ -765,3 +765,144 @@ fn stale_daemon_pid_reused_by_another_process_does_not_block_start() {
     assert_eq!(error["error"]["code"], "DAEMON_START_FAILED");
     assert!(read_pid_record(&data_dir).unwrap().is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_daemon_start_race_is_idempotent_and_preserves_log() {
+    use std::process::{Command, ExitStatus, Stdio};
+
+    // Capture launcher stdout/stderr in files (never pipes) so Windows grandchild
+    // handle inheritance cannot keep pipe write ends open and hang `.output()`.
+    fn run_cli_capture(cmd: &mut Command, dir: &Path, tag: &str) -> (ExitStatus, Vec<u8>, Vec<u8>) {
+        let out_path = dir.join(format!("{tag}.stdout"));
+        let err_path = dir.join(format!("{tag}.stderr"));
+        let out_file = fs::File::create(&out_path).unwrap();
+        let err_file = fs::File::create(&err_path).unwrap();
+        let status = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out_file))
+            .stderr(Stdio::from(err_file))
+            .status()
+            .unwrap();
+        let stdout = fs::read(&out_path).unwrap_or_default();
+        let stderr = fs::read(&err_path).unwrap_or_default();
+        (status, stdout, stderr)
+    }
+
+    struct StopGuard<'a> {
+        bin: &'a str,
+        dir: PathBuf,
+    }
+    impl Drop for StopGuard<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new(self.bin)
+                .arg("stop")
+                .env("GATEWAY_DATA_DIR", &self.dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
+    let tmp = TempDir::new("daemon-race");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(tmp.path()).unwrap();
+    let bin = env!("CARGO_BIN_EXE_gemini-gateway");
+
+    let (init_status, _init_out, init_err) = run_cli_capture(
+        Command::new(bin)
+            .arg("init")
+            .env("GATEWAY_DATA_DIR", &data_dir),
+        tmp.path(),
+        "init",
+    );
+    assert!(
+        init_status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init_err)
+    );
+
+    let _guard = StopGuard {
+        bin,
+        dir: data_dir.clone(),
+    };
+
+    let log_path = data_dir.join("gateway.log");
+    fs::write(&log_path, "{\"event\":\"prior.entry\"}\n").unwrap();
+
+    let d1 = data_dir.clone();
+    let d2 = data_dir.clone();
+    let t1 = tmp.path().to_path_buf();
+    let t2 = tmp.path().to_path_buf();
+    let h1 = tokio::task::spawn_blocking(move || {
+        run_cli_capture(
+            Command::new(bin)
+                .args(["start", "--daemon", "--auto-port"])
+                .env("GATEWAY_DATA_DIR", &d1),
+            &t1,
+            "race1",
+        )
+    });
+    let h2 = tokio::task::spawn_blocking(move || {
+        run_cli_capture(
+            Command::new(bin)
+                .args(["start", "--daemon", "--auto-port"])
+                .env("GATEWAY_DATA_DIR", &d2),
+            &t2,
+            "race2",
+        )
+    });
+    let (r1, r2) = tokio::join!(h1, h2);
+    let (s1, out1, err1) = r1.unwrap();
+    let (s2, out2, err2) = r2.unwrap();
+    assert!(
+        s1.success(),
+        "race1 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out1),
+        String::from_utf8_lossy(&err1)
+    );
+    assert!(
+        s2.success(),
+        "race2 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out2),
+        String::from_utf8_lossy(&err2)
+    );
+    let j1: Value = serde_json::from_slice(&out1).unwrap();
+    let j2: Value = serde_json::from_slice(&out2).unwrap();
+    assert_eq!(
+        j1["pid"], j2["pid"],
+        "both racing starts must agree on the single winning daemon pid: {j1} vs {j2}"
+    );
+    let started_count = [j1["started"].as_bool(), j2["started"].as_bool()]
+        .into_iter()
+        .filter(|&v| v == Some(true))
+        .count();
+    let already_count = [
+        j1["alreadyRunning"].as_bool(),
+        j2["alreadyRunning"].as_bool(),
+    ]
+    .into_iter()
+    .filter(|&v| v == Some(true))
+    .count();
+    assert_eq!(started_count, 1);
+    assert_eq!(already_count, 1);
+
+    let log_text = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log_text.contains("prior.entry"),
+        "append-only daemon log must never be truncated on startup"
+    );
+
+    let (stop_status, _stop_out, stop_err) = run_cli_capture(
+        Command::new(bin)
+            .arg("stop")
+            .env("GATEWAY_DATA_DIR", &data_dir),
+        tmp.path(),
+        "stop",
+    );
+    assert!(
+        stop_status.success(),
+        "stop failed: {}",
+        String::from_utf8_lossy(&stop_err)
+    );
+}
