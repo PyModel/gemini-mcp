@@ -9,7 +9,7 @@ description = "Pure-Rust JSON Schema compilation and validation for gemini-gatew
 
 [dependencies]
 serde_json.workspace = true
-num-bigint = "0.4"
+num-bigint = "0.5"
 
 [lints]
 workspace = true
