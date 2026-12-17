@@ -25,7 +25,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 openai-usage-rs = { path = "../openai-usage-rs", default-features = false }
 prompt-tool-schema-rs = { path = "../prompt-tool-schema-rs", default-features = false }
-rand = "0.9"
+rand = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = "1"
