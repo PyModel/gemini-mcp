@@ -29,10 +29,10 @@ pub struct DaemonPidRecord {
     pub log_file: String,
 }
 
-/// How long `start --daemon` waits for a daemon, its own or a racing launcher's, to answer `/health`.
-const DAEMON_START_BUDGET: Duration = Duration::from_secs(4);
-/// How long `start --daemon` waits for a booting lock holder before it spawns its own child.
-const DAEMON_PRESPAWN_WAIT: Duration = Duration::from_secs(2);
+/// How long `start --daemon` waits for a booting server, or for its own child, to answer `/health`.
+const DAEMON_START_BUDGET: Duration = Duration::from_secs(6);
+/// How long a launcher waits for another launcher: its two start budgets plus probe slack.
+const DAEMON_LAUNCHER_WAIT: Duration = Duration::from_secs(15);
 const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Options parsed for `gemini-gateway start`.
@@ -271,7 +271,7 @@ pub fn run_env_cmd(
     Ok(CliOutcome::ExitOk)
 }
 
-fn open_private_append_log(path: &Path) -> Result<fs::File, GatewayFault> {
+fn open_private_append(path: &Path) -> Result<fs::File, GatewayFault> {
     if let Some(parent) = path.parent() {
         let clean = check_no_symlink_ancestors(parent, "UNSAFE_STATE_PATH")?;
         if !clean.exists() {
@@ -299,47 +299,88 @@ fn open_private_append_log(path: &Path) -> Result<fs::File, GatewayFault> {
         .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))
 }
 
-async fn emit_already_running_if_healthy(
-    data_dir: &Path,
-    env: &EnvSnapshot,
-) -> Result<Option<CliOutcome>, GatewayFault> {
-    let Some(rec) = read_pid_record(data_dir)? else {
-        return Ok(None);
-    };
-    if StateStore::runtime_owns_pid(data_dir, rec.pid)? && probe_daemon_health(&rec.url, env).await
-    {
-        write_cli_output(json!({
-            "started": false,
-            "alreadyRunning": true,
-            "pid": rec.pid,
-            "url": rec.url,
-            "port": rec.port,
-            "logFile": rec.log_file,
-        }))?;
-        return Ok(Some(CliOutcome::ExitOk));
-    }
-    Ok(None)
+/// The data directory's server runtime, as `start --daemon` observes it.
+enum RuntimeState {
+    /// No process holds the runtime lock. A stale `gateway.pid` has been removed.
+    Stopped,
+    /// A process holds the runtime lock but has not yet published a healthy `gateway.pid`.
+    /// This state is transient while a server boots, so callers re-observe it.
+    Booting,
+    Healthy(DaemonPidRecord),
 }
 
-/// Waits until `deadline` for a daemon started by another process to answer `/health`.
-/// Returns `None` as soon as no process holds the runtime lock, or when the deadline passes.
-async fn await_racing_daemon(
+/// Classifies the runtime once. Path and PID file faults propagate unchanged.
+async fn observe_runtime(data_dir: &Path, env: &EnvSnapshot) -> Result<RuntimeState, GatewayFault> {
+    let Some(rec) = read_pid_record(data_dir)? else {
+        return Ok(if StateStore::runtime_locked(data_dir)? {
+            RuntimeState::Booting
+        } else {
+            RuntimeState::Stopped
+        });
+    };
+    match StateStore::runtime_owns_pid(data_dir, rec.pid) {
+        Ok(true) if probe_daemon_health(&rec.url, env).await => Ok(RuntimeState::Healthy(rec)),
+        Ok(true) => Ok(RuntimeState::Booting),
+        Ok(false) => {
+            remove_pid_record_if_pid(data_dir, rec.pid);
+            Ok(RuntimeState::Stopped)
+        }
+        // Another process holds the lock and has not yet replaced this stale record.
+        Err(err) if err.code == "STATE_IN_USE" => Ok(RuntimeState::Booting),
+        Err(err) => Err(err),
+    }
+}
+
+/// Re-observes the runtime until it leaves `Booting` or `deadline` passes.
+async fn settle_runtime(
     data_dir: &Path,
     env: &EnvSnapshot,
     deadline: tokio::time::Instant,
-) -> Result<Option<CliOutcome>, GatewayFault> {
+) -> Result<RuntimeState, GatewayFault> {
     loop {
-        match emit_already_running_if_healthy(data_dir, env).await {
-            Ok(Some(outcome)) => return Ok(Some(outcome)),
-            Ok(None) => {}
-            // The lock holder has not yet replaced a stale `gateway.pid`: it is still booting.
-            Err(err) if err.code == "STATE_IN_USE" => {}
-            Err(err) => return Err(err),
-        }
-        if !StateStore::runtime_locked(data_dir)? || tokio::time::Instant::now() >= deadline {
-            return Ok(None);
+        let state = observe_runtime(data_dir, env).await?;
+        if !matches!(state, RuntimeState::Booting) || tokio::time::Instant::now() >= deadline {
+            return Ok(state);
         }
         tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+    }
+}
+
+fn report_daemon(rec: &DaemonPidRecord, started: bool) -> Result<CliOutcome, GatewayFault> {
+    write_cli_output(json!({
+        "started": started,
+        "alreadyRunning": !started,
+        "pid": rec.pid,
+        "url": rec.url,
+        "port": rec.port,
+        "logFile": rec.log_file,
+    }))?;
+    Ok(CliOutcome::ExitOk)
+}
+
+/// Serializes `start --daemon` launchers on one data directory, so a launcher never spawns a
+/// child that must lose the runtime lock and never probes that lock while another child boots.
+/// The lock is released when the returned file is dropped; spawned children do not inherit it.
+async fn acquire_launcher_lock(
+    data_dir: &Path,
+    deadline: tokio::time::Instant,
+) -> Result<fs::File, GatewayFault> {
+    use std::fs::TryLockError;
+
+    let file = open_private_append(&data_dir.join("daemon-start.lock"))?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(GatewayFault::new("DAEMON_START_IN_PROGRESS", 409));
+            }
+            Err(TryLockError::Error(_)) => {
+                return Err(GatewayFault::new("STATE_LOCK_UNAVAILABLE", 503));
+            }
+        }
     }
 }
 
@@ -348,34 +389,20 @@ pub async fn run_daemon_start(
     env: &EnvSnapshot,
     data_dir: &Path,
 ) -> Result<CliOutcome, GatewayFault> {
-    if let Some(rec) = read_pid_record(data_dir)? {
-        if StateStore::runtime_owns_pid(data_dir, rec.pid)? {
-            if probe_daemon_health(&rec.url, env).await {
-                write_cli_output(json!({
-                    "started": false,
-                    "alreadyRunning": true,
-                    "pid": rec.pid,
-                    "url": rec.url,
-                    "port": rec.port,
-                    "logFile": rec.log_file,
-                }))?;
-                return Ok(CliOutcome::ExitOk);
-            }
-            return Err(GatewayFault::new("DAEMON_ALREADY_RUNNING", 409));
-        }
-        remove_pid_record_if_pid(data_dir, rec.pid);
-    } else if StateStore::runtime_locked(data_dir)? {
-        // Another concurrent `start --daemon` holds the runtime lock and is finishing boot;
-        // wait briefly for its PID record and /health instead of spawning a doomed duplicate.
-        let deadline = tokio::time::Instant::now() + DAEMON_PRESPAWN_WAIT;
-        if let Some(outcome) = await_racing_daemon(data_dir, env, deadline).await? {
-            return Ok(outcome);
-        }
+    let _launcher =
+        acquire_launcher_lock(data_dir, tokio::time::Instant::now() + DAEMON_LAUNCHER_WAIT).await?;
+    // A server that is still booting gets the full budget to become healthy; spawning beside
+    // it would only start a duplicate that must lose the runtime lock.
+    let deadline = tokio::time::Instant::now() + DAEMON_START_BUDGET;
+    match settle_runtime(data_dir, env, deadline).await? {
+        RuntimeState::Healthy(rec) => return report_daemon(&rec, false),
+        RuntimeState::Booting => return Err(GatewayFault::new("DAEMON_ALREADY_RUNNING", 409)),
+        RuntimeState::Stopped => {}
     }
 
     let exe = std::env::current_exe().map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
     let log_path = log_file_path(data_dir);
-    let log_out = open_private_append_log(&log_path)?;
+    let log_out = open_private_append(&log_path)?;
     let log_err = log_out
         .try_clone()
         .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
@@ -411,15 +438,18 @@ pub async fn run_daemon_start(
         .map_err(|_| GatewayFault::new("DAEMON_SPAWN_FAILED", 500))?;
     let pid = child.id();
 
-    // Wait for the child to write gateway.pid and answer /health. A child that exits early
-    // usually lost the runtime lock to a racing `start --daemon`: report that winner once it is
-    // healthy, and fail fast when no other process holds the lock.
+    // Wait for the child to write gateway.pid and answer /health. This loop does not probe the
+    // runtime lock, so it cannot make the child's own lock attempt fail. A child that exits
+    // early fails fast when no process holds the lock; if another process does (a server
+    // started outside this launcher), report that server once it is healthy.
     let deadline = tokio::time::Instant::now() + DAEMON_START_BUDGET;
     loop {
         if child.try_wait().ok().flatten().is_some() {
-            return await_racing_daemon(data_dir, env, deadline)
-                .await?
-                .ok_or_else(|| GatewayFault::new("DAEMON_START_FAILED", 500));
+            return match settle_runtime(data_dir, env, deadline).await? {
+                RuntimeState::Healthy(rec) => report_daemon(&rec, false),
+                RuntimeState::Stopped => Err(GatewayFault::new("DAEMON_START_FAILED", 500)),
+                RuntimeState::Booting => Err(GatewayFault::new("DAEMON_START_TIMEOUT", 504)),
+            };
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(GatewayFault::new("DAEMON_START_TIMEOUT", 504));
@@ -429,15 +459,7 @@ pub async fn run_daemon_start(
             && rec.pid == pid
             && probe_daemon_health(&rec.url, env).await
         {
-            write_cli_output(json!({
-                "started": true,
-                "alreadyRunning": false,
-                "pid": rec.pid,
-                "url": rec.url,
-                "port": rec.port,
-                "logFile": rec.log_file,
-            }))?;
-            return Ok(CliOutcome::ExitOk);
+            return report_daemon(&rec, true);
         }
     }
 }
