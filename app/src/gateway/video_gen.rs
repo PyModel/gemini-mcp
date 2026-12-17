@@ -61,6 +61,9 @@ const THUMBNAIL_SUPPLEMENTAL_CAP: Duration = Duration::from_secs(15);
 const MIN_SUPPLEMENTAL_BUDGET: Duration = Duration::from_millis(500);
 const VIDEO_UPLOAD_CAP: Duration = Duration::from_secs(60);
 
+/// Native chat model every video request runs on; per-key model allowlists apply to it.
+pub(crate) const VIDEO_NATIVE_MODEL: &str = "gemini-hydrogen";
+
 /// Executes native Veo video (`mp4`) or animated GIF (`gif`) generation with optional I2V/R2V
 /// reference images, `GetConversationTurn` async polling, confirmed-Free account exclusion,
 /// irreversible `generation_committed` boundaries, and best-effort `DeleteConversation` cleanup.
@@ -81,7 +84,7 @@ pub async fn execute_video_generation(
         let list = eligible_candidates_for_model_with_policy(
             &store,
             pool,
-            Some("gemini-hydrogen"),
+            Some(VIDEO_NATIVE_MODEL),
             None,
             true,
         );

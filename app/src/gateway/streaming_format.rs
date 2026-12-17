@@ -1,6 +1,7 @@
 //! Pure SSE chunk formatting, backpressure sender, and prefix-hold helpers shared by
 //! `streaming.rs` (`Chat Completions` and `Responses` streaming).
 
+use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +13,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use bytes::Bytes;
 use futures_core::Stream;
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
@@ -268,6 +270,251 @@ pub(crate) fn format_stream_error_event(
     format_responses_event("response.failed", resp_seq, payload)
 }
 
+/// Stateful thought/reasoning accumulator shared by streaming and non-streaming turns (`G-04`).
+///
+/// Supports cumulative prefix frames, growing multi-step blocks, independent non-prefix thought
+/// blocks, and duplicate suppression while guaranteeing `concat(deltas) == full_text()`.
+#[derive(Debug, Default, Clone)]
+pub struct ThoughtAccumulator {
+    accumulated: String,
+    last_raw: String,
+}
+
+impl ThoughtAccumulator {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resets per-attempt thought state before a fresh retry or account failover.
+    pub fn reset(&mut self) {
+        self.accumulated.clear();
+        self.last_raw.clear();
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.accumulated.is_empty()
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.accumulated
+    }
+
+    /// Ingests one frame's decoded thoughts and returns the newly added delta (if any).
+    pub fn push(&mut self, thoughts: &[String]) -> Option<String> {
+        if thoughts.is_empty() {
+            return None;
+        }
+        let joined: Cow<'_, str> = match thoughts {
+            [only] => Cow::Borrowed(only.as_str()),
+            many => Cow::Owned(many.join("\n")),
+        };
+        if joined.is_empty() {
+            return None;
+        }
+        if self.accumulated.is_empty() {
+            self.accumulated.push_str(&joined);
+            self.last_raw.clear();
+            self.last_raw.push_str(&joined);
+            return Some(joined.into_owned());
+        }
+        if joined.as_ref() == self.last_raw.as_str() || joined.as_ref() == self.accumulated.as_str()
+        {
+            return None;
+        }
+        if let Some(delta) = joined.strip_prefix(&self.accumulated) {
+            if delta.is_empty() {
+                return None;
+            }
+            let delta_owned = delta.to_string();
+            self.accumulated.push_str(&delta_owned);
+            self.last_raw.clear();
+            self.last_raw.push_str(&joined);
+            return Some(delta_owned);
+        }
+        if !self.last_raw.is_empty()
+            && let Some(delta) = joined.strip_prefix(&self.last_raw)
+        {
+            if delta.is_empty() {
+                return None;
+            }
+            let delta_owned = delta.to_string();
+            self.accumulated.push_str(&delta_owned);
+            self.last_raw.clear();
+            self.last_raw.push_str(&joined);
+            return Some(delta_owned);
+        }
+        if self.accumulated.starts_with(joined.as_ref())
+            || self.last_raw.starts_with(joined.as_ref())
+        {
+            return None;
+        }
+        let needs_nl = !self.accumulated.ends_with('\n') && !joined.starts_with('\n');
+        let mut delta = String::with_capacity(joined.len() + usize::from(needs_nl));
+        if needs_nl {
+            delta.push('\n');
+        }
+        delta.push_str(&joined);
+        self.accumulated.push_str(&delta);
+        self.last_raw.clear();
+        self.last_raw.push_str(&joined);
+        Some(delta)
+    }
+}
+
+#[derive(Serialize)]
+struct ChatChunkChoice<'a, D: Serialize> {
+    index: u8,
+    delta: D,
+    finish_reason: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct ChatChunkEnvelope<'a, D: Serialize> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_search: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_youtube: Option<&'a Value>,
+    choices: [ChatChunkChoice<'a, D>; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<()>,
+}
+
+#[derive(Serialize)]
+struct ContentDelta<'a> {
+    content: &'a str,
+}
+
+#[derive(Serialize)]
+struct ReasoningDelta<'a> {
+    reasoning_content: &'a str,
+}
+
+#[derive(Serialize)]
+struct RoleDelta {
+    role: &'static str,
+}
+
+#[derive(Serialize)]
+struct EmptyDelta {}
+
+fn serialize_sse_data<T: Serialize>(value: &T, capacity_hint: usize) -> Bytes {
+    let mut buf = Vec::with_capacity(capacity_hint);
+    buf.extend_from_slice(b"data: ");
+    if serde_json::to_writer(&mut buf, value).is_err() {
+        return Bytes::new();
+    }
+    buf.extend_from_slice(b"\n\n");
+    Bytes::from(buf)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal typed SSE chunk formatter"
+)]
+fn format_chat_chunk_typed<D: Serialize>(
+    id: &str,
+    created: u64,
+    model: &str,
+    reasoning_effort: Option<&str>,
+    native_search: Option<&Value>,
+    native_youtube: Option<&Value>,
+    delta: D,
+    finish_reason: Option<&str>,
+    include_usage: bool,
+    extra_hint: usize,
+) -> Bytes {
+    let env = ChatChunkEnvelope {
+        id,
+        object: "chat.completion.chunk",
+        created,
+        model,
+        reasoning_effort,
+        native_search: finish_reason.and(native_search),
+        native_youtube: finish_reason.and(native_youtube),
+        choices: [ChatChunkChoice {
+            index: 0,
+            delta,
+            finish_reason,
+        }],
+        usage: include_usage.then_some(()),
+    };
+    serialize_sse_data(&env, 192 + extra_hint)
+}
+
+pub(crate) fn format_chat_role_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    reasoning_effort: Option<&str>,
+    include_usage: bool,
+) -> Bytes {
+    format_chat_chunk_typed(
+        id,
+        created,
+        model,
+        reasoning_effort,
+        None,
+        None,
+        RoleDelta { role: "assistant" },
+        None,
+        include_usage,
+        16,
+    )
+}
+
+pub(crate) fn format_chat_content_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    reasoning_effort: Option<&str>,
+    content: &str,
+    include_usage: bool,
+) -> Bytes {
+    format_chat_chunk_typed(
+        id,
+        created,
+        model,
+        reasoning_effort,
+        None,
+        None,
+        ContentDelta { content },
+        None,
+        include_usage,
+        content.len(),
+    )
+}
+
+pub(crate) fn format_chat_reasoning_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    reasoning_effort: Option<&str>,
+    reasoning_content: &str,
+    include_usage: bool,
+) -> Bytes {
+    format_chat_chunk_typed(
+        id,
+        created,
+        model,
+        reasoning_effort,
+        None,
+        None,
+        ReasoningDelta { reasoning_content },
+        None,
+        include_usage,
+        reasoning_content.len(),
+    )
+}
+
 #[expect(clippy::too_many_arguments, reason = "internal SSE chunk formatter")]
 pub(crate) fn format_chat_chunk(
     id: &str,
@@ -277,41 +524,22 @@ pub(crate) fn format_chat_chunk(
     native_search: Option<&Value>,
     native_youtube: Option<&Value>,
     delta: Value,
-    finish_reason: Value,
+    finish_reason: Option<&str>,
     include_usage: bool,
 ) -> String {
-    let mut chunk = Map::new();
-    chunk.insert("id".into(), Value::String(id.to_string()));
-    chunk.insert(
-        "object".into(),
-        Value::String("chat.completion.chunk".into()),
+    let bytes = format_chat_chunk_typed(
+        id,
+        created,
+        model,
+        reasoning_effort,
+        native_search,
+        native_youtube,
+        delta,
+        finish_reason,
+        include_usage,
+        64,
     );
-    chunk.insert("created".into(), Value::from(created));
-    chunk.insert("model".into(), Value::String(model.to_string()));
-    if let Some(eff) = reasoning_effort {
-        chunk.insert("reasoning_effort".into(), Value::String(eff.to_string()));
-    }
-    if !finish_reason.is_null() {
-        if let Some(ns) = native_search {
-            chunk.insert("native_search".into(), ns.clone());
-        }
-        if let Some(ny) = native_youtube {
-            chunk.insert("native_youtube".into(), ny.clone());
-        }
-    }
-    let choice = Map::from_iter([
-        ("index".to_owned(), Value::from(0)),
-        ("delta".to_owned(), delta),
-        ("finish_reason".to_owned(), finish_reason),
-    ]);
-    chunk.insert("choices".into(), Value::Array(vec![Value::Object(choice)]));
-    if include_usage {
-        chunk.insert("usage".into(), Value::Null);
-    }
-    match serde_json::to_string(&Value::Object(chunk)) {
-        Ok(line) => format!("data: {line}\n\n"),
-        Err(_) => String::new(),
-    }
+    String::from_utf8(bytes.to_vec()).unwrap_or_default()
 }
 
 /// Computes the remaining unsent suffix of `final_content` after `emitted` bytes were already
@@ -447,18 +675,15 @@ pub(crate) async fn emit_text_delta(
     delta: &str,
 ) -> bool {
     if is_chat {
-        let evt = format_chat_chunk(
+        let evt = format_chat_content_chunk(
             chat_id,
             created,
             model_id,
             requested_effort,
-            None,
-            None,
-            json!({ "content": delta }),
-            Value::Null,
+            delta,
             include_usage,
         );
-        return sse.send(Bytes::from(evt)).await;
+        return sse.send(evt).await;
     }
     if !*resp_msg_opened {
         let mut added = Map::new();
@@ -516,18 +741,15 @@ pub(crate) async fn emit_chat_terminal_sse(
         turn.content.as_str()
     };
     if !tail.is_empty() {
-        let evt = format_chat_chunk(
+        let evt = format_chat_content_chunk(
             chat_id,
             created,
             model_id,
             requested_effort,
-            None,
-            None,
-            json!({ "content": tail }),
-            Value::Null,
+            tail,
             include_usage,
         );
-        if !sse.send(Bytes::from(evt)).await {
+        if !sse.send(evt).await {
             return;
         }
     }
@@ -542,7 +764,7 @@ pub(crate) async fn emit_chat_terminal_sse(
             None,
             None,
             json!({ "tool_calls": [Value::Object(indexed)] }),
-            Value::Null,
+            None,
             include_usage,
         );
         if !sse.send(Bytes::from(evt)).await {
@@ -556,22 +778,23 @@ pub(crate) async fn emit_chat_terminal_sse(
         return;
     }
     let finish = if turn.calls.is_empty() {
-        Value::String("stop".into())
+        "stop"
     } else {
-        Value::String("tool_calls".into())
+        "tool_calls"
     };
-    let end_evt = format_chat_chunk(
+    let end_evt = format_chat_chunk_typed(
         chat_id,
         created,
         model_id,
         requested_effort,
         native_search,
         native_youtube,
-        json!({}),
-        finish,
+        EmptyDelta {},
+        Some(finish),
         include_usage,
+        16,
     );
-    if !sse.send(Bytes::from(end_evt)).await {
+    if !sse.send(end_evt).await {
         return;
     }
     if include_usage {

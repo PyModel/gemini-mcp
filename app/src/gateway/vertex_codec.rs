@@ -12,10 +12,12 @@ use serde_json::{Map, Value, json};
 use crate::gateway::error::GatewayFault;
 use crate::gateway::http::json_response;
 use crate::gateway::security::single_header_str;
-use crate::openai::contract::{NormalizedChatRequest, normalize_chat_request};
-use crate::openai::models::{MODEL_SPECS, resolve_native_model_alias};
+use crate::gateway::state::TokenTally;
+use crate::openai::contract::{NormalizedChatRequest, normalize_chat_request_with_policy};
+use crate::openai::models::{ModelSpec, resolve_native_model_alias};
 use crate::openai::response::TurnResult;
 use crate::openai::stop_filter::parse_stop_sequences;
+use crate::openai::thinking::{ReasoningOutput, ThinkingPolicy, split_think_suffix};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VertexAction {
@@ -85,9 +87,9 @@ pub(crate) fn extract_vertex_api_key(
     Err(GatewayFault::new("API_KEY_REQUIRED", 401))
 }
 
-/// Formats a `GatewayFault` into the Google/Vertex AI JSON error envelope (`G-08`).
+/// The Google/Vertex AI JSON error envelope for `fault`, also sent as an in-stream SSE event.
 #[must_use]
-pub fn vertex_error_response(fault: &GatewayFault, retry_after_secs: Option<u64>) -> Response {
+pub fn vertex_error_json(fault: &GatewayFault) -> Value {
     let status = fault.http_status();
     let status_name = match status {
         400 | 413 => "INVALID_ARGUMENT",
@@ -99,13 +101,20 @@ pub fn vertex_error_response(fault: &GatewayFault, retry_after_secs: Option<u64>
         504 => "DEADLINE_EXCEEDED",
         _ => "INTERNAL",
     };
-    let payload = json!({
+    json!({
         "error": {
             "code": status,
             "message": fault.to_string(),
             "status": status_name,
         }
-    });
+    })
+}
+
+/// Formats a `GatewayFault` into the Google/Vertex AI JSON error envelope (`G-08`).
+#[must_use]
+pub fn vertex_error_response(fault: &GatewayFault, retry_after_secs: Option<u64>) -> Response {
+    let status = fault.http_status();
+    let payload = vertex_error_json(fault);
     if let Some(secs) = retry_after_secs {
         let s = secs.to_string();
         json_response(status, &payload, &[("Retry-After", s.as_str())])
@@ -115,8 +124,8 @@ pub fn vertex_error_response(fault: &GatewayFault, retry_after_secs: Option<u64>
 }
 
 #[must_use]
-pub(crate) fn vertex_models_list_json() -> Value {
-    let models: Vec<Value> = MODEL_SPECS
+pub(crate) fn vertex_models_list_json(specs: &[&ModelSpec]) -> Value {
+    let models: Vec<Value> = specs
         .iter()
         .map(|s| {
             json!({
@@ -138,14 +147,23 @@ pub(crate) struct CompiledVertexRequest {
     pub input_tokens: u64,
 }
 
+impl CompiledVertexRequest {
+    /// Tokens `turn` used: the estimated input and its generated output, at least 1 token.
+    pub(crate) fn tokens(&self, turn: &TurnResult) -> TokenTally {
+        TokenTally::reported(self.input_tokens, turn)
+    }
+}
+
 pub(crate) fn translate_vertex_request(
     raw_model: &str,
     body: &Value,
     stream: bool,
+    policy: ThinkingPolicy,
 ) -> Result<CompiledVertexRequest, GatewayFault> {
     let Some(obj) = body.as_object() else {
         return Err(GatewayFault::bad_request("INVALID_JSON"));
     };
+    let (raw_model, think_suffix) = split_think_suffix(raw_model)?;
     let resolved = resolve_native_model_alias(raw_model)
         .ok_or_else(|| GatewayFault::bad_request("UNSUPPORTED_MODEL").with_param("model"))?;
 
@@ -186,16 +204,22 @@ pub(crate) fn translate_vertex_request(
                 .or_else(|| t.get("include_thoughts"))
         })
         .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let thinking_level = match thinking_cfg
+        .unwrap_or(false)
+        && policy.reasoning_output() == ReasoningOutput::Return;
+    let budget_level = thinking_cfg
         .and_then(|t| t.get("thinkingBudget").or_else(|| t.get("thinking_budget")))
         .and_then(Value::as_u64)
-    {
-        Some(0) => 0,
-        Some(b) if b < 4096 => 1,
-        Some(_) => 2,
-        None => resolved.default_thinking_level.unwrap_or(2),
-    };
+        .map(|budget| match budget {
+            0 => 0,
+            b if b < 4096 => 1,
+            _ => 2,
+        });
+    let thinking_level = policy.resolve_level(
+        think_suffix,
+        budget_level,
+        resolved.default_thinking_level,
+        2,
+    );
 
     let mut openai_tools: Vec<Value> = Vec::new();
     if let Some(tools) = obj.get("tools").and_then(Value::as_array) {
@@ -277,15 +301,8 @@ pub(crate) fn translate_vertex_request(
         );
     }
     let chat_body = Value::Object(chat_map);
-    let normalized = normalize_chat_request(&chat_body)?;
-    let msgs_for_count = crate::openai::tool_protocol::build_turn_messages(&chat_body);
-    let prompt_chars = crate::openai::tool_protocol::flatten_messages(&msgs_for_count, None)
-        .map_or(0, |f| {
-            f.system_text
-                .encode_utf16()
-                .count()
-                .saturating_add(f.user_text.encode_utf16().count())
-        });
+    let normalized = normalize_chat_request_with_policy(&chat_body, policy)?;
+    let prompt_chars = crate::openai::tool_protocol::estimate_chat_prompt_utf16_chars(&chat_body);
     let input_tokens = openai_usage_rs::port::estimate_usage(&json!({
         "promptChars": prompt_chars,
         "imageCount": normalized.image_count,

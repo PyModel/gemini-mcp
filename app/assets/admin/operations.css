@@ -34,10 +34,15 @@
   overflow-wrap: anywhere;
 }
 .endpoint-strip-aside { width: 100%; justify-content: space-between; gap: .75rem; padding-top: .25rem; }
+/* The key stays on one line: a masked key ellipsizes and a revealed key scrolls inside the
+   same width, so revealing never widens the column. The reveal button keeps its label on one
+   line and wraps below the key as a whole. */
 .key-secret-cell { gap: .5rem; }
+.key-secret-cell > button { flex-shrink: 0; white-space: nowrap; }
 .key-preview {
   display: inline-block;
-  max-width: 100%;
+  min-width: 0;
+  max-width: 10rem;
   padding: .5rem .75rem;
   border-radius: .625rem;
   background: var(--inset);
@@ -45,15 +50,28 @@
   color: var(--muted);
   font-size: .8125rem;
   line-height: 1.5;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow-wrap: normal;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .key-preview.is-revealed {
   background: var(--code-bg);
   border-color: var(--code-border);
   color: var(--code-text);
   user-select: all;
+  overflow-x: auto;
+  text-overflow: clip;
 }
 .key-actions { justify-content: flex-start; gap: .5rem; flex-wrap: wrap; }
+.key-actions > button { white-space: nowrap; }
+.key-label-cell { min-width: 8rem; overflow-wrap: anywhere; }
+.key-meta-cell { min-width: 8rem; overflow-wrap: anywhere; }
+.key-limits-cell { min-width: 9rem; }
+.key-policy-form .key-checklist { padding: 1rem 1.125rem; }
+.key-policy-form .key-checklist > .help { margin: .25rem 0 .5rem; }
+.key-check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 12rem), 1fr)); gap: 0 1rem; }
+.key-check-grid .check-label { color: var(--text); overflow-wrap: anywhere; }
 
 .account-name { display: flex; align-items: center; gap: .875rem; min-width: 0; }
 .account-name > div { min-width: 0; overflow-wrap: anywhere; }
@@ -162,6 +180,31 @@ td .subline { display: block; margin-top: .25rem; color: var(--muted); font-size
 .table-foot label.row { display: inline-flex; align-items: center; gap: .625rem; }
 .table-foot select { width: auto; min-width: 4.25rem; min-height: 44px; }
 .table-foot .actions { flex-wrap: wrap; }
+/* The keys table needs about 58rem for its six columns. A narrower container (1024 px with
+   the sidebar open, tablets, phones) gets the same cards as every table below 740 px
+   (styles.css), so the actions never scroll out of view. The values mirror those cards; the
+   class selectors outrank the element rules that styles.css loads later. */
+.keys-table { container: keys-table / inline-size; }
+.keys-table :is(td, th) { padding-inline: .875rem; }
+.keys-table .key-actions { flex-direction: column; align-items: stretch; }
+@container keys-table (max-width: 60rem) {
+  .keys-table .table-wrap { overflow: visible; }
+  .keys-table table { display: block; min-width: 0; width: 100%; }
+  .keys-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .keys-table tbody { display: grid; gap: 12px; padding: 16px; background: var(--inset); }
+  .keys-table tbody tr { display: block; min-width: 0; padding: 8px 14px; border: 1px solid var(--border); border-radius: 17px; background: var(--surface); }
+  .keys-table td { display: grid; grid-template-columns: minmax(76px,.38fr) minmax(0,1fr); gap: 12px; padding: 10px 0; white-space: normal; overflow-wrap: anywhere; font-size: .875rem; }
+  .keys-table td::before { content: attr(data-label); color: var(--muted); font-size: .8125rem; font-weight: 500; }
+  .keys-table td > * { min-width: 0; max-width: 100%; justify-self: start; }
+  .keys-table tbody tr:last-child td:not(:last-child) { border-bottom: 1px solid var(--border); }
+  .keys-table tbody tr td:last-child { white-space: normal; border-bottom: 0; }
+  .keys-table .key-actions { flex-direction: row; align-items: center; }
+  .keys-table .key-preview { max-width: 100%; }
+}
+/* Matches the single-column cards of a 380 px viewport. */
+@container keys-table (max-width: 21.5rem) {
+  .keys-table td { grid-template-columns: minmax(0,1fr); gap: 4px; }
+}
 .filterbar { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 1rem; padding: 1.25rem 1.5rem; border-bottom: 1px solid var(--border); }
 .filterbar label { flex: 1 1 9rem; gap: .5rem; font-size: .875rem; min-width: 0; }
 .filterbar label.search { flex: 2 1 16rem; }
@@ -293,6 +336,7 @@ dialog details > summary { display: list-item; min-height: 44px; padding: .75rem
   td:last-child { white-space: normal; }
   td::before { content: attr(data-label); color: var(--muted); font-size: .8125rem; font-weight: 550; overflow-wrap: anywhere; }
   td > * { min-width: 0; max-width: 100%; justify-self: start; }
+  .key-preview { max-width: 100%; }
   tbody tr td:last-child { border-bottom: 0; }
   tbody tr:last-child td:not(:last-child) { border-bottom: 1px solid var(--border); }
   .table-foot { padding: 1rem; }

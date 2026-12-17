@@ -154,7 +154,7 @@ fn node_and_rust_state_store_and_scrypt_are_byte_compatible() {
         assert!(s.verify_runtime_password("test-admin-password-1234"));
         assert!(!s.verify_runtime_password(&"a".repeat(300)));
         let created = s.create_key("Standalone").unwrap();
-        assert!(s.authenticate(created["key"].as_str().unwrap()).is_some());
+        assert!(s.authenticate(created["key"].as_str().unwrap()).is_ok());
         return;
     }
     let repo_root = repo_root.canonicalize().unwrap();
@@ -201,7 +201,7 @@ fn node_and_rust_state_store_and_scrypt_are_byte_compatible() {
     .unwrap();
     assert!(store.verify_runtime_password("test-admin-password-1234"));
     assert!(!store.verify_runtime_password(&"a".repeat(300)));
-    assert!(store.authenticate(api_key).is_some());
+    assert!(store.authenticate(api_key).is_ok());
     store
         .update_settings(&json!({ "nativeYoutubeEnabled": true }))
         .unwrap();

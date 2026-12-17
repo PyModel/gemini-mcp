@@ -23,6 +23,12 @@ use url::Url;
 
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
+use crate::wire::h2_pool::{
+    AbortOnDrop, ActiveStreamGuard, H2_INITIAL_CONN_WINDOW, H2_INITIAL_STREAM_WINDOW,
+    H2_MAX_FRAME_SIZE, H2PoolKey, PooledH2Handle, PooledOpenError, evict_pooled_handle,
+    get_pooled_handle, handshake_pooled_h2, insert_pooled_handle, open_stream_on_pooled,
+    send_h2_on_sender,
+};
 use crate::wire::protobuf::MAX_MESSAGE_BYTES;
 use crate::wire::proxy::{ProxyConfig, resolve_proxy_for_url};
 use crate::wire::user_agent::outbound_user_agent_header;
@@ -31,7 +37,7 @@ pub const PING_INTERVAL: Duration = Duration::from_secs(15);
 pub const STALL_WATCHDOG: Duration = Duration::from_secs(30);
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn map_h2_error(err: &h2::Error) -> GatewayFault {
+pub(super) fn map_h2_error(err: &h2::Error) -> GatewayFault {
     if err.is_reset() && err.is_remote() {
         let fault = GatewayFault::new("NATIVE_STREAM_RESET", 502);
         if let Some(code) = err.reason().map(u32::from).filter(|&c| c > 0) {
@@ -46,7 +52,7 @@ fn map_h2_error(err: &h2::Error) -> GatewayFault {
 }
 
 /// HTTP/2 PING/PONG keepalive timings.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct H2Keepalive {
     pub ping_interval: Duration,
     pub stall_watchdog: Duration,
@@ -57,28 +63,6 @@ impl Default for H2Keepalive {
         Self {
             ping_interval: PING_INTERVAL,
             stall_watchdog: STALL_WATCHDOG,
-        }
-    }
-}
-
-/// Ensures a spawned background connection task is aborted on every exit or unwind path
-/// unless explicitly detached after an HTTP upgrade succeeds (`A-029`).
-struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
-
-impl AbortOnDrop {
-    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
-        Self(Some(handle))
-    }
-
-    fn detach(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        if let Some(h) = self.0.take() {
-            h.abort();
         }
     }
 }
@@ -135,7 +119,7 @@ pub enum H2ChunkPoll {
     IdleTimeout,
 }
 
-/// Live incremental HTTP/2 response stream with deadline & RAII connection cleanup.
+/// Live incremental HTTP/2 response stream with deadline & RAII connection/upload cleanup.
 pub struct H2Stream {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -143,7 +127,9 @@ pub struct H2Stream {
     deadline: Instant,
     opened_at: Instant,
     last_inbound_ms: Arc<AtomicU64>,
-    _conn_guard: AbortOnDrop,
+    _conn_guard: Option<AbortOnDrop>,
+    _active_stream: Option<ActiveStreamGuard>,
+    _upload_guard: Option<AbortOnDrop>,
 }
 
 impl std::fmt::Debug for H2Stream {
@@ -156,6 +142,31 @@ impl std::fmt::Debug for H2Stream {
 }
 
 impl H2Stream {
+    #[expect(clippy::too_many_arguments, reason = "internal stream constructor")]
+    pub(super) fn from_parts(
+        status: StatusCode,
+        headers: HeaderMap,
+        body: h2::RecvStream,
+        deadline: Instant,
+        opened_at: Instant,
+        last_inbound_ms: Arc<AtomicU64>,
+        conn_guard: Option<AbortOnDrop>,
+        active_stream: Option<ActiveStreamGuard>,
+        upload_guard: Option<AbortOnDrop>,
+    ) -> Self {
+        Self {
+            status,
+            headers,
+            body,
+            deadline,
+            opened_at,
+            last_inbound_ms,
+            _conn_guard: conn_guard,
+            _active_stream: active_stream,
+            _upload_guard: upload_guard,
+        }
+    }
+
     /// Reads the next HTTP/2 DATA chunk bounded by both `idle_wait` and the overall turn deadline.
     pub async fn next_chunk(
         &mut self,
@@ -182,6 +193,11 @@ impl H2Stream {
             Err(_) if is_idle_bound => Ok(H2ChunkPoll::IdleTimeout),
             Err(_) => Err(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504)),
         }
+    }
+
+    /// Replaces the turn deadline that bounds later reads, such as after streamed progress.
+    pub fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
     }
 
     /// Reads optional HTTP/2 trailers once the body stream reaches EOF (`A-009`).
@@ -273,10 +289,59 @@ pub async fn open_h2_stream_with_method(
     let bare_host = raw_host.trim_matches(['[', ']']).to_string();
     let port = target.port_or_known_default().unwrap_or(443);
 
-    if target.scheme() == "http" {
-        if !matches!(bare_host.as_str(), "127.0.0.1" | "localhost" | "::1") {
-            return Err(GatewayFault::new("TLS_REQUIRED", 502));
+    if target.scheme() == "http" && !matches!(bare_host.as_str(), "127.0.0.1" | "localhost" | "::1")
+    {
+        return Err(GatewayFault::new("TLS_REQUIRED", 502));
+    }
+
+    let proxy = if target.scheme() == "http" {
+        None
+    } else {
+        resolve_proxy_for_url(target, env)
+    };
+    let use_pool = keepalive == H2Keepalive::default();
+
+    if use_pool {
+        let pool_key = H2PoolKey::new(target.scheme(), &bare_host, port, proxy.as_ref());
+        if let Some(handle) = get_pooled_handle(&pool_key) {
+            match open_stream_on_pooled(
+                &handle,
+                method.clone(),
+                target,
+                headers.clone(),
+                payload.clone(),
+                deadline,
+                true,
+            )
+            .await
+            {
+                Ok(stream) => return Ok(stream),
+                Err(PooledOpenError::Stale) => {
+                    evict_pooled_handle(&pool_key, handle.id);
+                }
+                Err(PooledOpenError::Terminal(err)) => return Err(err),
+            }
         }
+        let handle = dial_pooled_h2(
+            target.scheme(),
+            &bare_host,
+            port,
+            proxy.as_ref(),
+            deadline,
+            keepalive,
+        )
+        .await?;
+        insert_pooled_handle(pool_key, handle.clone());
+        return open_stream_on_pooled(&handle, method, target, headers, payload, deadline, false)
+            .await
+            .map_err(|e| match e {
+                PooledOpenError::Stale => GatewayFault::new("NATIVE_STREAM_CLOSED_EARLY", 502)
+                    .with_transport_closed_early(),
+                PooledOpenError::Terminal(err) => err,
+            });
+    }
+
+    if target.scheme() == "http" {
         let tcp = tokio::time::timeout(
             remaining(deadline)?,
             TcpStream::connect((bare_host.as_str(), port)),
@@ -292,7 +357,6 @@ pub async fn open_h2_stream_with_method(
     let tls_cfg = build_h2_tls_config()?;
     let server_name = ServerName::try_from(bare_host.clone())
         .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
-    let proxy = resolve_proxy_for_url(target, env);
     let connector = TlsConnector::from(tls_cfg);
 
     if let Some(proxy_cfg) = proxy {
@@ -478,6 +542,7 @@ where
                 .await
                 .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
                 .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+            let _ = tcp.set_nodelay(true);
             let tls =
                 tokio::time::timeout(remaining(deadline)?, connector.connect(server_name, tcp))
                     .await
@@ -524,6 +589,7 @@ where
             .await
             .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
             .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+            let _ = tcp.set_nodelay(true);
             let tls =
                 tokio::time::timeout(remaining(deadline)?, connector.connect(server_name, tcp))
                     .await
@@ -557,6 +623,7 @@ where
             .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
             .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?,
         };
+        let _ = tcp.set_nodelay(true);
         run_http1_over_stream(
             tcp,
             method,
@@ -646,7 +713,7 @@ where
     })
 }
 
-fn remaining(deadline: Instant) -> Result<Duration, GatewayFault> {
+pub(super) fn remaining(deadline: Instant) -> Result<Duration, GatewayFault> {
     let now = Instant::now();
     if now >= deadline {
         return Err(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504));
@@ -743,6 +810,52 @@ where
     Ok(upgraded)
 }
 
+async fn dial_pooled_h2(
+    scheme: &str,
+    bare_host: &str,
+    port: u16,
+    proxy: Option<&ProxyConfig>,
+    deadline: Instant,
+    keepalive: H2Keepalive,
+) -> Result<PooledH2Handle, GatewayFault> {
+    if scheme == "http" {
+        let tcp = tokio::time::timeout(remaining(deadline)?, TcpStream::connect((bare_host, port)))
+            .await
+            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
+            .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+        let _ = tcp.set_nodelay(true);
+        return handshake_pooled_h2(tcp, deadline, keepalive).await;
+    }
+
+    let tls_cfg = build_h2_tls_config()?;
+    let server_name = ServerName::try_from(bare_host.to_string())
+        .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+    let connector = TlsConnector::from(tls_cfg);
+
+    if let Some(proxy_cfg) = proxy {
+        let upgraded = establish_connect_tunnel(proxy_cfg, bare_host, port, deadline).await?;
+        let tls = tokio::time::timeout(
+            remaining(deadline)?,
+            connector.connect(server_name, TokioIo::new(upgraded)),
+        )
+        .await
+        .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
+        .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+        handshake_pooled_h2(tls, deadline, keepalive).await
+    } else {
+        let tcp = tokio::time::timeout(remaining(deadline)?, TcpStream::connect((bare_host, port)))
+            .await
+            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
+            .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+        let _ = tcp.set_nodelay(true);
+        let tls = tokio::time::timeout(remaining(deadline)?, connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
+            .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+        handshake_pooled_h2(tls, deadline, keepalive).await
+    }
+}
+
 async fn open_h2_over_stream<S>(
     stream: S,
     method: Method,
@@ -757,8 +870,9 @@ where
 {
     let mut builder = h2::client::Builder::new();
     builder
-        .initial_window_size(2 * 1024 * 1024)
-        .initial_connection_window_size(4 * 1024 * 1024);
+        .initial_window_size(H2_INITIAL_STREAM_WINDOW)
+        .initial_connection_window_size(H2_INITIAL_CONN_WINDOW)
+        .max_frame_size(H2_MAX_FRAME_SIZE);
     let (mut send_req, mut conn) =
         tokio::time::timeout(remaining(deadline)?, builder.handshake(stream))
             .await
@@ -797,74 +911,25 @@ where
         }
     }));
 
-    let mut req_builder = Request::builder().method(method).uri(target.as_str());
-    for (k, v) in &headers {
-        req_builder = req_builder.header(k, v);
-    }
-    let req = req_builder
-        .body(())
-        .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
-    let (mut resp_fut, mut send_stream) = send_req
-        .send_request(req, payload.is_empty())
-        .map_err(|_| GatewayFault::new("NATIVE_STREAM_FAILED", 502))?;
-
-    // A-003: poll response headers concurrently with flow-controlled request upload so
-    // early 401/429 rejections on >64 KiB prompts never deadlock or get masked by RST_STREAM.
-    let mut early_response = None;
-    if !payload.is_empty() {
-        let mut offset = 0usize;
-        while offset < payload.len() {
-            let need = payload.len() - offset;
-            send_stream.reserve_capacity(need);
-            let wait = remaining(deadline)?;
-            tokio::select! {
-                biased;
-                res = &mut resp_fut => {
-                    early_response = Some(res);
-                    break;
-                }
-                cap_res = tokio::time::timeout(wait, std::future::poll_fn(|cx| send_stream.poll_capacity(cx))) => {
-                    match cap_res {
-                        Err(_) => return Err(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504)),
-                        Ok(Some(Ok(cap))) => {
-                            let take = cap.min(need);
-                            let is_end = offset + take == payload.len();
-                            if send_stream
-                                .send_data(payload.slice(offset..offset + take), is_end)
-                                .is_err()
-                            {
-                                break;
-                            }
-                            offset += take;
-                        }
-                        Ok(None | Some(Err(_))) => {
-                            // Peer may have sent HEADERS(401/429) + RST_STREAM(NO_ERROR); check resp_fut.
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let response = match early_response {
-        Some(res) => res,
-        None => tokio::time::timeout(remaining(deadline)?, resp_fut)
-            .await
-            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?,
-    }
-    .map_err(|e| map_h2_error(&e))?;
-    let status = response.status();
-    let resp_headers = response.headers().clone();
-    let body = response.into_body();
-    Ok(H2Stream {
-        status,
-        headers: resp_headers,
-        body,
+    send_h2_on_sender(
+        &mut send_req,
+        method,
+        target,
+        headers,
+        payload,
         deadline,
         opened_at,
         last_inbound_ms,
-        _conn_guard: conn_guard,
+        Some(conn_guard),
+        None,
+        false,
+    )
+    .await
+    .map_err(|e| match e {
+        PooledOpenError::Stale => {
+            GatewayFault::new("NATIVE_STREAM_CLOSED_EARLY", 502).with_transport_closed_early()
+        }
+        PooledOpenError::Terminal(err) => err,
     })
 }
 

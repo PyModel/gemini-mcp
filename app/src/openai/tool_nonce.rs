@@ -88,22 +88,52 @@ pub fn build_tool_instruction_with_nonce(
     .join("\n")
 }
 
+const CODE_EXEC_TAILS: [&[u8]; 4] = [
+    b"python?code_reference",
+    b"bash?code_reference",
+    b"sh?code_reference",
+    b"tool_code",
+];
+/// Maximum byte length of any built-in code execution marker (` ```python?code_reference` = 24).
+pub const MAX_CODE_EXEC_MARKER_BYTES: usize = 24;
+
+/// Zero-allocation case-insensitive search for the earliest built-in code execution fence
+/// starting at or after `from_byte`.
+fn find_builtin_code_exec_from(text: &str, from_byte: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = from_byte.min(bytes.len());
+    while i < bytes.len() && !text.is_char_boundary(i) {
+        i = i.saturating_sub(1);
+    }
+    while let Some(rel) = text.get(i..).and_then(|s| s.find("```")) {
+        let pos = i + rel;
+        let after = bytes.get(pos + 3..).unwrap_or(&[]);
+        for tail in CODE_EXEC_TAILS {
+            if after.len() >= tail.len()
+                && after
+                    .get(..tail.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(tail))
+            {
+                return Some(pos);
+            }
+        }
+        i = pos + 3;
+    }
+    None
+}
+
+/// Returns `true` if `text` contains a built-in sandbox code-exec fence at or after `from_byte`
+/// without allocating or scanning already-verified prefixes.
+#[must_use]
+pub fn contains_builtin_code_exec_from(text: &str, from_byte: usize) -> bool {
+    find_builtin_code_exec_from(text, from_byte).is_some()
+}
+
 /// Strips leaked built-in code execution fences (```` ```python?code_reference ```` /
 /// ```` ```bash?code_reference ````) emitted by upstream Gemini web/sandbox models (`G-02`).
 #[must_use]
 pub fn strip_builtin_code_exec_tail(text: &str) -> (&str, bool) {
-    // ASCII lowercasing keeps byte offsets, so a match in `lower` is a char boundary in `text`.
-    let lower = text.to_ascii_lowercase();
-    let earliest = [
-        "```python?code_reference",
-        "```bash?code_reference",
-        "```sh?code_reference",
-        "```tool_code",
-    ]
-    .into_iter()
-    .filter_map(|needle| lower.find(needle))
-    .min();
-    match earliest.and_then(|pos| text.get(..pos)) {
+    match find_builtin_code_exec_from(text, 0).and_then(|pos| text.get(..pos)) {
         Some(head) => (head.trim_end(), true),
         None => (text, false),
     }
@@ -319,14 +349,25 @@ pub fn safe_tool_raw_prefix_end_with_nonce(
     already_emitted: usize,
     nonce: &str,
 ) -> usize {
+    let (open_tag, _) = tool_nonce_tags(nonce);
+    safe_tool_raw_prefix_end_with_open_tag(text, already_emitted, &open_tag)
+}
+
+/// Zero-allocation variant of [`safe_tool_raw_prefix_end_with_nonce`] accepting a precomputed
+/// `<gmc_call_{nonce}>` open tag so streaming loops do not reformat tags on every chunk.
+#[must_use]
+pub fn safe_tool_raw_prefix_end_with_open_tag(
+    text: &str,
+    already_emitted: usize,
+    open_tag: &str,
+) -> usize {
     let Some(tail) = text.get(already_emitted..) else {
         return already_emitted;
     };
-    let (open_tag, _) = tool_nonce_tags(nonce);
 
     // 1. Stop immediately before any complete open tag or built-in code-exec fence.
     let before_tag = tail
-        .split_once(open_tag.as_str())
+        .split_once(open_tag)
         .map_or(tail, |(before, _)| strip_trailing_open_fence(before).0);
     let (before_code_exec, _) = strip_builtin_code_exec_tail(tail);
     let candidate = if before_code_exec.len() < before_tag.len() {
