@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bytes::{Bytes, BytesMut};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -30,12 +31,13 @@ pub(crate) use crate::gateway::provider_pool::{
     CandidateAccount, OpenedCandidateStream, StreamOpenContext, check_resolved_mode,
     eligible_candidates_for_model, eligible_candidates_for_model_with_policy, extract_grpc_message,
     extract_grpc_status, extract_grpc_status_strict, map_grpc_status_with_message,
-    mark_account_model_verified, open_h2_with_token_retry, open_streaming_candidate,
-    record_account_turn_failure, record_account_turn_success, remaining_budget,
-    resolve_access_token, resolve_post_text_idle_timeout, send_h2_with_token_retry,
-    should_failover_fault, upload_turn_media_for_candidate_detailed,
+    mark_account_model_verified, open_h2_with_token_retry, open_h2_with_token_retry_bytes,
+    open_streaming_candidate, record_account_turn_failure, record_account_turn_success,
+    remaining_budget, resolve_access_token, resolve_post_text_idle_timeout,
+    send_h2_with_token_retry, should_failover_fault, upload_turn_media_for_candidate_detailed,
 };
 use crate::gateway::state::{StateStore, random_hex};
+use crate::gateway::streaming_format::ThoughtAccumulator;
 use crate::gateway::telemetry::TelemetryStore;
 use crate::openai::contract::{
     NormalizedChatRequest, ToolChoice, build_structured_output_instruction,
@@ -56,13 +58,13 @@ use crate::openai::tool_protocol::{
 use crate::wire::oauth::OAuthProfile;
 use crate::wire::protobuf::MAX_MESSAGE_BYTES;
 use crate::wire::robin::{
-    NATIVE_ORIGIN, NATIVE_RPC_PATH, TurnWireOptions, build_turn_wire, decode_grpc_frames,
+    NATIVE_ORIGIN, NATIVE_RPC_PATH, TurnWireOptions, build_turn_wire, decode_grpc_frames_bytes,
     decode_process_query_frame,
 };
 use crate::wire::transport::H2ChunkPoll;
 
 /// Once `model_fields.19 == 2` signals candidate completion, wait briefly for `f1003.f2` / trailers.
-pub(crate) const CANDIDATE_FINISH_IDLE_TIMEOUT: Duration = Duration::from_millis(1_500);
+pub(crate) const CANDIDATE_FINISH_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Bounded trailer-drain window after receiving an explicit `f1003.f2` completion frame (`A-002`).
 pub(crate) const TERMINAL_TRAILER_DRAIN_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// Short backoff schedule for single-account transient downgrade `429` retries (`A-013`).
@@ -134,7 +136,7 @@ pub(crate) struct PreparedTurn {
     pub generic_replies: GenericReplies,
     pub downgrade_backoff_retries: u64,
     pub max_accounts: usize,
-    pub wire_bytes: Vec<u8>,
+    pub wire_bytes: Bytes,
     pub base_user_text: String,
     pub media_items: Vec<ExtractedMediaItem>,
     pub rpc_url: Url,
@@ -266,7 +268,11 @@ pub(crate) fn prepare_chat_turn(
             0,
         ));
     }
-    let prompt_chars = combined_user_text.encode_utf16().count();
+    let prompt_chars = if combined_user_text.is_ascii() {
+        combined_user_text.len()
+    } else {
+        combined_user_text.encode_utf16().count()
+    };
 
     let media_items = crate::gateway::media_upload::extract_media_items_with_limits(
         raw_body,
@@ -274,23 +280,25 @@ pub(crate) fn prepare_chat_turn(
         max_images,
     )
     .map_err(|e| TurnExecutionError::new(e, request_id.clone(), 0))?;
-    let wire_bytes = build_turn_wire(&TurnWireOptions {
-        user_text: combined_user_text.clone(),
-        system_text: None,
-        images: Vec::new(),
-        mode_category: normalized.model.mode_category,
-        thinking_level: normalized.thinking_level,
-        temporary_chat: !normalized.native_youtube,
-        allow_native_tools: normalized.native_search || normalized.native_youtube,
-        image_generation: false,
-    })
-    .map_err(|_| {
-        TurnExecutionError::new(
-            GatewayFault::new("PROMPT_TOO_LARGE", 413),
-            request_id.clone(),
-            0,
-        )
-    })?;
+    let wire_bytes = Bytes::from(
+        build_turn_wire(&TurnWireOptions {
+            user_text: combined_user_text.clone(),
+            system_text: None,
+            images: Vec::new(),
+            mode_category: normalized.model.mode_category,
+            thinking_level: normalized.thinking_level,
+            temporary_chat: !normalized.native_youtube,
+            allow_native_tools: normalized.native_search || normalized.native_youtube,
+            image_generation: false,
+        })
+        .map_err(|_| {
+            TurnExecutionError::new(
+                GatewayFault::new("PROMPT_TOO_LARGE", 413),
+                request_id.clone(),
+                0,
+            )
+        })?,
+    );
 
     let rpc_url = Url::parse(&format!(
         "{}{}",
@@ -445,7 +453,7 @@ pub async fn execute_chat_turn(
                     allow_native_tools: normalized.native_search || normalized.native_youtube,
                     image_generation: false,
                 }) {
-                    Ok(w) => w,
+                    Ok(w) => Bytes::from(w),
                     Err(_) => {
                         return Err(TurnExecutionError::new(
                             GatewayFault::new("PROMPT_TOO_LARGE", 413),
@@ -456,13 +464,13 @@ pub async fn execute_chat_turn(
                     }
                 },
             };
-            let mut stream = match open_h2_with_token_retry(
+            let mut stream = match open_h2_with_token_retry_bytes(
                 accounts_mu,
                 prep.profile.as_ref(),
                 candidate,
                 &endpoints.token_endpoint,
                 &prep.rpc_url,
-                &wire_for_call,
+                wire_for_call,
                 budget,
                 env,
             )
@@ -495,12 +503,13 @@ pub async fn execute_chat_turn(
                 }
             };
 
-            let mut buf = Vec::new();
+            let mut buf = BytesMut::new();
             let mut final_text = String::new();
-            let mut latest_thought = String::new();
+            let mut thought_acc = ThoughtAccumulator::new();
             let mut completed = false;
             let mut candidate_finished = false;
             let mut idle_completed = false;
+            let mut exited_via_idle = false;
             let mut saw_code_exec = false;
             let mut saw_any_frame = false;
             let mut downgrade_reason = None;
@@ -532,7 +541,7 @@ pub async fn execute_chat_turn(
                             break;
                         }
                         buf.extend_from_slice(&chunk);
-                        let Ok(frames) = decode_grpc_frames(&mut buf) else {
+                        let Ok(frames) = decode_grpc_frames_bytes(&mut buf) else {
                             stream_err = Some(GatewayFault::new("INVALID_NATIVE_RESPONSE", 502));
                             break;
                         };
@@ -553,7 +562,7 @@ pub async fn execute_chat_turn(
                                         observed_thinking_level = Some(tl);
                                     }
                                     if !decoded.thoughts.is_empty() {
-                                        latest_thought = decoded.thoughts.join("\n");
+                                        let _ = thought_acc.push(&decoded.thoughts);
                                     }
                                     if let Some(t) = decoded.text {
                                         // G-02: abort drifted internal sandbox code-exec immediately when tools are active.
@@ -593,6 +602,7 @@ pub async fn execute_chat_turn(
                     Ok(H2ChunkPoll::IdleTimeout) => {
                         if !final_text.is_empty() {
                             completed = true;
+                            exited_via_idle = true;
                             if !candidate_finished {
                                 idle_completed = true;
                             }
@@ -611,11 +621,12 @@ pub async fn execute_chat_turn(
                 stream_err = Some(GatewayFault::new("INVALID_NATIVE_RESPONSE", 502));
             }
 
-            // A-002: verify terminal HTTP/2 trailers both on EOF and after f1003.f2 completion.
+            // A-002 + O5: verify terminal HTTP/2 trailers on EOF and explicit completion frames
+            // without burning another 1.5s when the loop already timed out idle.
             if stream_err.is_none() && !saw_code_exec {
                 let trailer_res = if hit_eof {
                     stream.trailers().await
-                } else if completed {
+                } else if completed && !exited_via_idle {
                     stream
                         .drain_terminal_trailers(TERMINAL_TRAILER_DRAIN_TIMEOUT)
                         .await
@@ -767,7 +778,7 @@ pub async fn execute_chat_turn(
 
             let mut turn = match finalize_turn_result(
                 &final_text,
-                (!latest_thought.is_empty()).then_some(latest_thought.as_str()),
+                (!thought_acc.is_empty()).then_some(thought_acc.as_str()),
                 completed,
                 &prep.declared_schemas,
                 prep.tool_nonce.as_deref(),

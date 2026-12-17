@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod h2_pool;
 pub mod oauth;
 pub mod protobuf;
 pub mod proxy;

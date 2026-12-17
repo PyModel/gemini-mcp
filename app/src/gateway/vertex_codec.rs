@@ -302,14 +302,7 @@ pub(crate) fn translate_vertex_request(
     }
     let chat_body = Value::Object(chat_map);
     let normalized = normalize_chat_request_with_policy(&chat_body, policy)?;
-    let msgs_for_count = crate::openai::tool_protocol::build_turn_messages(&chat_body);
-    let prompt_chars = crate::openai::tool_protocol::flatten_messages(&msgs_for_count, None)
-        .map_or(0, |f| {
-            f.system_text
-                .encode_utf16()
-                .count()
-                .saturating_add(f.user_text.encode_utf16().count())
-        });
+    let prompt_chars = crate::openai::tool_protocol::estimate_chat_prompt_utf16_chars(&chat_body);
     let input_tokens = openai_usage_rs::port::estimate_usage(&json!({
         "promptChars": prompt_chars,
         "imageCount": normalized.image_count,

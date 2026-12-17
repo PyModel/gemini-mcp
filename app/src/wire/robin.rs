@@ -1,10 +1,47 @@
 //! Native Gemini HTTP/2 ROBIN wire codec.
 
+use bytes::{Buf, Bytes, BytesMut};
+
+use crate::gateway::native_tool_diag::is_thought_summary_status;
 use crate::gateway::state::random_hex;
 use crate::wire::protobuf::{
     MAX_MESSAGE_BYTES, ProtoError, encode_varint, length_delimited, parse, read_varint,
     varint_field,
 };
+
+fn varint_len(mut n: u64) -> usize {
+    let mut len = 1usize;
+    while n >= 0x80 {
+        n >>= 7;
+        len += 1;
+    }
+    len
+}
+
+fn push_varint(buf: &mut Vec<u8>, mut n: u64) {
+    loop {
+        let byte = (n & 0x7f) as u8;
+        n >>= 7;
+        if n != 0 {
+            buf.push(byte | 0x80);
+        } else {
+            buf.push(byte);
+            break;
+        }
+    }
+}
+
+fn push_grpc_frame(out: &mut Vec<u8>, payload: &[u8]) -> Result<(), ProtoError> {
+    if payload.len() > MAX_MESSAGE_BYTES {
+        return Err(ProtoError::new("Message exceeds 16 MiB"));
+    }
+    let len =
+        u32::try_from(payload.len()).map_err(|_| ProtoError::new("Message exceeds 16 MiB"))?;
+    out.push(0);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(())
+}
 
 pub const NATIVE_VERSION: &str = "1.135.1.1291";
 pub const GATEWAY_USER_AGENT: &str = crate::wire::user_agent::DEFAULT_OUTBOUND_USER_AGENT;
@@ -293,26 +330,50 @@ pub fn build_turn_wire_with_instance_id(
     let mut frame1_body = varint_field(1, 1)?;
     frame1_body.extend_from_slice(&length_delimited(1000, &initial_inner)?);
 
-    let mut frame2_body = varint_field(1, 1)?;
-    frame2_body.extend_from_slice(&length_delimited(
-        1007,
-        &length_delimited(1, opts.user_text.as_bytes())?,
-    )?);
+    // Frame 2 carries the full prompt (`1=1, 1007={1=user_text}`). Write it directly into
+    // the final wire buffer in one pass instead of copying multi-MiB prompts 5 times.
+    let user_bytes = opts.user_text.as_bytes();
+    if user_bytes.len() > MAX_MESSAGE_BYTES {
+        return Err(ProtoError::new("Message exceeds budget"));
+    }
+    let inner1_tag = (1u64 << 3) | 2;
+    let inner1_len =
+        varint_len(inner1_tag) + varint_len(user_bytes.len() as u64) + user_bytes.len();
+    if inner1_len > MAX_MESSAGE_BYTES {
+        return Err(ProtoError::new("Message exceeds budget"));
+    }
+    let f1007_tag = (1007u64 << 3) | 2;
+    let f1007_len = varint_len(f1007_tag) + varint_len(inner1_len as u64) + inner1_len;
+    if f1007_len > MAX_MESSAGE_BYTES {
+        return Err(ProtoError::new("Message exceeds budget"));
+    }
+    let frame2_body_len = 2 + f1007_len; // varint_field(1, 1) is 2 bytes: [0x08, 0x01]
+    if frame2_body_len > MAX_MESSAGE_BYTES {
+        return Err(ProtoError::new("Message exceeds budget"));
+    }
 
     let mut frame3_body = varint_field(1, 1)?;
     frame3_body.extend_from_slice(&length_delimited(1007, &length_delimited(2, &[])?)?);
 
-    let f1 = encode_grpc_frame(&frame1_body)?;
-    let f2 = encode_grpc_frame(&frame2_body)?;
-    let f3 = encode_grpc_frame(&frame3_body)?;
-    let total = f1.len() + f2.len() + f3.len();
+    let total = (5 + frame1_body.len()) + (5 + frame2_body_len) + (5 + frame3_body.len());
     if total > MAX_MESSAGE_BYTES {
         return Err(ProtoError::new("Message exceeds budget"));
     }
     let mut wire = Vec::with_capacity(total);
-    wire.extend_from_slice(&f1);
-    wire.extend_from_slice(&f2);
-    wire.extend_from_slice(&f3);
+    push_grpc_frame(&mut wire, &frame1_body)?;
+
+    let f2_u32 =
+        u32::try_from(frame2_body_len).map_err(|_| ProtoError::new("Message exceeds budget"))?;
+    wire.push(0);
+    wire.extend_from_slice(&f2_u32.to_be_bytes());
+    wire.extend_from_slice(&[0x08, 0x01]);
+    push_varint(&mut wire, f1007_tag);
+    push_varint(&mut wire, inner1_len as u64);
+    push_varint(&mut wire, inner1_tag);
+    push_varint(&mut wire, user_bytes.len() as u64);
+    wire.extend_from_slice(user_bytes);
+
+    push_grpc_frame(&mut wire, &frame3_body)?;
     Ok(wire)
 }
 
@@ -352,6 +413,23 @@ pub fn decode_process_query_frame(
         thinking_level: decode_scalar_from_fields(&fields, 42)?,
         ..Default::default()
     };
+
+    // Live ROBIN models emit thought summaries in `ClientGenerateResponse.6` (streaming status)
+    // and `ClientGenerateResponse.8` (final status) matching the benign thought-summary schema
+    // (`{1: label_utf8, 6: {1: label_utf8}}`), in addition to `ModelResponse.37`.
+    for sf in fields
+        .iter()
+        .filter(|f| matches!(f.number, 6 | 8) && f.wire == 2)
+    {
+        if let Ok(sub) = parse(sf.payload)
+            && is_thought_summary_status(&sub)
+            && let Some(label) = sub.iter().find(|f| f.number == 1 && f.wire == 2)
+            && let Ok(text) = std::str::from_utf8(label.payload)
+            && !out.thoughts.iter().any(|existing| existing == text)
+        {
+            out.thoughts.push(text.to_string());
+        }
+    }
 
     for model in fields.iter().filter(|f| f.number == 1 && f.wire == 2) {
         let model_fields = parse(model.payload)?;
@@ -416,10 +494,11 @@ pub fn decode_process_query_frame(
 
 fn extract_thought_field(payload: &[u8], out: &mut Vec<String>) {
     // Prefer nested protobuf thought message (`f1` = text/header, `f2` = body) when parseable
-    // with string fields, falling back to direct printable UTF-8 text.
+    // with string fields (tolerating sibling metadata fields with any field number),
+    // falling back to direct printable UTF-8 text.
     if let Ok(sub) = parse(payload)
         && !sub.is_empty()
-        && sub.iter().all(|f| f.number <= 16)
+        && sub.iter().all(|f| matches!(f.wire, 0 | 1 | 2 | 5))
     {
         let mut extracted_any = false;
         for f in &sub {
@@ -427,10 +506,12 @@ fn extract_thought_field(payload: &[u8], out: &mut Vec<String>) {
                 && matches!(f.number, 1 | 2)
                 && let Ok(s) = std::str::from_utf8(f.payload)
                 && !s.trim().is_empty()
+                && !s
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
             {
-                let owned = s.to_string();
-                if !out.contains(&owned) {
-                    out.push(owned);
+                if !out.iter().any(|existing| existing == s) {
+                    out.push(s.to_string());
                 }
                 extracted_any = true;
             }
@@ -444,11 +525,9 @@ fn extract_thought_field(payload: &[u8], out: &mut Vec<String>) {
         && !s
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        && !out.iter().any(|existing| existing == s)
     {
-        let owned = s.to_string();
-        if !out.contains(&owned) {
-            out.push(owned);
-        }
+        out.push(s.to_string());
     }
 }
 
@@ -490,15 +569,40 @@ pub fn decode_grpc_frames(buf: &mut Vec<u8>) -> Result<Vec<Vec<u8>>, ProtoError>
     Ok(frames)
 }
 
+/// Zero-memmove streaming gRPC frame decoder over a [`BytesMut`] buffer.
+pub fn decode_grpc_frames_bytes(buf: &mut BytesMut) -> Result<Vec<Bytes>, ProtoError> {
+    let mut frames = Vec::new();
+    while let Some(&[compressed, l0, l1, l2, l3, ..]) = buf.get(..) {
+        if compressed != 0 {
+            return Err(ProtoError::new("Compressed gRPC frames are unsupported"));
+        }
+        let len = u32::from_be_bytes([l0, l1, l2, l3]) as usize;
+        if len > MAX_MESSAGE_BYTES {
+            return Err(ProtoError::new("Oversized gRPC frame"));
+        }
+        if buf.len() < 5 + len {
+            break;
+        }
+        buf.advance(5);
+        frames.push(buf.split_to(len).freeze());
+    }
+    Ok(frames)
+}
+
 fn decode_scalar_from_fields(
     fields: &[crate::wire::protobuf::WireField<'_>],
     number: u32,
 ) -> Result<Option<u64>, ProtoError> {
-    let matches: Vec<_> = fields.iter().filter(|f| f.number == number).collect();
-    if matches.len() > 1 {
-        return Err(ProtoError::new(format!("Duplicate scalar {number}")));
+    let mut found = None;
+    for f in fields {
+        if f.number == number {
+            if found.is_some() {
+                return Err(ProtoError::new(format!("Duplicate scalar {number}")));
+            }
+            found = Some(f);
+        }
     }
-    let Some(first) = matches.first() else {
+    let Some(first) = found else {
         return Ok(None);
     };
     if first.wire != 0 {

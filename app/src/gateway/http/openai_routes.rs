@@ -125,7 +125,7 @@ impl GatewayApp {
                 &pool,
                 &self.endpoints,
                 &self.env,
-                raw_body.clone(),
+                raw_body,
                 normalized,
                 forced_account_id,
                 slot,
