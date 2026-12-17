@@ -549,6 +549,7 @@ impl crate::gateway::http::GatewayApp {
         tool_name: &str,
         args: &Value,
         max_prompt_bytes: usize,
+        thinking: crate::openai::thinking::ThinkingPolicy,
     ) -> crate::gateway::mcp::McpToolOutcome {
         use std::sync::atomic::Ordering;
         use std::time::Instant;
@@ -556,8 +557,9 @@ impl crate::gateway::http::GatewayApp {
         use crate::gateway::mcp::McpToolOutcome;
         use crate::gateway::provider::execute_chat_turn;
         use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample};
-        use crate::openai::contract::normalize_chat_request;
+        use crate::openai::contract::normalize_chat_request_with_policy;
         use crate::openai::models::reasoning_effort_level;
+        use crate::openai::thinking::model_carries_thinking_control;
 
         let Some(ao) = args.as_object() else {
             return McpToolOutcome::InvalidParams(
@@ -637,7 +639,8 @@ impl crate::gateway::http::GatewayApp {
                     Err(e) => return e,
                 };
                 let thinking_level = match ao.get("thinking_level") {
-                    None => 2u8,
+                    None if model_carries_thinking_control(model) => 2u8,
+                    None => thinking.uncontrolled_level(2),
                     Some(Value::Number(n)) => match n
                         .as_u64()
                         .and_then(|v| u8::try_from(v).ok())
@@ -692,7 +695,7 @@ impl crate::gateway::http::GatewayApp {
                     "native_search": native_search,
                     "messages": msgs
                 });
-                let norm = match normalize_chat_request(&chat_body) {
+                let norm = match normalize_chat_request_with_policy(&chat_body, thinking) {
                     Ok(n) => n,
                     Err(e) => {
                         return McpToolOutcome::InvalidParams(format!(
@@ -702,7 +705,9 @@ impl crate::gateway::http::GatewayApp {
                     }
                 };
 
-                let (rec, notify) = match self.mcp_tasks.reserve_task(norm.model.id, thinking_level)
+                let (rec, notify) = match self
+                    .mcp_tasks
+                    .reserve_task(norm.model.id, norm.thinking_level)
                 {
                     Ok(v) => v,
                     Err(e) if e.http_status() == 500 && e.code == "INTERNAL_ERROR" => {

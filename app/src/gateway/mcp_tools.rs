@@ -18,7 +18,7 @@ use crate::gateway::video_gen::{
     MAX_VIDEO_GEN_REFERENCE_IMAGES, NormalizedVideoGenRequest, normalize_video_generation_request,
 };
 use crate::openai::contract::{
-    NormalizedChatRequest, NormalizedImageGenRequest, normalize_chat_request,
+    NormalizedChatRequest, NormalizedImageGenRequest, normalize_chat_request_with_policy,
     normalize_image_generation_request_with_limits,
 };
 use crate::openai::media_validate::{
@@ -27,6 +27,7 @@ use crate::openai::media_validate::{
 use crate::openai::models::{
     canonical_model, extract_public_youtube_video_id, reasoning_effort_level,
 };
+use crate::openai::thinking::{ThinkingPolicy, model_carries_thinking_control};
 
 pub const MAX_MCP_TOOL_IMAGES: usize = 16;
 const MAX_IMAGE_GEN_REFERENCE_IMAGES: usize = 4;
@@ -422,6 +423,7 @@ pub(crate) fn prepare_mcp_tool_call(
     youtube_enabled: bool,
     max_prompt_bytes: usize,
     max_request_images: usize,
+    thinking: ThinkingPolicy,
 ) -> Result<PreparedMcpTool, McpToolOutcome> {
     let Some(ao) = args.as_object() else {
         return Err(McpToolOutcome::InvalidParams(
@@ -505,7 +507,12 @@ pub(crate) fn prepare_mcp_tool_call(
                 })?;
             let raw_model = opt_str("model")?.unwrap_or("gemini-neon");
             let model = canonical_model(raw_model.trim());
-            let thinking_level = parse_thinking(ao.get("thinking_level"), 2)?;
+            let uncontrolled = if model_carries_thinking_control(model) {
+                2
+            } else {
+                thinking.uncontrolled_level(2)
+            };
+            let thinking_level = parse_thinking(ao.get("thinking_level"), uncontrolled)?;
             let effective_cap = if max_request_images == 0 {
                 MAX_MCP_TOOL_IMAGES
             } else {
@@ -551,7 +558,7 @@ pub(crate) fn prepare_mcp_tool_call(
             chat_obj.insert("thinking_level".into(), Value::from(thinking_level));
             chat_obj.insert("messages".into(), Value::Array(msgs));
             let chat_body = Value::Object(chat_obj);
-            let norm = normalize_chat_request(&chat_body).map_err(|e| {
+            let norm = normalize_chat_request_with_policy(&chat_body, thinking).map_err(|e| {
                 McpToolOutcome::InvalidParams(format!("Invalid params: {}", e.code))
             })?;
             Ok(PreparedMcpTool::Chat {
@@ -582,7 +589,7 @@ pub(crate) fn prepare_mcp_tool_call(
                 "native_search": true,
                 "messages": msgs
             });
-            let norm = normalize_chat_request(&chat_body).map_err(|e| {
+            let norm = normalize_chat_request_with_policy(&chat_body, thinking).map_err(|e| {
                 McpToolOutcome::InvalidParams(format!("Invalid params: {}", e.code))
             })?;
             Ok(PreparedMcpTool::Chat {
@@ -626,7 +633,7 @@ pub(crate) fn prepare_mcp_tool_call(
                 "native_youtube": true,
                 "messages": msgs
             });
-            let norm = normalize_chat_request(&chat_body).map_err(|e| {
+            let norm = normalize_chat_request_with_policy(&chat_body, thinking).map_err(|e| {
                 McpToolOutcome::InvalidParams(format!("Invalid params: {}", e.code))
             })?;
             Ok(PreparedMcpTool::Chat {

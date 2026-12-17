@@ -21,6 +21,7 @@ use gemini_gateway::openai::text_filter::{
     match_grounding_span_marker, match_url_preview_trigger, safe_streaming_trigger_end,
     strip_grounding_span_markers,
 };
+use gemini_gateway::openai::thinking::{model_carries_thinking_control, split_think_suffix};
 use gemini_gateway::openai::tool_nonce::{
     extract_nonce_tool_calls, safe_stream_prefix_end_with_nonce, strip_builtin_code_exec_tail,
 };
@@ -83,6 +84,25 @@ fn declared() -> BTreeMap<String, Value> {
     })])
 }
 
+/// Model names built from the tokens the `@think=` suffix parser branches on, with multi-byte
+/// characters so slicing can land inside a character.
+fn model_name() -> impl Strategy<Value = String> {
+    let token = prop_oneof![
+        Just("gemini-neon"),
+        Just("-low"),
+        Just("@"),
+        Just("think="),
+        Just("THINK="),
+        Just("thi"),
+        Just("high"),
+        Just("max"),
+        Just("é"),
+        Just("😀"),
+        Just("x"),
+    ];
+    prop::collection::vec(token, 0..8).prop_map(|parts| parts.concat())
+}
+
 fn tool_choice() -> impl Strategy<Value = ToolChoice> {
     prop_oneof![
         Just(ToolChoice::Auto),
@@ -140,6 +160,16 @@ proptest! {
         let end = safe_stream_prefix_end_with_nonce(&text, emitted, NONCE);
         prop_assert!(end <= text.len());
         prop_assert!(text.is_char_boundary(end));
+    }
+
+    #[test]
+    fn think_suffix_parser_never_panics_and_keeps_the_base_prefix(raw in model_name()) {
+        let _ = model_carries_thinking_control(&raw);
+        if let Ok((base, suffix)) = split_think_suffix(&raw) {
+            prop_assert!(raw.starts_with(base));
+            prop_assert!(suffix.is_some() || base == raw);
+            prop_assert!(suffix.is_none_or(|s| s.level <= 2));
+        }
     }
 
     #[test]

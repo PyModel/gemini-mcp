@@ -10,5 +10,6 @@ pub mod response;
 pub mod stop_filter;
 pub mod structured_output;
 pub mod text_filter;
+pub mod thinking;
 pub mod tool_nonce;
 pub mod tool_protocol;

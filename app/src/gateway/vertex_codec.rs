@@ -12,10 +12,11 @@ use serde_json::{Map, Value, json};
 use crate::gateway::error::GatewayFault;
 use crate::gateway::http::json_response;
 use crate::gateway::security::single_header_str;
-use crate::openai::contract::{NormalizedChatRequest, normalize_chat_request};
+use crate::openai::contract::{NormalizedChatRequest, normalize_chat_request_with_policy};
 use crate::openai::models::{MODEL_SPECS, resolve_native_model_alias};
 use crate::openai::response::TurnResult;
 use crate::openai::stop_filter::parse_stop_sequences;
+use crate::openai::thinking::{ReasoningOutput, ThinkingPolicy, split_think_suffix};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VertexAction {
@@ -142,10 +143,12 @@ pub(crate) fn translate_vertex_request(
     raw_model: &str,
     body: &Value,
     stream: bool,
+    policy: ThinkingPolicy,
 ) -> Result<CompiledVertexRequest, GatewayFault> {
     let Some(obj) = body.as_object() else {
         return Err(GatewayFault::bad_request("INVALID_JSON"));
     };
+    let (raw_model, think_suffix) = split_think_suffix(raw_model)?;
     let resolved = resolve_native_model_alias(raw_model)
         .ok_or_else(|| GatewayFault::bad_request("UNSUPPORTED_MODEL").with_param("model"))?;
 
@@ -186,16 +189,22 @@ pub(crate) fn translate_vertex_request(
                 .or_else(|| t.get("include_thoughts"))
         })
         .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let thinking_level = match thinking_cfg
+        .unwrap_or(false)
+        && policy.reasoning_output() == ReasoningOutput::Return;
+    let budget_level = thinking_cfg
         .and_then(|t| t.get("thinkingBudget").or_else(|| t.get("thinking_budget")))
         .and_then(Value::as_u64)
-    {
-        Some(0) => 0,
-        Some(b) if b < 4096 => 1,
-        Some(_) => 2,
-        None => resolved.default_thinking_level.unwrap_or(2),
-    };
+        .map(|budget| match budget {
+            0 => 0,
+            b if b < 4096 => 1,
+            _ => 2,
+        });
+    let thinking_level = policy.resolve_level(
+        think_suffix,
+        budget_level,
+        resolved.default_thinking_level,
+        2,
+    );
 
     let mut openai_tools: Vec<Value> = Vec::new();
     if let Some(tools) = obj.get("tools").and_then(Value::as_array) {
@@ -277,7 +286,7 @@ pub(crate) fn translate_vertex_request(
         );
     }
     let chat_body = Value::Object(chat_map);
-    let normalized = normalize_chat_request(&chat_body)?;
+    let normalized = normalize_chat_request_with_policy(&chat_body, policy)?;
     let msgs_for_count = crate::openai::tool_protocol::build_turn_messages(&chat_body);
     let prompt_chars = crate::openai::tool_protocol::flatten_messages(&msgs_for_count, None)
         .map_or(0, |f| {

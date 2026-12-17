@@ -44,6 +44,7 @@ use crate::openai::response::{
 };
 use crate::openai::stop_filter::StopSequenceFilter;
 use crate::openai::text_filter::StreamingTextFilter;
+use crate::openai::thinking::ReasoningOutput;
 use crate::openai::tool_nonce::{
     ToolDriftCheck, ToolDriftReason, build_midstream_tool_splice_prompt,
     build_tool_drift_retry_prompt, detect_tool_drift_reason, extract_nonce_tool_calls,
@@ -409,6 +410,8 @@ pub(crate) async fn start_streaming_chat_or_responses(
                                         }
                                         if is_chat
                                             && !splice_mode
+                                            && normalized.reasoning_output
+                                                == ReasoningOutput::Return
                                             && let Some(td) = joined.strip_prefix(&attempt_thought)
                                             && !td.is_empty()
                                         {

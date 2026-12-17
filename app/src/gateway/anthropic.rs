@@ -107,7 +107,7 @@ impl GatewayApp {
         };
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(1_048_576);
         let raw_body = read_json_object(headers, body, limit, true).await?;
-        let compiled = translate_anthropic_request(&raw_body, caps)?;
+        let compiled = translate_anthropic_request(&raw_body, caps, settings.thinking_policy())?;
 
         if path == "/v1/messages/count_tokens" {
             return Ok(json_response(

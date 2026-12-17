@@ -498,6 +498,10 @@ gemini-gateway video "Ocean waves at golden hour" --format gif -o waves.gif
 | `gemini-hydrogen` | 512K | Fast everyday model (`gemini-4-hydrogen`, `gemini-2.5-flash`, `claude-haiku*`); default for `gemini_search` and `native_youtube` (levels 0–2) |
 | `gemini-flash-lite` | 128K | Low-latency lightweight model (`gemini-2.5-flash-lite`) |
 
+Add `@think=<level>` to a chat model name (for example `gemini-neon@think=high` or `claude-sonnet-4-5@think=off`) to set the thinking level on the OpenAI, Anthropic, Vertex and MCP routes. `none`, `off` and `minimal` select level 0, `low` selects level 1, and `medium`, `high`, `xhigh` and `max` select level 2. The suffix overrides `reasoning_effort`, `reasoning.effort`, `thinking_level`, Anthropic `thinking`, Vertex `thinkingConfig` and effort suffixes such as `-low`. An unknown level returns HTTP 400 `INVALID_REASONING_EFFORT`.
+
+Two Admin settings control thinking for all clients. `defaultThinkingLevel` (`auto`, `off`, `low`, `medium` or `high`; env default `GATEWAY_DEFAULT_THINKING_LEVEL`) applies only to requests without a thinking control. `auto` keeps the model default. `extendedThinkingEnabled: false` (env default `GATEWAY_EXTENDED_THINKING=0`) sends every chat turn at level 0 and returns no reasoning or thinking text.
+
 ### Native Media Models
 
 | Endpoint / MCP Tool | Models | Output & Input |

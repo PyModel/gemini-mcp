@@ -21,8 +21,7 @@ use url::Url;
 use crate::gateway::account_meta::refresh_all_accounts_metadata;
 use crate::gateway::accounts::AccountManager;
 use crate::gateway::environment::{
-    EnvSnapshot, load_local_environment, parse_bool_env, parse_downgrade_backoff_retries_env,
-    parse_queue_max_pending_env, parse_queue_wait_ms_env, parse_routing_account_ids,
+    EnvSnapshot, apply_settings_env_defaults, load_local_environment, parse_routing_account_ids,
     parse_strict_01_env,
 };
 use crate::gateway::error::GatewayFault;
@@ -40,7 +39,9 @@ use crate::gateway::telemetry::{
     GatewayMetrics, ModelInFlightGuard, RequestSample, TelemetryStore, now_iso,
 };
 use crate::gateway::tokens::ScopedTokenManager;
-use crate::openai::contract::{normalize_chat_request, normalize_responses_request};
+use crate::openai::contract::{
+    normalize_chat_request_with_policy, normalize_responses_request_with_policy,
+};
 use crate::openai::models::models_list_json;
 use crate::openai::response::{build_chat_completion_json, build_responses_json};
 
@@ -182,21 +183,7 @@ impl GatewayApp {
         store.reload()?;
 
         store.runtime_oauth_profile = crate::wire::oauth::parse_oauth_profile_from_env(&env)?;
-        store.native_youtube_default = parse_bool_env(
-            env.get("GATEWAY_NATIVE_YOUTUBE").as_deref(),
-            "INVALID_NATIVE_YOUTUBE",
-        )?;
-        store.prefix_cache_default = parse_bool_env(
-            env.get("GATEWAY_PREFIX_CACHE").as_deref(),
-            "INVALID_PREFIX_CACHE",
-        )?;
-        store.queue_wait_ms_default =
-            parse_queue_wait_ms_env(env.get("GATEWAY_QUEUE_WAIT_MS").as_deref())?;
-        store.queue_max_pending_default =
-            parse_queue_max_pending_env(env.get("GATEWAY_QUEUE_MAX_PENDING").as_deref())?;
-        store.downgrade_backoff_retries_default = parse_downgrade_backoff_retries_env(
-            env.get("GATEWAY_DOWNGRADE_BACKOFF_RETRIES").as_deref(),
-        )?;
+        apply_settings_env_defaults(&mut store, &env)?;
 
         let mut settings = store.settings();
         if let Some(h) = env.get("GATEWAY_HOST") {
@@ -810,10 +797,11 @@ impl GatewayApp {
         {
             return Err(GatewayFault::new("NATIVE_YOUTUBE_DISABLED", 403));
         }
+        let policy = settings.thinking_policy();
         let normalized = if route == "responses" {
-            normalize_responses_request(raw_body)?
+            normalize_responses_request_with_policy(raw_body, policy)?
         } else {
-            normalize_chat_request(raw_body)?
+            normalize_chat_request_with_policy(raw_body, policy)?
         };
         if normalized.native_youtube && !settings.native_youtube_enabled {
             return Err(GatewayFault::new("NATIVE_YOUTUBE_DISABLED", 403));

@@ -11,10 +11,11 @@ use crate::gateway::http::json_response;
 use crate::gateway::security::single_header_str;
 use crate::gateway::state::random_hex;
 use crate::gateway::streaming_format::SseSender;
-use crate::openai::contract::{NormalizedChatRequest, normalize_chat_request};
+use crate::openai::contract::{NormalizedChatRequest, normalize_chat_request_with_policy};
 use crate::openai::models::{ExternalTier, MODEL_SPECS, resolve_anthropic_model_alias};
 use crate::openai::response::TurnResult;
 use crate::openai::stop_filter::parse_stop_sequences;
+use crate::openai::thinking::{ReasoningOutput, ThinkingPolicy, split_think_suffix};
 
 pub(crate) const ANTHROPIC_THINKING_SIGNATURE: &str = "gmc-sig-v1";
 
@@ -104,6 +105,7 @@ pub(crate) fn extract_anthropic_api_key(headers: &HeaderMap) -> Result<String, G
 pub(crate) fn translate_anthropic_request(
     body: &Value,
     caps: PoolTierCaps,
+    policy: ThinkingPolicy,
 ) -> Result<CompiledAnthropicRequest, GatewayFault> {
     let Some(obj) = body.as_object() else {
         return Err(GatewayFault::bad_request("INVALID_JSON"));
@@ -113,6 +115,7 @@ pub(crate) fn translate_anthropic_request(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| GatewayFault::bad_request("MODEL_REQUIRED").with_param("model"))?;
+    let (raw_model, think_suffix) = split_think_suffix(raw_model)?;
     let mut resolved = resolve_anthropic_model_alias(raw_model)
         .ok_or_else(|| GatewayFault::bad_request("UNSUPPORTED_MODEL").with_param("model"))?;
     // Adaptive flagship degradation: if a Claude client requests Opus/Sonnet and the pool lacks
@@ -146,10 +149,10 @@ pub(crate) fn translate_anthropic_request(
         _ => return Err(GatewayFault::bad_request("INVALID_STREAM")),
     };
 
-    let (thinking_level, include_thinking) = parse_anthropic_thinking(
-        obj.get("thinking"),
-        resolved.default_thinking_level.unwrap_or(2),
-    )?;
+    let (body_level, include_thinking) = parse_anthropic_thinking(obj.get("thinking"))?;
+    let thinking_level =
+        policy.resolve_level(think_suffix, body_level, resolved.default_thinking_level, 2);
+    let include_thinking = include_thinking && policy.reasoning_output() == ReasoningOutput::Return;
     let stop_sequences = parse_stop_sequences(obj.get("stop_sequences"))?;
 
     let mut openai_messages: Vec<Value> = Vec::new();
@@ -235,7 +238,7 @@ pub(crate) fn translate_anthropic_request(
         );
     }
     let chat_body = Value::Object(chat_map);
-    let normalized = normalize_chat_request(&chat_body)?;
+    let normalized = normalize_chat_request_with_policy(&chat_body, policy)?;
 
     let msgs_for_count = crate::openai::tool_protocol::build_turn_messages(&chat_body);
     let prompt_chars = crate::openai::tool_protocol::flatten_messages(&msgs_for_count, None)
@@ -264,28 +267,24 @@ pub(crate) fn translate_anthropic_request(
     })
 }
 
-fn parse_anthropic_thinking(
-    raw: Option<&Value>,
-    default_level: u8,
-) -> Result<(u8, bool), GatewayFault> {
-    let Some(val) = raw else {
-        return Ok((default_level, false));
+/// Returns the level an Anthropic `thinking` block requests (`None` when absent) and whether
+/// the client asked for thinking blocks.
+fn parse_anthropic_thinking(raw: Option<&Value>) -> Result<(Option<u8>, bool), GatewayFault> {
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok((None, false));
     };
-    if val.is_null() {
-        return Ok((default_level, false));
-    }
     let Some(obj) = val.as_object() else {
         return Err(GatewayFault::bad_request("INVALID_THINKING_LEVEL"));
     };
     match obj.get("type").and_then(Value::as_str) {
-        Some("disabled") => Ok((0, false)),
-        Some("adaptive") => Ok((2, true)),
+        Some("disabled") => Ok((Some(0), false)),
+        Some("adaptive") => Ok((Some(2), true)),
         Some("enabled") => {
             let level = match obj.get("budget_tokens").and_then(Value::as_u64) {
                 Some(b) if b < 4096 => 1,
                 _ => 2,
             };
-            Ok((level, true))
+            Ok((Some(level), true))
         }
         _ => Err(GatewayFault::bad_request("INVALID_THINKING_LEVEL")),
     }

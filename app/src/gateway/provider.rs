@@ -43,6 +43,7 @@ use crate::openai::contract::{
 use crate::openai::response::TurnResult;
 use crate::openai::stop_filter::StopSequenceFilter;
 use crate::openai::text_filter::strip_grounding_span_markers;
+use crate::openai::thinking::ReasoningOutput;
 use crate::openai::tool_nonce::{
     ToolDriftCheck, ToolDriftReason, build_tool_drift_retry_prompt,
     build_tool_instruction_with_nonce, detect_tool_drift_reason, extract_nonce_tool_calls,
@@ -938,6 +939,7 @@ pub(crate) fn finalize_turn_result(
         thinking_level: normalized.thinking_level,
         requested_reasoning_effort: normalized.requested_reasoning_effort.clone(),
         reasoning_content: reasoning_content
+            .filter(|_| normalized.reasoning_output == ReasoningOutput::Return)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),

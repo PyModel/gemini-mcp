@@ -110,13 +110,16 @@ impl GatewayApp {
             return Err(GatewayFault::new("METHOD_NOT_ALLOWED", 405));
         }
 
-        let limit = {
-            let s = self.store.lock()?.settings();
-            usize::try_from(s.max_body_bytes).unwrap_or(1_048_576)
-        };
+        let settings = self.store.lock()?.settings();
+        let limit = usize::try_from(settings.max_body_bytes).unwrap_or(1_048_576);
         let raw_body = read_json_object(headers, body, limit, true).await?;
         let is_stream = parsed_route.action == VertexAction::StreamGenerateContent;
-        let compiled = translate_vertex_request(&parsed_route.raw_model, &raw_body, is_stream)?;
+        let compiled = translate_vertex_request(
+            &parsed_route.raw_model,
+            &raw_body,
+            is_stream,
+            settings.thinking_policy(),
+        )?;
 
         if parsed_route.action == VertexAction::CountTokens {
             return Ok(json_response(

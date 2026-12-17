@@ -18,6 +18,7 @@ use subtle::ConstantTimeEq;
 
 use crate::gateway::environment::check_no_symlink_ancestors;
 use crate::gateway::error::GatewayFault;
+use crate::openai::thinking::{DefaultThinkingLevel, ExtendedThinking, ThinkingPolicy};
 use crate::wire::oauth::OAuthProfile;
 
 mod fs_guard;
@@ -125,6 +126,10 @@ pub struct GatewaySettings {
     pub session_ttl_ms: u64,
     #[serde(default = "default_max_sessions")]
     pub max_sessions: u64,
+    #[serde(default)]
+    pub default_thinking_level: DefaultThinkingLevel,
+    #[serde(default = "default_true")]
+    pub extended_thinking_enabled: bool,
 }
 
 fn default_host() -> String {
@@ -178,6 +183,23 @@ impl Default for GatewaySettings {
             downgrade_backoff_retries: 0,
             session_ttl_ms: default_session_ttl_ms(),
             max_sessions: default_max_sessions(),
+            default_thinking_level: DefaultThinkingLevel::Auto,
+            extended_thinking_enabled: true,
+        }
+    }
+}
+
+impl GatewaySettings {
+    /// Operator thinking policy applied to every chat turn.
+    #[must_use]
+    pub fn thinking_policy(&self) -> ThinkingPolicy {
+        ThinkingPolicy {
+            default_level: self.default_thinking_level,
+            extended_thinking: if self.extended_thinking_enabled {
+                ExtendedThinking::Enabled
+            } else {
+                ExtendedThinking::Disabled
+            },
         }
     }
 }
@@ -306,6 +328,8 @@ pub struct StateStore {
     pub queue_wait_ms_default: Option<u64>,
     pub queue_max_pending_default: Option<u64>,
     pub downgrade_backoff_retries_default: Option<u64>,
+    pub default_thinking_level_default: Option<DefaultThinkingLevel>,
+    pub extended_thinking_default: Option<bool>,
     lock_file: Option<File>,
     #[cfg(unix)]
     pid_identity: Option<FileIdentity>,
@@ -378,6 +402,8 @@ impl StateStore {
             queue_wait_ms_default: None,
             queue_max_pending_default: None,
             downgrade_backoff_retries_default: None,
+            default_thinking_level_default: None,
+            extended_thinking_default: None,
             lock_file: None,
             #[cfg(unix)]
             pid_identity: None,
@@ -495,6 +521,16 @@ impl StateStore {
                 && let Some(d) = self.downgrade_backoff_retries_default
             {
                 parsed.downgrade_backoff_retries = d;
+            }
+            if !obj.contains_key("defaultThinkingLevel")
+                && let Some(d) = self.default_thinking_level_default
+            {
+                parsed.default_thinking_level = d;
+            }
+            if !obj.contains_key("extendedThinkingEnabled")
+                && let Some(d) = self.extended_thinking_default
+            {
+                parsed.extended_thinking_enabled = d;
             }
         }
         parsed
@@ -840,6 +876,8 @@ pub fn validate_settings_value(input: &Value, scope: SettingsScope) -> Result<()
         "downgradeBackoffRetries",
         "sessionTtlMs",
         "maxSessions",
+        "defaultThinkingLevel",
+        "extendedThinkingEnabled",
     ];
     const PARTIAL: &[&str] = &[
         "timeoutMs",
@@ -856,6 +894,8 @@ pub fn validate_settings_value(input: &Value, scope: SettingsScope) -> Result<()
         "maxSessions",
         "maxPromptBytes",
         "maxRequestImages",
+        "defaultThinkingLevel",
+        "extendedThinkingEnabled",
     ];
     let Some(obj) = input.as_object() else {
         return Err(GatewayFault::bad_request("INVALID_SETTINGS"));
@@ -879,8 +919,17 @@ pub fn validate_settings_value(input: &Value, scope: SettingsScope) -> Result<()
                 Some(true) => return Err(GatewayFault::bad_request("UNSUPPORTED_CONTINUATION")),
                 None => return Err(GatewayFault::bad_request("INVALID_SETTINGS")),
             },
-            "allowRemoteImages" | "mcpEnabled" | "nativeYoutubeEnabled" | "prefixCacheEnabled" => {
+            "allowRemoteImages"
+            | "mcpEnabled"
+            | "nativeYoutubeEnabled"
+            | "prefixCacheEnabled"
+            | "extendedThinkingEnabled" => {
                 if !v.is_boolean() {
+                    return Err(GatewayFault::bad_request("INVALID_SETTINGS"));
+                }
+            }
+            "defaultThinkingLevel" => {
+                if v.as_str().and_then(DefaultThinkingLevel::parse).is_none() {
                     return Err(GatewayFault::bad_request("INVALID_SETTINGS"));
                 }
             }

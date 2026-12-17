@@ -420,23 +420,20 @@ impl crate::gateway::http::GatewayApp {
                     }
                 };
                 let max_prompt = usize::try_from(settings.max_prompt_bytes).unwrap_or(0);
-                let max_images = usize::try_from(settings.max_request_images).unwrap_or(0);
                 let outcome = if matches!(
                     tool_name,
                     "gemini_task_start" | "gemini_task_status" | "gemini_task_cancel"
                 ) {
-                    self.execute_mcp_task_tool(tool_name, &args, max_prompt)
-                        .await
-                } else {
-                    self.execute_mcp_tool(
-                        &id,
+                    self.execute_mcp_task_tool(
                         tool_name,
                         &args,
-                        settings.native_youtube_enabled,
                         max_prompt,
-                        max_images,
+                        settings.thinking_policy(),
                     )
                     .await
+                } else {
+                    self.execute_mcp_tool(&id, tool_name, &args, &settings)
+                        .await
                 };
                 let mut extra_headers: Vec<(&str, &str)> = Vec::new();
                 let reply = match outcome {
@@ -511,9 +508,7 @@ impl crate::gateway::http::GatewayApp {
         rpc_id: &Value,
         tool_name: &str,
         args: &Value,
-        youtube_enabled: bool,
-        max_prompt_bytes: usize,
-        max_request_images: usize,
+        settings: &crate::gateway::state::GatewaySettings,
     ) -> McpToolOutcome {
         use std::sync::atomic::Ordering;
         use std::time::Instant;
@@ -533,9 +528,10 @@ impl crate::gateway::http::GatewayApp {
         let prepared = match prepare_mcp_tool_call(
             tool_name,
             args,
-            youtube_enabled,
-            max_prompt_bytes,
-            max_request_images,
+            settings.native_youtube_enabled,
+            usize::try_from(settings.max_prompt_bytes).unwrap_or(0),
+            usize::try_from(settings.max_request_images).unwrap_or(0),
+            settings.thinking_policy(),
         ) {
             Ok(p) => p,
             Err(outcome) => return outcome,
