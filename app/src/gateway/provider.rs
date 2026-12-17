@@ -649,11 +649,9 @@ pub async fn execute_chat_turn(
 
             // A-009: an empty or canned generic answer is an upstream failure, not content.
             if stream_err.is_none() && !saw_code_exec {
-                stream_err = prep.generic_replies.finished_text_fault(
-                    &final_text,
-                    &candidate.id,
-                    telemetry_mu,
-                );
+                stream_err = prep
+                    .generic_replies
+                    .finished_text_fault(&final_text, telemetry_mu);
             }
 
             // Best-effort DeleteConversation cleanup for non-temporary native_youtube turns on both

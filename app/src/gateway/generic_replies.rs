@@ -133,12 +133,11 @@ impl GenericReplies {
     }
 
     /// The fault for a finished turn's raw answer text: `EMPTY_NATIVE_RESPONSE` when empty,
-    /// `UPSTREAM_GENERIC_FAILURE` when it is a canned sentence (recorded in telemetry by class
-    /// and account), otherwise none.
+    /// `UPSTREAM_GENERIC_FAILURE` when it is a canned sentence (counted in telemetry by class),
+    /// otherwise none.
     pub(crate) fn finished_text_fault(
         &self,
         text: &str,
-        account_id: &str,
         telemetry: Option<&Mutex<TelemetryStore>>,
     ) -> Option<GatewayFault> {
         if text.is_empty() {
@@ -146,10 +145,7 @@ impl GenericReplies {
         }
         let class = self.classify(text)?;
         if let Some(Ok(mut telem)) = telemetry.map(Mutex::lock) {
-            telem.record_audit(
-                "upstream.generic_reply",
-                &format!("{}:{account_id}", class.as_str()),
-            );
+            telem.record_generic_reply(class.as_str());
         }
         Some(GatewayFault::new(UPSTREAM_GENERIC_FAILURE, 502))
     }
@@ -239,7 +235,7 @@ mod tests {
         let telem = Mutex::new(TelemetryStore::default());
         let code = |text: &str| {
             replies
-                .finished_text_fault(text, "acct_1", Some(&telem))
+                .finished_text_fault(text, Some(&telem))
                 .map(|f| (f.code, f.status))
         };
         assert_eq!(code(""), Some(("EMPTY_NATIVE_RESPONSE".into(), 502)));
@@ -248,8 +244,15 @@ mod tests {
             Some((UPSTREAM_GENERIC_FAILURE.into(), 502))
         );
         assert_eq!(code("A real answer."), None);
-        let audit = telem.lock().unwrap().audit_json();
-        assert_eq!(audit.len(), 1);
-        assert_eq!(audit[0]["target"], "refusal:acct_1");
+        let telem = telem.lock().unwrap();
+        assert_eq!(
+            telem.generic_replies_json(),
+            serde_json::json!({ "refusal": 1 })
+        );
+        assert_eq!(
+            telem.audit_json(),
+            Vec::<serde_json::Value>::new(),
+            "audit log stays free"
+        );
     }
 }

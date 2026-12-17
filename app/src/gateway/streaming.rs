@@ -644,7 +644,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
             // A-009: an empty or canned generic answer is an upstream failure, not content.
             if stream_err.is_none() && !saw_code_exec {
                 let telem = Some(telemetry_mu.as_ref());
-                stream_err = generic_replies.finished_text_fault(&final_text, &account_id, telem);
+                stream_err = generic_replies.finished_text_fault(&final_text, telem);
             }
 
             // G-02: streaming tool-drift recovery (early silent retry OR mid-stream tool splice).

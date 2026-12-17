@@ -59,6 +59,7 @@ impl GatewayApp {
         let failovers = telem.failovers_json();
         let audit = telem.audit_json();
         let model_telemetry = telem.model_telemetry_json();
+        let generic_replies = telem.generic_replies_json();
         drop(telem);
         let loopback_bind = matches!(self.bind_host.as_str(), "127.0.0.1" | "::1" | "localhost");
         Ok(json!({
@@ -83,6 +84,7 @@ impl GatewayApp {
                 "p95Ms": p95,
                 "totalRequests": total_reqs,
                 "totalErrors": total_errs,
+                "genericReplies": generic_replies,
             },
             "capabilities": {
                 "setupClients": loopback_bind,

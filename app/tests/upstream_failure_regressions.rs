@@ -356,12 +356,14 @@ async fn generic_failure_reply_fails_over_to_the_next_account_without_penalty() 
         overview["failovers"][0]["reason"],
         "UPSTREAM_GENERIC_FAILURE"
     );
-    let audit = overview["audit"].as_array().unwrap();
-    assert!(
-        audit
-            .iter()
-            .any(|a| a["action"] == "upstream.generic_reply" && a["target"] == "failure:acct_1"),
-        "{audit:?}"
+    assert_eq!(
+        overview["metrics"]["genericReplies"],
+        json!({ "failure": 1 })
+    );
+    assert_eq!(
+        overview["audit"],
+        json!([]),
+        "the bounded audit log stays free"
     );
     let first = overview["accounts"]
         .as_array()
@@ -414,14 +416,26 @@ async fn single_account_refusal_is_a_502_in_every_protocol_format() {
     assert!(text.contains("UPSTREAM_GENERIC_FAILURE"), "{text}");
     assert!(!text.contains("language model"), "{text}");
 
-    let audit = g.overview().await["audit"].clone();
-    let refusals = audit
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|a| a["target"] == "refusal:acct_1")
-        .count();
-    assert_eq!(refusals, 5, "{audit}");
+    // A canned refusal is an upstream failure, not tool drift: no same-account drift retry.
+    let mut required = chat("gemini-neon", "use the tool", false);
+    required["tools"] = json!([{ "type": "function", "function": {
+        "name": "lookup", "parameters": { "type": "object", "properties": {} } } }]);
+    required["tool_choice"] = json!("required");
+    let before = g.served().len();
+    let (status, text) = g.send("/v1/chat/completions", &required).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{text}");
+    assert_eq!(
+        json_body(&text)["error"]["code"],
+        "UPSTREAM_GENERIC_FAILURE"
+    );
+    assert_eq!(g.served().len(), before + 1, "one upstream turn");
+
+    let metrics = g.overview().await["metrics"].clone();
+    assert_eq!(
+        metrics["genericReplies"],
+        json!({ "refusal": 6 }),
+        "{metrics}"
+    );
 }
 
 #[tokio::test]
@@ -560,7 +574,7 @@ fn slow_script() -> Script {
                     "Step one. Two. Three. Four.",
                     "Step one. Two. Three. Four. Done.",
                 ],
-                450,
+                300,
             )
         } else {
             let mut steps = vec![Step::Wait(2_000)];
@@ -636,7 +650,7 @@ async fn streaming_budget_counts_content_progress_not_heartbeats() {
         assert_eq!(
             streamed_deltas(uri, &text).concat(),
             "Step one. Two. Three. Four. Done.",
-            "{uri}: each new text resets the 1 s budget over a 2 s turn: {text}"
+            "{uri}: each new text resets the 1 s budget over a 1.5 s turn: {text}"
         );
     }
 }

@@ -681,7 +681,7 @@ impl GatewayApp {
                 }
                 if stream_err.is_none() && !saw_code_exec {
                     let (replies, telem) = (&prep.generic_replies, Some(telemetry_mu.as_ref()));
-                    stream_err = replies.finished_text_fault(&final_text, &account_id, telem);
+                    stream_err = replies.finished_text_fault(&final_text, telem);
                 }
                 if stream_err.is_none()
                     && let Some(ref nonce) = prep.tool_nonce
