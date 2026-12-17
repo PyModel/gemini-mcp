@@ -555,7 +555,7 @@ impl crate::gateway::http::GatewayApp {
 
         use crate::gateway::mcp::McpToolOutcome;
         use crate::gateway::provider::execute_chat_turn;
-        use crate::gateway::telemetry::RequestSample;
+        use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample};
         use crate::openai::contract::normalize_chat_request;
         use crate::openai::models::reasoning_effort_level;
 
@@ -767,6 +767,8 @@ impl crate::gateway::http::GatewayApp {
                         metrics_active,
                         metrics_notify,
                     );
+                    let _model_flight =
+                        ModelInFlightGuard::enter(Arc::clone(&telemetry_arc), norm.model.id, None);
                     match execute_chat_turn(
                         &store_arc,
                         &accounts_arc,
@@ -787,16 +789,21 @@ impl crate::gateway::http::GatewayApp {
                                 for (from_id, to_id, reason) in &out.failover_events {
                                     telem.record_failover(from_id, to_id, reason, &out.request_id);
                                 }
-                                telem.record_request(RequestSample {
-                                    id: out.request_id,
-                                    at: now_iso(),
-                                    path: "/mcp".into(),
-                                    model: norm.model.id.into(),
-                                    account_id: Some(out.account_id.clone()),
-                                    status: 200,
-                                    duration_ms: ms,
-                                    error_code: None,
-                                });
+                                telem.record_request_with_metrics(
+                                    RequestSample {
+                                        id: out.request_id,
+                                        at: now_iso(),
+                                        path: "/mcp".into(),
+                                        model: norm.model.id.into(),
+                                        account_id: Some(out.account_id.clone()),
+                                        status: 200,
+                                        duration_ms: ms,
+                                        error_code: None,
+                                    },
+                                    out.turn.output_bytes(),
+                                    u64::try_from(out.attempts.saturating_sub(1))
+                                        .unwrap_or(u64::MAX),
+                                );
                             }
                             tasks_arc.complete_task(
                                 &task_id_bg,
@@ -813,16 +820,20 @@ impl crate::gateway::http::GatewayApp {
                                 for (from_id, to_id, reason) in &e.failover_events {
                                     telem.record_failover(from_id, to_id, reason, &e.request_id);
                                 }
-                                telem.record_request(RequestSample {
-                                    id: e.request_id,
-                                    at: now_iso(),
-                                    path: "/mcp".into(),
-                                    model: norm.model.id.into(),
-                                    account_id: None,
-                                    status: e.fault.http_status(),
-                                    duration_ms: ms,
-                                    error_code: Some(e.fault.code.clone()),
-                                });
+                                telem.record_request_with_metrics(
+                                    RequestSample {
+                                        id: e.request_id,
+                                        at: now_iso(),
+                                        path: "/mcp".into(),
+                                        model: norm.model.id.into(),
+                                        account_id: None,
+                                        status: e.fault.http_status(),
+                                        duration_ms: ms,
+                                        error_code: Some(e.fault.code.clone()),
+                                    },
+                                    0,
+                                    u64::try_from(e.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
+                                );
                             }
                             tasks_arc.fail_task(
                                 &task_id_bg,

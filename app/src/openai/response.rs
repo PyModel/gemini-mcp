@@ -29,6 +29,25 @@ pub struct TurnResult {
     pub message_item_id: Option<String>,
 }
 
+impl TurnResult {
+    /// Total generated output bytes (visible prose + reasoning + serialized tool-call arguments).
+    #[must_use]
+    pub fn output_bytes(&self) -> u64 {
+        let mut total = self.content.len();
+        if let Some(ref r) = self.reasoning_content {
+            total = total.saturating_add(r.len());
+        }
+        for call in &self.calls {
+            total = total.saturating_add(
+                call.pointer("/function/arguments")
+                    .and_then(Value::as_str)
+                    .map_or(0, str::len),
+            );
+        }
+        u64::try_from(total).unwrap_or(u64::MAX)
+    }
+}
+
 fn to_chat_annotations(annotations: &[Value]) -> Vec<Value> {
     annotations
         .iter()

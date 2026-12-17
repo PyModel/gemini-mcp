@@ -75,6 +75,10 @@ body:has(.drawer:not([hidden])) { overflow: hidden; }
   background: var(--surface);
 }
 .drawer-section { display: grid; gap: 13px; }
+.drawer-terms-urgent {
+  border-color: color-mix(in srgb, var(--rose) 38%, var(--border));
+  background: color-mix(in srgb, var(--rose-bg) 55%, var(--surface));
+}
 .drawer-section-title {
   display: flex;
   align-items: center;
@@ -247,7 +251,10 @@ body:has(.drawer:not([hidden])) { overflow: hidden; }
   .daily-test { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 12px; }
   .daily-test button.compact { width: auto; min-width: 88px; }
   .daily-test small { font-size: .8125rem; }
-  .account-footer, .account-reconnect { padding: 8px 17px; }
+  .account-footer, .account-reconnect, .account-terms-strip { padding-block: 10px; padding-inline: 17px; }
+  .terms-page-banner { padding-block: 14px; padding-inline: 16px; }
+  .terms-banner-actions { inline-size: 100%; }
+  .terms-banner-actions .terms-accept-btn { flex: 1 1 auto; }
   .account-terms .compact { padding-inline: 9px; }
   .account-terms-status { gap: 5px; }
   .account-footer .account-drawer-trigger { padding-inline: 8px; }
@@ -282,7 +289,7 @@ body:has(.drawer:not([hidden])) { overflow: hidden; }
   .daily-identity .avatar { width: 36px; height: 36px; border-radius: 12px; }
   .daily-account-main { gap: 14px 10px; padding-inline: 14px; }
   .daily-value { font-size: 1.25rem; }
-  .account-footer, .account-reconnect { padding-inline: 14px; }
+  .account-footer, .account-reconnect, .account-terms-strip { padding-inline: 14px; }
   .filter-pills .filter-pill { padding-inline: 5px; font-size: .8125rem; }
 }
 .large-type [data-page=accounts] .account-list { grid-template-columns: minmax(0, 1fr); }
@@ -305,7 +312,7 @@ body:has(.drawer:not([hidden])) { overflow: hidden; }
   .drawer-backdrop { -webkit-backdrop-filter: none; backdrop-filter: none; background: rgb(19 28 44 / 45%); }
 }
 @media (prefers-contrast: more) {
-  .pulse-card, .accounts-command, [data-page=accounts] .daily-account, .drawer-section, .account-quota, .account-subscription { border-color: var(--muted); }
+  .pulse-card, .accounts-command, [data-page=accounts] .daily-account, .drawer-section, .account-quota, .account-subscription, .terms-page-banner, .account-terms-strip { border-color: var(--muted); }
   .m-chip, .daily-data-time, .daily-window { color: var(--text); }
 }
 @media (forced-colors: active) {

@@ -167,6 +167,8 @@ async function refreshAccountSubscription(account) {
 function accountIdentity(a) { return el('div', { class: 'account-name' }, el('span', { class: 'avatar', 'aria-hidden': true }, (a.label || a.id || '?').slice(0, 2).toUpperCase()), el('div', {}, el('strong', {}, a.label || a.id), el('span', { class: 'subline mono' }, a.id))); }
 function setupJourney() {
   const accounts = S.accounts || S.overview.accounts || [], signedIn = accounts.some(a => a.enabled && (a.authenticationStatus === 'signed_in' || a.status === 'ready'));
+  const termsBlocked = accounts.filter(accountTermsRequired);
+  const allSignedInNeedTerms = signedIn && !accounts.some(accountRoutingEligible) && termsBlocked.length > 0;
   const keyCount = Number.isInteger(S.overview.keyCount) ? S.overview.keyCount : null;
   const success = (S.overview.requests || []).find(r => isNormalRequest(r) && r.status >= 200 && r.status < 300 && !r.errorCode);
   const inspected = Boolean(success && S.lastInspectedRequestId === success.id);
@@ -180,6 +182,7 @@ function setupJourney() {
   let title, note, action;
   if (!accounts.length) { title = 'Connect your first account'; note = 'Sign in with Google, then create a separate key for your client. No generation starts automatically.'; action = signInControls(); }
   else if (!signedIn) { title = 'Review account access'; note = 'No enabled, signed-in account is reported. Review the account evidence before connecting a client.'; action = link('accounts', 'Review accounts', { class: 'button primary' }); }
+  else if (allSignedInNeedTerms) { title = 'Accept Gemini terms'; note = 'Google requires Gemini Terms of Service acceptance before your connected account can serve requests.'; action = termsBlocked.length === 1 ? btn([icon('shield'), 'Accept terms'], () => acceptAccountTerms(termsBlocked[0]), { class: 'primary' }) : link('accounts', 'Review accounts', { class: 'button primary' }); }
   else if (keyCount === null || keyCount === 0) { title = 'Create a key for your client'; note = 'Account sign-in is recorded. A caller key is separate from your admin session and Google credentials.'; action = link('keys', 'Create an API key', { class: 'button primary' }); }
   else if (!S.configCopied) { title = 'Connect your client'; note = 'Copy a supported example with the actual base URL. Supply your key through an environment variable.'; action = link('models', 'Open client setup', { class: 'button primary', id: 'connect-client' }); }
   else if (!success) { title = 'Make your first normal request'; note = 'The example was copied in this view; no successful caller response is observed in this process sample yet. Run it in your client, then refresh here.'; action = link('models', 'Review client configuration', { class: 'button primary' }); }
@@ -286,6 +289,7 @@ function overviewPage() {
   const attention = (label, category, tone) => btn([el('span', {}, label), el('strong', { class: 'number' }, num(count(category)))], () => { S.accountCategory = category; S.accountAttention = category === 'action'; S.accountStatus = ''; S.accountQuickFilter = ''; goto('accounts'); }, { class: `attention-tile ${tone}`, 'data-overview-category': category });
   const setupNeeded = !accounts.some(a => a.enabled && (a.authenticationStatus === 'signed_in' || a.status === 'ready')) || !o.keyCount;
   return [
+    termsActionBanner(accounts),
     panel('Gateway', null, body(el('div', { class: 'overview-status', id: 'overview-status' },
       badge(routing.label, routing.ready ? 'teal' : 'amber', true),
       el('span', {}, `${tally(accounts.filter(accountRoutingEligible).length, 'account')} ready`),
@@ -335,7 +339,14 @@ async function testAccountModel(a, model) {
     modelTests.set(key, { status: 'ok', at: Date.now() });
     // A-026: reload account snapshots so persisted `verified` badge and `checkedAt` render immediately.
     if (!DEMO) await refresh();
-  } catch (error) { if (epoch !== S.epoch || !S.authenticated) return; modelTests.set(key, { status: 'fail', at: Date.now(), error: /^[A-Z0-9_]{1,64}$/.test(error?.code || '') ? error.code : 'REQUEST_FAILED' }); }
+  } catch (error) {
+    if (epoch !== S.epoch || !S.authenticated) return;
+    const errCode = /^[A-Z0-9_]{1,64}$/.test(error?.code || '') ? error.code : 'REQUEST_FAILED';
+    modelTests.set(key, { status: 'fail', at: Date.now(), error: errCode });
+    if (!DEMO && ['NATIVE_TERMS_REQUIRED', 'NATIVE_PERMISSION_OR_AUTH', 'NATIVE_QUOTA_EXHAUSTED', 'NATIVE_QUOTA_INSUFFICIENT', 'NATIVE_UPSTREAM_UNAVAILABLE', 'OAUTH_TOKEN_REVOKED'].includes(errCode)) {
+      await refresh();
+    }
+  }
   updateContent();
   if (returnFocus && epoch === S.epoch && S.authenticated && S.route === 'accounts' && !$('action-dialog')?.open && (!document.activeElement || document.activeElement === document.body || (inDrawer && document.activeElement === $('account-drawer')) || (document.activeElement?.dataset?.action === 'test-model' && document.activeElement?.dataset?.id === a.id && document.activeElement?.dataset?.model === model))) {
     const drawer = $('account-drawer');
@@ -374,6 +385,7 @@ function accountAttentionReasons(a) {
   const reasons = [];
   if (a.status === 'auth_error' || a.authenticationStatus === 'auth_error') reasons.push({ key: 'auth', label: 'Authentication error', tone: 'rose' });
   else if (a.status === 'login_required' || a.authenticationStatus === 'login_required') reasons.push({ key: 'auth', label: 'Sign-in required', tone: 'amber' });
+  if (accountTermsRequired(a)) reasons.push({ key: 'terms', label: 'Gemini terms required', tone: 'rose' });
   if (accountCoolingDown(a)) reasons.push({ key: 'cooldown', label: 'Routing cooldown', tone: 'amber' });
   const hasQuotaError = a.quota?.status === 'error' || isQuotaRefreshError(a.id);
   if (hasQuotaError) reasons.push({ key: 'quota', label: 'Quota refresh failed', tone: 'amber' });
@@ -391,7 +403,7 @@ function clearAccountCategory() {
   $('account-search')?.focus({ preventScroll: true });
 }
 function filteredAccounts(all = S.accounts || []) {
-  return all.filter(a => `${a.id} ${a.label || ''}`.toLowerCase().includes(S.accountQuery.toLowerCase()) && (!S.accountStatus || (S.accountStatus === 'disabled' ? !a.enabled : S.accountStatus === 'ready' ? a.enabled : S.accountStatus === 'login_required' ? accountNeedsSignIn(a) : a.enabled && a.status === S.accountStatus)) && (!S.accountQuickFilter || (S.accountQuickFilter === 'ready' ? accountRoutingEligible(a) : accountHasAttention(a))) && (!S.accountCategory || accountAttentionReasons(a).some(r => r.category === S.accountCategory)));
+  return all.filter(a => `${a.id} ${a.label || ''}`.toLowerCase().includes(S.accountQuery.toLowerCase()) && (!S.accountStatus || (S.accountStatus === 'disabled' ? !a.enabled : S.accountStatus === 'ready' ? a.enabled : S.accountStatus === 'login_required' ? accountNeedsSignIn(a) : S.accountStatus === 'terms_required' ? accountTermsRequired(a) : a.enabled && a.status === S.accountStatus)) && (!S.accountQuickFilter || (S.accountQuickFilter === 'ready' ? accountRoutingEligible(a) : accountHasAttention(a))) && (!S.accountCategory || accountAttentionReasons(a).some(r => r.category === S.accountCategory)));
 }
 // Label identity, never row position, group number or sourcePath, determines the slots.
 function quotaRowIdentity(row) {
@@ -751,7 +763,13 @@ function renderAccountDrawer() {
   drawer.setAttribute('tabindex', '-1');
   const plan = a.subscription?.source === 'official' && a.subscription?.tier && a.subscription.tier !== 'unknown' ? subscriptionTierLabel(a.subscription.tier) : '';
   const routingLabel = accountRoutingLabel(a);
+  const termsSection = el('section', { class: `drawer-section${accountTermsRequired(a) ? ' drawer-terms-urgent' : ''}` },
+    el('h3', { class: 'drawer-section-title' }, 'Gemini terms'),
+    accountTermsView(a),
+    a.terms?.status === 'error' && termsEvidenceView(a.terms.evidence));
+  const termsFirst = accountTermsRequired(a);
   const drawerBody = el('div', { class: 'drawer-body', id: 'drawer-body' },
+    termsFirst && termsSection,
     el('section', { class: 'drawer-section' },
       el('h3', { class: 'drawer-section-title' }, 'Account and routing'),
       definition([
@@ -767,10 +785,7 @@ function renderAccountDrawer() {
     accountSubscriptionView(a),
     el('section', { class: 'account-models', id: `account-models-${a.id}`, tabindex: '-1' }, el('h3', {}, 'Model Access & Verification'), accountModelStates(a)),
     accountModelTelemetryView(a),
-    el('section', { class: 'drawer-section' },
-      el('h3', { class: 'drawer-section-title' }, 'Gemini terms'),
-      accountTermsView(a)),
-    a.terms?.status === 'error' && termsEvidenceView(a.terms.evidence),
+    !termsFirst && termsSection,
     a.lastError && el('div', { 'data-account-upstream-error': a.id }, upstreamErrorView(a.lastError.nativeEvidence, a.lastError.status)));
   drawer.replaceChildren(
     el('div', { class: 'drawer-head' },
@@ -805,7 +820,8 @@ function quickFilterPills() {
 function accountsPage() {
   const models = S.overview?.models || [];
   if (!models.includes(S.testModel)) S.testModel = models.includes('gemini-hydrogen') ? 'gemini-hydrogen' : (models[0] || '');
-  return [S.accountNotice && notice(S.accountNotice, '', { id: 'account-onboarding-note' }), S.accountNotice && link('keys', 'Next: create a caller key', { class: 'button' }),
+  return [termsActionBanner(S.accounts || []),
+    S.accountNotice && notice(S.accountNotice, '', { id: 'account-onboarding-note' }), S.accountNotice && link('keys', 'Next: create a caller key', { class: 'button' }),
     S.accounts?.length || S.overview.metrics?.requests ? poolPulseGrid() : null,
     S.accounts?.length > 0 && el('section', { class: 'accounts-command', 'aria-label': 'Account controls' },
       el('div', { class: 'refresh-strip' }, el('p', { id: 'bulk-status', class: 'help', role: 'status', 'aria-live': 'polite', 'data-state': S.bulkError || S.bulkJob?.failed ? 'error' : S.bulkBusy ? 'running' : 'idle' }, bulkStatusText()),
@@ -816,7 +832,7 @@ function accountsPage() {
       el('div', { class: 'daily-filters' },
         el('label', { class: 'search' }, 'Search accounts', el('span', { class: 'search-input-wrap' }, icon('search'), el('input', { id: 'account-search', type: 'search', value: S.accountQuery, placeholder: 'Name or ID', onInput: event => { S.accountQuery = event.target.value; $('accounts-results').replaceChildren(accountResults()); } }))),
         quickFilterPills(),
-        el('label', {}, t('status'), select('account-status', [['', 'All accounts'], ['ready', 'Enabled'], ['disabled', t('disabled')], ['login_required', 'Sign-in needed']], S.accountStatus, value => { S.accountQuickFilter = ''; S.accountStatus = value; updateContent(); })),
+        el('label', {}, t('status'), select('account-status', [['', 'All accounts'], ['ready', 'Enabled'], ['terms_required', 'Terms required'], ['disabled', t('disabled')], ['login_required', 'Sign-in needed']], S.accountStatus, value => { S.accountQuickFilter = ''; S.accountStatus = value; updateContent(); })),
         el('label', {}, 'Gemini test model', select('account-test-model', models.map(m => [m, m.replace(/^gemini-/, '')]), S.testModel, value => { S.testModel = value; $('accounts-results').replaceChildren(accountResults()); })))),
     el('div', { id: 'accounts-results' }, accountResults()),
     bottomDeck()];
@@ -830,7 +846,7 @@ function accountResults() {
     !filtered.length ? el('div', { class: 'panel' }, empty(all.length ? t('noMatch') : 'No accounts connected', all.length ? 'Try another search or clear filters.' : 'Choose Add account to connect your first account.'), all.length > 0 && btn('Clear filters', () => { S.accountQuery = ''; S.accountStatus = ''; S.accountCategory = ''; S.accountAttention = false; S.accountQuickFilter = ''; updateContent(); }, { id: 'clear-account-filters', class: 'account-clear' })) : filtered.map((a, i) => {
       const model = S.testModel, result = modelTests.get(`${a.id}:${model}`), blocked = !a.enabled || a.routingAllowed === false || a.authenticationStatus !== 'signed_in';
       const plan = a.subscription?.source === 'official' && a.subscription?.tier && a.subscription.tier !== 'unknown' ? subscriptionTierLabel(a.subscription.tier) : '';
-      return el('article', { class: `account-card panel daily-account${S.selectedAccountId === a.id ? ' is-selected' : ''}`, id: `account-card-${a.id}`, tabindex: '-1', 'data-account-card': a.id, style: `--account-stagger:${Math.min(i, 5) * 24}ms`, 'aria-label': accountDisplayName(a) },
+      return el('article', { class: `account-card panel daily-account${S.selectedAccountId === a.id ? ' is-selected' : ''}${accountTermsRequired(a) ? ' is-terms-required' : ''}`, id: `account-card-${a.id}`, tabindex: '-1', 'data-account-card': a.id, style: `--account-stagger:${Math.min(i, 5) * 24}ms`, 'aria-label': accountDisplayName(a) },
         el('div', { class: 'daily-account-main' },
           el('div', { class: 'daily-identity' },
             el('div', { class: 'identity-row' },
@@ -840,7 +856,7 @@ function accountResults() {
                   class: 'identity-title-btn', 'data-action': 'open-drawer-title', 'data-id': a.id, 'aria-haspopup': 'dialog',
                 })),
                 el('div', { class: 'daily-identity-meta' },
-                  accountRoutingEligible(a) ? badge('Ready', 'teal', true) : accountAtCapacity(a) ? badge('Busy', 'amber', true) : accountStatus(a),
+                  accountTermsRequired(a) ? accountStatus(a) : accountRoutingEligible(a) ? badge('Ready', 'teal', true) : accountAtCapacity(a) ? badge('Busy', 'amber', true) : accountStatus(a),
                   plan && el('span', { class: 'plan-pill' }, plan),
                   a.routingAllowed === false && el('small', { class: 'identity-flag muted', 'data-routing-excluded': '' }, 'Excluded from routing'),
                   accountModelChips(a))))),
@@ -850,6 +866,7 @@ function accountResults() {
             btn([icon('playground'), result?.status === 'busy' ? 'Testing…' : 'Test model'], () => testAccountModel(a, model), { class: 'compact', 'data-action': 'test-model', 'data-id': a.id, 'data-model': model, disabled: blocked || !model || result?.status === 'busy', title: blocked ? 'Sign in to test. Routing exclusions still apply.' : 'Sends one model request; may use quota.' }),
             el('small', { role: 'status', 'data-model-test-result': '', title: result?.error || '' }, result?.status === 'ok' ? 'OK' : result?.status === 'fail' ? 'Failed' : 'Uses quota'))),
         accountReconnectView(a),
+        accountCardTermsView(a),
         el('div', { class: 'account-footer' }, el('span', { class: 'account-activity-note' }, icon('clock'), a.lastUsedAt ? `Active ${relativeTime(a.lastUsedAt)}` : 'No activity yet'),
           btn(['Details', icon('chevron')], () => openAccountDrawer(a.id), {
             class: 'account-drawer-trigger quiet',

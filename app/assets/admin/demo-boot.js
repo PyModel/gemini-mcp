@@ -2,7 +2,7 @@
 /* Synthetic fixture exists only in memory, and is constructed only under ?demo=1. */
 function syncDemoAccountRouting(a) {
   a.routingAllowed = a.routingAllowed !== false;
-  a.routingEligible = Boolean(a.routingAllowed && a.enabled && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && (!finite(a.inFlight) || a.inFlight < 2));
+  a.routingEligible = Boolean(a.routingAllowed && a.enabled && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && !accountTermsRequired(a) && (!finite(a.inFlight) || a.inFlight < 2));
   return a;
 }
 function emptyDemoTelemetryEntry() {
@@ -53,6 +53,7 @@ function makeDemo() {
   const accounts = [
     {
       id: 'acct_primary', label: 'Primary workspace', enabled: true, status: 'ready', authenticationStatus: 'signed_in', cooldownUntil: null, lastUsedAt: ago(12), inFlight: 2, requests: 1842, failures: 8,
+      terms: { status: 'accepted', accepted: true, source: 'google_robin', version: 9, acceptedAt: ago(3600) },
       quota: { source: 'unknown', remainingPercent: null, updatedAt: null },
       subscription: { source: 'official', status: 'ok', tier: 'pro', updatedAt: ago(600) },
       modelTelemetry: {
@@ -63,6 +64,7 @@ function makeDemo() {
     },
     {
       id: 'acct_secondary', label: 'Secondary workspace', enabled: true, status: 'ready', authenticationStatus: 'signed_in', cooldownUntil: null, lastUsedAt: ago(38), inFlight: 1, requests: 946, failures: 4,
+      terms: { status: 'accepted', accepted: true, source: 'upstream_verified' },
       quota: { source: 'unknown', remainingPercent: null, updatedAt: null },
       subscription: { source: 'unknown', status: 'unknown', tier: 'unknown', updatedAt: null },
       modelTelemetry: {
@@ -73,6 +75,7 @@ function makeDemo() {
     },
     {
       id: 'acct_reserve', label: 'Reserve account', enabled: true, status: 'ready', authenticationStatus: 'signed_in', cooldownUntil: null, lastUsedAt: ago(280), inFlight: 0, requests: 218, failures: 6,
+      terms: { status: 'unknown' },
       quota: { source: 'unknown', remainingPercent: null, updatedAt: null },
       subscription: { source: 'official', status: 'ok', tier: 'plus', updatedAt: ago(900) },
       planExcludedModels: ['gemini-neon', 'gemini-carbon'],
@@ -134,6 +137,21 @@ function setDemoScenario(value) {
   subscriptionRefreshErrors.clear();
   const fixture = makeDemo();
   if (value === 'empty') { fixture.accounts = []; fixture.sessions = []; fixture.failovers = []; fixture.requests = []; fixture.audit = []; fixture.keys = []; fixture.keyCount = 0; fixture.metrics = { requests: 0, errors: 0, active: 0, successRate: null, p50Ms: null, p95Ms: null }; fixture.modelTelemetry = emptyDemoModelTelemetry(fixture.models); }
+  if (value === 'terms') {
+    fixture.accounts[0].terms = {
+      status: 'error',
+      accepted: false,
+      errorCode: 'NATIVE_TERMS_REQUIRED',
+      evidence: {
+        operation: 'accept',
+        upstreamHttpStatus: 200,
+        grpcStatus: 9,
+        upstreamMessage: 'BardStatusException: Before proceeding, please accept our terms of service.',
+      },
+      updatedAt: new Date().toISOString(),
+    };
+    fixture.accounts[0].cooldownUntil = null;
+  }
   if (value === 'auth') { fixture.accounts[0].status = 'auth_error'; fixture.accounts[0].authenticationStatus = 'auth_error'; fixture.accounts[1].status = 'login_required'; fixture.accounts[1].authenticationStatus = 'login_required'; }
   if (value === 'quota') fixture.accounts.forEach((a, i) => { a.quota = demoUsage(i); });
   syncDemoState(fixture);
@@ -175,7 +193,7 @@ async function demoApi(path, method, data) {
     if (!a) throw { code: 'ACCOUNT_NOT_FOUND', status: 404 };
     if (data?.confirmed !== true) throw { code: 'CONFIRMATION_REQUIRED', status: 400 };
     if (a.authenticationStatus !== 'signed_in') throw { code: 'ACCOUNT_LOGIN_REQUIRED', status: 409 };
-    a.terms = { status: 'accepted', acceptedAt: new Date().toISOString(), version: 1 }; audit('account.terms.accepted', a.id); return { terms: clone(a.terms), generationRequests: 0 };
+    a.terms = { status: 'accepted', accepted: true, source: 'google_robin', acceptedAt: new Date().toISOString(), version: 9 }; a.cooldownUntil = null; syncDemoState(); audit('account.terms.accepted', a.id); return { terms: clone(a.terms), generationRequests: 0 };
   }
   if (path.startsWith('/accounts/')) {
     const id = decodeURIComponent(path.slice('/accounts/'.length));

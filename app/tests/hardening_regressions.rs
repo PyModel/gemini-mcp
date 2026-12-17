@@ -591,7 +591,8 @@ async fn a028_real_401_token_eviction_retry_and_reconnect_and_admin_ui() {
     assert!(css_text.contains("-apple-system"));
     assert!(css_text.contains("--primary: #0068df"));
     assert!(css_text.contains(".sidebar-dock"));
-    assert!(css_text.contains(".sidebar-edge-hint"));
+    assert!(css_text.contains("[data-sidebar-collapsed='true']"));
+    assert!(css_text.contains(".nav-tooltip"));
     assert!(css_text.contains("[data-scrolled='true'] .workspace-top::before"));
     assert!(css_text.contains("container-type: inline-size"));
     assert!(css_text.contains(".ui-select-menu"));

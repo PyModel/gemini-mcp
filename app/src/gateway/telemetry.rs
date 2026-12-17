@@ -197,15 +197,28 @@ struct ModelCounter {
     requests: u64,
     successes: u64,
     errors: u64,
+    retries: u64,
+    output_bytes: u64,
+    in_flight: u64,
     total_latency_ms: u64,
     last_used_at: Option<String>,
     error_categories: BTreeMap<String, u64>,
 }
 
 impl ModelCounter {
-    fn record(&mut self, ok: bool, duration_ms: u64, at: &str, error_code: Option<&str>) {
+    fn record(
+        &mut self,
+        ok: bool,
+        duration_ms: u64,
+        at: &str,
+        error_code: Option<&str>,
+        output_bytes: u64,
+        retries: u64,
+    ) {
         self.requests = self.requests.saturating_add(1);
         self.total_latency_ms = self.total_latency_ms.saturating_add(duration_ms);
+        self.output_bytes = self.output_bytes.saturating_add(output_bytes);
+        self.retries = self.retries.saturating_add(retries);
         self.last_used_at = Some(at.to_string());
         if ok {
             self.successes = self.successes.saturating_add(1);
@@ -234,14 +247,66 @@ impl ModelCounter {
             "failures": self.errors,
             "quotaErrors": quota_errors,
             "softErrors": soft_errors,
-            "retries": 0,
-            "outputBytes": 0,
-            "inFlight": 0,
+            "retries": self.retries,
+            "outputBytes": self.output_bytes,
+            "inFlight": self.in_flight,
             "lastUsedAt": self.last_used_at,
             "avgLatencyMs": avg,
             "errorCategories": self.error_categories,
             "errorCounts": self.error_categories,
         })
+    }
+}
+
+/// RAII guard tracking live per-model (and optional per-account) in-flight telemetry counts.
+pub(crate) struct ModelInFlightGuard {
+    telemetry_mu: Arc<std::sync::Mutex<TelemetryStore>>,
+    model: String,
+    account_id: Option<String>,
+}
+
+impl ModelInFlightGuard {
+    pub fn enter(
+        telemetry_mu: Arc<std::sync::Mutex<TelemetryStore>>,
+        model: impl Into<String>,
+        account_id: Option<String>,
+    ) -> Self {
+        let model = model.into();
+        if !model.is_empty()
+            && let Ok(mut telem) = telemetry_mu.lock()
+        {
+            telem.adjust_in_flight(&model, account_id.as_deref(), 1);
+        }
+        Self {
+            telemetry_mu,
+            model,
+            account_id,
+        }
+    }
+
+    pub fn set_account(&mut self, next_account_id: String) {
+        if self.account_id.as_deref() == Some(next_account_id.as_str()) {
+            return;
+        }
+        if !self.model.is_empty()
+            && let Ok(mut telem) = self.telemetry_mu.lock()
+        {
+            if let Some(prev) = self.account_id.as_deref() {
+                telem.adjust_account_in_flight(&self.model, prev, -1);
+            }
+            telem.adjust_account_in_flight(&self.model, &next_account_id, 1);
+        }
+        self.account_id = Some(next_account_id);
+    }
+}
+
+impl Drop for ModelInFlightGuard {
+    fn drop(&mut self) {
+        if !self.model.is_empty()
+            && let Ok(mut telem) = self.telemetry_mu.lock()
+        {
+            telem.adjust_in_flight(&self.model, self.account_id.as_deref(), -1);
+        }
     }
 }
 
@@ -289,14 +354,58 @@ pub struct TelemetryStore {
 }
 
 impl TelemetryStore {
+    fn adjust_in_flight(&mut self, model: &str, account_id: Option<&str>, delta: i8) {
+        let entry = self.by_model.entry(model.to_string()).or_default();
+        if delta > 0 {
+            entry.in_flight = entry.in_flight.saturating_add(1);
+        } else {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+        }
+        if let Some(acct) = account_id {
+            self.adjust_account_in_flight(model, acct, delta);
+        }
+    }
+
+    fn adjust_account_in_flight(&mut self, model: &str, account_id: &str, delta: i8) {
+        if account_id.is_empty() {
+            return;
+        }
+        let acct = self.by_account.entry(account_id.to_string()).or_default();
+        let entry = acct.by_model.entry(model.to_string()).or_default();
+        if delta > 0 {
+            entry.in_flight = entry.in_flight.saturating_add(1);
+        } else {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+        }
+    }
+
     pub fn record_request(&mut self, sample: RequestSample) {
-        self.record_request_with_media_diagnostics(sample, None);
+        self.record_request_full(sample, None, 0, 0);
+    }
+
+    pub fn record_request_with_metrics(
+        &mut self,
+        sample: RequestSample,
+        output_bytes: u64,
+        retries: u64,
+    ) {
+        self.record_request_full(sample, None, output_bytes, retries);
     }
 
     pub fn record_request_with_media_diagnostics(
         &mut self,
         sample: RequestSample,
         media_diagnostics: Option<Value>,
+    ) {
+        self.record_request_full(sample, media_diagnostics, 0, 0);
+    }
+
+    fn record_request_full(
+        &mut self,
+        sample: RequestSample,
+        media_diagnostics: Option<Value>,
+        output_bytes: u64,
+        retries: u64,
     ) {
         let ok = (200..300).contains(&sample.status) && sample.error_code.is_none();
         if !sample.model.is_empty() {
@@ -308,6 +417,8 @@ impl TelemetryStore {
                     sample.duration_ms,
                     &sample.at,
                     sample.error_code.as_deref(),
+                    output_bytes,
+                    retries,
                 );
         }
         if let Some(ref acct_id) = sample.account_id
@@ -329,6 +440,8 @@ impl TelemetryStore {
                         sample.duration_ms,
                         &sample.at,
                         sample.error_code.as_deref(),
+                        output_bytes,
+                        retries,
                     );
             }
         }

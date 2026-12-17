@@ -222,6 +222,69 @@
   border-color: color-mix(in srgb, var(--primary) 40%, var(--border));
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 9%, transparent);
 }
+[data-page=accounts] .daily-account.is-terms-required {
+  border-color: color-mix(in srgb, var(--rose) 42%, var(--border));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--rose) 10%, transparent), var(--panel-shadow);
+}
+.terms-page-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 14px 20px;
+  padding-block: clamp(14px, 1.8vw, 18px);
+  padding-inline: clamp(16px, 2.2vw, 22px);
+  border-color: color-mix(in srgb, var(--rose) 38%, var(--border));
+  background: color-mix(in srgb, var(--rose-bg) 78%, var(--surface));
+}
+.terms-banner-copy {
+  flex: 1 1 280px;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-inline-size: 0;
+}
+.terms-banner-icon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  inline-size: 38px;
+  block-size: 38px;
+  border-radius: 12px;
+  color: var(--rose);
+  background: color-mix(in srgb, var(--rose) 14%, var(--surface));
+}
+.terms-banner-text {
+  display: grid;
+  gap: 5px;
+  min-inline-size: 0;
+}
+.terms-banner-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.terms-banner-head h2 {
+  font-size: 1rem;
+  font-weight: 660;
+  color: var(--text);
+  overflow-wrap: break-word;
+  text-wrap: balance;
+}
+.terms-banner-text p {
+  color: var(--muted);
+  font-size: .875rem;
+  line-height: 1.5;
+  overflow-wrap: break-word;
+}
+.terms-banner-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  min-inline-size: 0;
+}
 .daily-account-main {
   flex: 1 1 auto;
   display: grid;
@@ -535,11 +598,81 @@ button.enabled-switch:focus-visible { outline: 3px solid var(--primary); outline
   font-weight: 600;
 }
 .account-reconnect .compact,
-.account-terms .compact {
-  min-height: 44px;
-  padding: 9px 12px;
+.account-terms .compact,
+.account-terms-strip .compact {
+  min-block-size: 44px;
+  padding-block: 9px;
+  padding-inline: 14px;
   border-radius: 12px;
   font-size: .8125rem;
+}
+.account-terms-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding-block: 12px;
+  padding-inline: 22px;
+  border-block-start: 1px solid var(--border);
+  font-size: .8125rem;
+  line-height: 1.5;
+}
+.account-terms-strip.is-error {
+  border-block-start-color: color-mix(in srgb, var(--rose) 28%, var(--border));
+  background: color-mix(in srgb, var(--rose-bg) 82%, var(--surface));
+}
+.account-terms-strip.is-unconfirmed {
+  border-block-start-color: color-mix(in srgb, var(--amber) 24%, var(--border));
+  background: color-mix(in srgb, var(--amber-bg) 70%, var(--surface));
+}
+.account-terms-strip.is-subtle {
+  background: color-mix(in srgb, var(--inset) 60%, var(--surface));
+}
+.account-terms-strip-copy {
+  flex: 1 1 220px;
+  display: grid;
+  gap: 4px;
+  min-inline-size: 0;
+  color: var(--text);
+}
+.account-terms-strip-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-inline-size: 0;
+}
+.terms-strip-icon {
+  display: inline-flex;
+  color: var(--rose);
+  flex-shrink: 0;
+}
+.terms-strip-icon svg { inline-size: 16px; block-size: 16px; }
+.account-terms-strip-msg {
+  color: var(--text);
+  font-weight: 500;
+  overflow-wrap: break-word;
+}
+.account-terms-strip.is-subtle .account-terms-strip-msg { color: var(--muted); font-weight: 450; }
+.account-terms-strip-reason {
+  color: var(--rose);
+  font-size: .75rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.account-terms-strip-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-inline-size: 0;
+}
+.terms-accept-btn { font-weight: 650; white-space: nowrap; }
+.terms-accept-btn svg { inline-size: 16px; block-size: 16px; }
+@container account-card (max-width: 420px) {
+  .account-terms-strip-actions { flex-basis: 100%; }
+  .account-terms-strip-actions .terms-accept-btn { flex: 1 1 auto; }
 }
 .account-footer, .account-terms {
   display: flex;

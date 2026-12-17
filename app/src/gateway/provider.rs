@@ -816,7 +816,12 @@ pub async fn execute_chat_turn(
                 }
             }
 
-            record_account_turn_success(store_mu, accounts_mu, &candidate.id);
+            record_account_turn_success(
+                store_mu,
+                accounts_mu,
+                &candidate.id,
+                &candidate.refresh_token,
+            );
             // A-009 / A-029: only mark model verified when completed explicitly (not purely by idle timeout).
             if completed && !idle_completed && !final_text.is_empty() {
                 mark_account_model_verified(

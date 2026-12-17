@@ -25,7 +25,8 @@ const S = {
   settingsBusy: false, settingsError: '', settingsSaved: false, loginError: '', setupClientsBusy: false,
   configCopied: false, lastInspectedRequestId: '', accountNotice: '', loginAcceptTerms: false,
   enterRoute: true, pendingRouteFocus: false, deepLink: {}, diagnosticsOpen: false, capabilitiesOpen: false, folds: {}, accountCategory: '',
-  accountQuickFilter: '', selectedAccountId: '', pendingAccountLookup: '', preset: 'opencode', drawerReturnFocus: null, sidebarOpen: false,
+  accountQuickFilter: '', selectedAccountId: '', pendingAccountLookup: '', preset: 'opencode', drawerReturnFocus: null,
+  sidebarCollapsed: pref('gemini_sidebar_collapsed') === '1',
   starPromptDismissed: pref('gemini_star_prompt_dismissed') === '1',
 };
 const GITHUB_REPO_URL = '';
@@ -176,14 +177,24 @@ function accountCoolingDown(a) {
 }
 const accountAuthBroken = a => ['login_required', 'auth_error'].includes(a?.authenticationStatus) || ['login_required', 'auth_error'].includes(a?.status);
 const accountNeedsSignIn = a => Boolean(a?.enabled) && accountAuthBroken(a);
-const accountAtCapacity = a => Boolean(a?.enabled) && a.routingAllowed !== false && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && finite(a.inFlight) && a.inFlight >= 2;
-const accountRoutingEligible = a => a?.routingEligible === true ? !accountCoolingDown(a) : (a?.routingEligible === undefined && a.routingAllowed !== false && Boolean(a?.enabled) && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && (!finite(a.inFlight) || a.inFlight < 2));
+function accountTermsRequired(a) {
+  return Boolean(a?.enabled && a.authenticationStatus === 'signed_in' && a.terms?.status === 'error');
+}
+function accountTermsUnconfirmed(a) {
+  return Boolean(a?.enabled && a.authenticationStatus === 'signed_in' && a.terms?.status !== 'accepted' && a.terms?.status !== 'error');
+}
+function accountHasVerifiedModel(a) {
+  return Object.values(a?.modelStates || {}).some(s => s?.state === 'verified');
+}
+const accountAtCapacity = a => Boolean(a?.enabled) && a.routingAllowed !== false && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && !accountTermsRequired(a) && finite(a.inFlight) && a.inFlight >= 2;
+const accountRoutingEligible = a => a?.routingEligible === true ? !accountCoolingDown(a) && !accountTermsRequired(a) : (a?.routingEligible === undefined && a.routingAllowed !== false && Boolean(a?.enabled) && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && !accountTermsRequired(a) && (!finite(a.inFlight) || a.inFlight < 2));
 function accountRoutingLabel(a) {
   if (!a) return t('unknown');
   if (a.routingAllowed === false) return 'Excluded by routing policy (not used for requests)';
   if (!a.enabled) return 'Disabled locally';
-  if (accountCoolingDown(a)) return 'Paused (cooldown)';
   if (accountNeedsSignIn(a)) return 'Unavailable until signed in';
+  if (accountTermsRequired(a)) return 'Deprioritized (Gemini terms required; fallback only if no healthy account)';
+  if (accountCoolingDown(a)) return 'Paused (cooldown)';
   if (accountRoutingEligible(a)) return 'Eligible for requests';
   if (accountAtCapacity(a)) return 'Busy (at per-account in-flight limit)';
   if (a.routingEligible === false) return 'Not currently eligible for new requests';
@@ -191,6 +202,11 @@ function accountRoutingLabel(a) {
 }
 const accountStatus = a => {
   if (!a.enabled) return badge(t('disabled'));
+  if (accountAuthBroken(a)) {
+    const authState = a.status === 'auth_error' || a.authenticationStatus === 'auth_error' ? 'auth_error' : 'login_required';
+    return badge(t(authState), authState === 'auth_error' ? 'rose' : 'amber', true);
+  }
+  if (accountTermsRequired(a)) return badge('Terms required', 'rose', true);
   const status = a.status === 'ready' && accountCoolingDown(a) ? 'cooldown' : (a.status || 'unknown');
   return badge(t(status), ({ ready: 'teal', cooldown: 'amber', login_required: 'amber', auth_error: 'rose' })[status] || '', true);
 };
@@ -271,6 +287,16 @@ function safeError(error) {
     SUBSCRIPTION_RATE_LIMITED: 'Google temporarily rate-limited subscription lookups. Wait briefly and retry.',
     QUOTA_RATE_LIMITED: 'Google temporarily rate-limited usage lookups. Wait briefly and retry.',
     LOOPBACK_ONLY: 'Automatic client setup is only available when the gateway binds to localhost. Run `gemini-gateway setup-clients` locally instead.',
+    NATIVE_TERMS_REQUIRED: 'Google requires Gemini Terms of Service acceptance for this account before serving requests. Click Accept terms on the account card or accept in the official Gemini App.',
+    CLIENT_DISCONNECTED: 'The client closed the connection before the stream finished (for example due to a client timeout or manual cancel).',
+    TOS_TIMEOUT: 'Google Terms of Service acceptance timed out. Retry, or accept terms directly in the official Gemini App.',
+    TOS_AUTH_REJECTED: 'Google rejected credentials during Terms acceptance. Sign in again for this account, then retry.',
+    TOS_RATE_LIMITED: 'Google temporarily rate-limited Terms acceptance. Wait briefly and retry, or accept in the official Gemini App.',
+    TOS_PRECONDITION_REQUIRED: 'Google rejected Terms acceptance with a precondition error. Open the official Gemini App to complete any required prompt.',
+    TOS_STREAM_RESET: 'Google reset the HTTP/2 stream during Terms acceptance. Retry, or accept in the official Gemini App.',
+    TOS_STREAM_CLOSED_EARLY: 'The connection closed before Google confirmed Terms acceptance. Retry, or accept in the official Gemini App.',
+    TOS_VERSION_MISSING: 'Google did not return a Terms version number. Retry, or accept in the official Gemini App.',
+    TOS_COMPLETION_FAILED: 'Gemini Terms acceptance did not complete. Retry, or accept in the official Gemini App.',
     DEMO_ONLY: 'Demo only: this action did not contact a provider.',
   };
   return `${messages[code] || 'The operation failed. Your current view and input have been retained. Check sanitized server diagnostics.'} (${code}${error?.status ? ` · HTTP ${error.status}` : ''})`;
@@ -291,7 +317,11 @@ async function api(path, { method = 'GET', data, signal, onResponse } = {}) {
   try { if (response.status !== 204) result = await response.json(); } catch { if (response.ok) throw { code: 'INVALID_RESPONSE', status: response.status }; }
   if (!response.ok) {
     const payloadCode = result?.error?.code;
-    const error = { code: payloadCode || (response.status === 401 ? (path === '/login' ? 'INVALID_PASSWORD' : 'UNAUTHORIZED') : 'REQUEST_FAILED'), status: response.status };
+    const error = {
+      code: payloadCode || (response.status === 401 ? (path === '/login' ? 'INVALID_PASSWORD' : 'UNAUTHORIZED') : 'REQUEST_FAILED'),
+      status: response.status,
+      ...(result?.error?.termsEvidence ? { termsEvidence: result.error.termsEvidence } : {}),
+    };
     if (response.status === 401 && path !== '/login' && payloadCode === 'ADMIN_LOGIN_REQUIRED') expireSession();
     throw error;
   }
@@ -309,7 +339,7 @@ function expireSession() {
   modelTests.clear(); revealedKeys.clear();
   quotaRefreshErrors.clear(); subscriptionRefreshErrors.clear(); accountDisclosures.clear();
   S.epoch++; S.routeEpoch++; S.authenticated = false; S.csrf = ''; S.overview = null; S.accounts = null; S.keys = null; S.settings = null; S.draft = null; S.diagnostics = null; S.configCopied = false; S.lastInspectedRequestId = ''; S.folds = {}; S.deepLink = {}; S.accountNotice = '';
-  S.accountQuery = ''; S.accountStatus = ''; S.accountAttention = false; S.accountCategory = ''; S.accountQuickFilter = ''; S.selectedAccountId = ''; S.pendingAccountLookup = ''; S.sidebarOpen = false; closeAccountDrawer(false);
+  S.accountQuery = ''; S.accountStatus = ''; S.accountAttention = false; S.accountCategory = ''; S.accountQuickFilter = ''; S.selectedAccountId = ''; S.pendingAccountLookup = ''; closeAccountDrawer(false);
   S.loginAcceptTerms = false;
   S.lastLoaded = null; S.error = ''; S.settingsError = ''; S.settingsSaved = false; S.diagnosticsError = ''; S.testError = '';
   S.prompt = ''; S.output = ''; S.testResult = null; S.loginError = 'Your session has expired. Sign in again.';
@@ -377,7 +407,7 @@ function captureFocus() {
   const node = document.activeElement;
   const drawer = $('account-drawer'), inDrawer = Boolean(drawer?.contains(node));
   if (!$('app')?.contains(node) && !inDrawer) return null;
-  const inAccountsResults = !inDrawer && Boolean($('accounts-results')?.contains(node));
+  const inAccountsResults = !inDrawer && Boolean($('accounts-results')?.contains(node) || $('terms-action-banner')?.contains(node));
   const accountId = node.dataset?.id || node.dataset?.accountCard || node.closest?.('[data-account-card]')?.dataset?.accountCard || '';
   const selector = node.id ? `#${CSS.escape(node.id)}` : node.dataset?.action && node.dataset?.id ? `[data-action="${CSS.escape(node.dataset.action)}"][data-id="${CSS.escape(node.dataset.id)}"]${node.dataset.model ? `[data-model="${CSS.escape(node.dataset.model)}"]` : ''}` : node.dataset?.snippet ? `[data-snippet="${CSS.escape(node.dataset.snippet)}"]` : node.dataset?.requestId ? `[data-request-id="${CSS.escape(node.dataset.requestId)}"]` : node.dataset?.route ? `[data-route="${CSS.escape(node.dataset.route)}"]` : null;
   return (selector || inAccountsResults) ? { selector, inDrawer, inAccountsResults, accountId, action: node.dataset?.action || '', start: node.selectionStart, end: node.selectionEnd } : null;
@@ -439,9 +469,23 @@ function fold(id, title, content, initiallyOpen = false, attrs = {}) {
   return el('details', { id, ...attrs, open, onToggle: event => { if (event.currentTarget.isConnected) S.folds[id] = event.currentTarget.open; } }, el('summary', { id: `${id}-toggle`, onClick: event => { S.folds[id] = !event.currentTarget.parentElement.open; } }, title), content);
 }
 function navigation() {
+  const accounts = S.accounts || S.overview?.accounts || [];
+  const hasAccountAlert = accounts.some(a => accountTermsRequired(a) || accountNeedsSignIn(a));
   const group = (label, routes) => el('div', { class: 'nav-group' }, el('span', { class: 'nav-group-label' }, label),
-    routes.map(route => link(route, [el('span', { class: `nav-icon nav-icon-${route}` }, icon(route)), el('span', {}, ({ requests: 'Requests', sessions: 'Sessions' })[route] || t(route))],
-      { 'data-route': route, 'aria-current': S.route === route ? 'page' : null })));
+    routes.map(route => {
+      const text = ({ requests: 'Requests', sessions: 'Sessions' })[route] || t(route);
+      const alert = route === 'accounts' && hasAccountAlert;
+      return link(route, [
+        el('span', { class: `nav-icon nav-icon-${route}` }, icon(route)),
+        el('span', { class: 'nav-label' }, text),
+        alert && el('span', { class: 'nav-alert-dot', 'aria-hidden': true }),
+      ], {
+        'data-route': route,
+        'data-rail-tip': text,
+        'aria-current': S.route === route ? 'page' : null,
+        'aria-label': alert ? `${text} (action required)` : text,
+      });
+    }));
   return el('nav', { class: 'daily-nav', 'aria-label': 'Main navigation' }, group('Workspace', ['accounts', 'overview', 'requests', 'sessions']), group('Tools', ['keys', 'models', 'playground', 'settings']));
 }
 function openMoreNavigation() {
@@ -526,13 +570,33 @@ function starPromptBanner() {
     ),
   );
 }
-function setSidebarOpen(open) {
-  const next = Boolean(open);
-  S.sidebarOpen = next;
+function hideRailTooltip() {
+  const tip = $('rail-tooltip');
+  if (tip) tip.dataset.visible = 'false';
+}
+function showRailTooltip(target) {
+  const tip = $('rail-tooltip');
+  if (!tip || !S.sidebarCollapsed || !target?.dataset?.railTip) { hideRailTooltip(); return; }
+  const rect = target.getBoundingClientRect();
+  const railRect = target.closest('.topbar')?.getBoundingClientRect() || rect;
+  tip.textContent = target.dataset.railTip;
+  tip.style.insetInlineStart = `${Math.round(railRect.right + 12)}px`;
+  tip.style.insetBlockStart = `${Math.round(rect.top + rect.height / 2)}px`;
+  tip.dataset.visible = 'true';
+}
+function setSidebarCollapsed(collapsed) {
+  const next = Boolean(collapsed);
+  S.sidebarCollapsed = next;
+  savePref('gemini_sidebar_collapsed', next ? '1' : '0');
+  hideRailTooltip();
   const shell = document.querySelector('.shell');
-  if (shell) shell.dataset.sidebarOpen = next ? 'true' : 'false';
+  if (shell) shell.dataset.sidebarCollapsed = next ? 'true' : 'false';
   const toggle = $('sidebar-toggle');
-  if (toggle) toggle.setAttribute('aria-expanded', String(next));
+  if (toggle) {
+    toggle.setAttribute('aria-expanded', String(!next));
+    toggle.setAttribute('aria-label', next ? 'Expand navigation sidebar' : 'Collapse navigation sidebar to icons');
+    toggle.setAttribute('title', next ? 'Expand sidebar' : 'Collapse sidebar to icons');
+  }
 }
 function render() {
   const savedFocus = captureFocus(); applyPreferences();
@@ -542,21 +606,23 @@ function render() {
   const topbar = el('aside', {
     class: 'topbar',
     'aria-label': 'Workspace sidebar',
-    onMouseLeave: () => { if (S.sidebarOpen) setSidebarOpen(false); },
+    onPointerOver: event => { const item = event.target.closest?.('[data-rail-tip]'); if (item) showRailTooltip(item); },
+    onPointerOut: event => { if (!event.relatedTarget || !event.currentTarget.contains(event.relatedTarget) || !event.relatedTarget.closest?.('[data-rail-tip]')) hideRailTooltip(); },
+    onFocusIn: event => { const item = event.target.closest?.('[data-rail-tip]'); if (item) showRailTooltip(item); },
+    onFocusOut: () => hideRailTooltip(),
+    onScroll: () => hideRailTooltip(),
   }, brand(), navigation(),
     el('div', { class: 'sidebar-bottom' },
       el('div', { class: 'sidebar-connection' }, el('div', { class: 'sidebar-connection-label' }, icon('lock'), 'Gateway endpoint'),
-        btn([el('span', { class: 'mono', title: base }, base), icon('copy')], () => copy(base), { id: 'topbar-endpoint', class: 'endpoint-pill quiet', 'aria-label': 'Copy gateway base URL', title: `Copy ${base}` })),
-      el('div', { class: 'workspace-profile' }, el('span', { class: 'workspace-avatar', 'aria-hidden': true }, 'G'), el('div', {}, el('strong', {}, 'Local workspace'), el('span', {}, DEMO ? 'Preview environment' : 'Gateway operations')))));
-  const sidebarDock = el('div', { class: 'sidebar-dock' },
-    el('span', { class: 'sidebar-edge-hint', 'aria-hidden': true }),
-    topbar);
-  const sidebarToggle = btn(icon('sidebar'), () => setSidebarOpen(!S.sidebarOpen), {
+        btn([el('span', { class: 'mono', title: base }, base), icon('copy')], () => copy(base), { id: 'topbar-endpoint', class: 'endpoint-pill quiet', 'data-rail-tip': 'Copy gateway endpoint', 'aria-label': 'Copy gateway base URL', title: `Copy ${base}` })),
+      el('div', { class: 'workspace-profile', title: 'Local workspace' }, el('span', { class: 'workspace-avatar', 'aria-hidden': true }, 'G'), el('div', { class: 'workspace-profile-copy' }, el('strong', {}, 'Local workspace'), el('span', {}, DEMO ? 'Preview environment' : 'Gateway operations')))));
+  const sidebarDock = el('div', { class: 'sidebar-dock' }, topbar, el('div', { id: 'rail-tooltip', class: 'nav-tooltip', 'aria-hidden': 'true', 'data-visible': 'false' }));
+  const sidebarToggle = btn(icon('sidebar'), () => setSidebarCollapsed(!S.sidebarCollapsed), {
     id: 'sidebar-toggle',
     class: 'icon-button quiet sidebar-toggle',
-    'aria-label': 'Toggle navigation sidebar',
-    'aria-expanded': String(S.sidebarOpen),
-    title: 'Navigation sidebar (hover left edge)',
+    'aria-label': S.sidebarCollapsed ? 'Expand navigation sidebar' : 'Collapse navigation sidebar to icons',
+    'aria-expanded': String(!S.sidebarCollapsed),
+    title: S.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar to icons',
   });
   const workspaceTop = el('header', { class: 'workspace-top' },
     el('div', { class: 'workspace-leading' },
@@ -573,13 +639,13 @@ function render() {
   const demoBanner = DEMO && el('div', { class: 'demo-banner', id: 'demo-banner' },
     el('div', { class: 'demo-copy' }, icon('eye'), el('strong', {}, 'Interactive preview'), el('span', {}, 'Sample data. Changes reset on reload.')),
     el('label', { class: 'demo-scenario' }, el('span', {}, 'Scenario'),
-      select('demo-scenario', [['sample', 'Sample data'], ['empty', 'No accounts'], ['auth', 'Sign-in errors'], ['quota', 'Usage data'], ['failure', 'API error']], S.demoScenario, setDemoScenario)),
+      select('demo-scenario', [['sample', 'Sample data'], ['terms', 'Terms required'], ['empty', 'No accounts'], ['auth', 'Sign-in errors'], ['quota', 'Usage data'], ['failure', 'API error']], S.demoScenario, setDemoScenario)),
     !PREVIEW_ONLY && el('a', { href: exitDemo.href }, 'Exit demo'));
   const main = el('main', { id: 'main', class: 'main', tabindex: '-1' }, el('div', { class: 'page-heading' }, el('div', {}, el('h1', { id: 'page-title', tabindex: '-1' }, t(S.route)), descriptions[S.route] && el('p', {}, descriptions[S.route])), el('div', { class: 'actions' }, routeActions())),
     el('div', { id: 'page-error', hidden: !S.error, role: 'alert', class: 'notice rose page-error' }, el('span', {}, S.error), btn(t('retry'), () => refresh())),
     starPromptBanner(),
     el('div', { id: 'page-content', 'data-page': S.route, 'aria-busy': String(S.loading) }, renderPage()));
-  $('app').replaceChildren(el('div', { class: 'shell', 'data-sidebar-open': S.sidebarOpen ? 'true' : 'false' }, sidebarDock, el('div', { class: 'workspace' }, workspaceTop, demoBanner, main), mobileNavigation()));
+  $('app').replaceChildren(el('div', { class: 'shell', 'data-sidebar-collapsed': S.sidebarCollapsed ? 'true' : 'false' }, sidebarDock, el('div', { class: 'workspace' }, workspaceTop, demoBanner, main), mobileNavigation()));
   renderAccountDrawer();
   restoreFocus(savedFocus);
   restoreDisplacedAccountFocus(savedFocus);
@@ -763,7 +829,6 @@ async function logout() {
 }
 function applyRouteFromHash() {
   S.routeEpoch++;
-  S.sidebarOpen = false;
   const { route, params } = readRouteHash(), clean = key => (params.get(key) || '').slice(0, 180);
   const account = route === 'accounts' ? clean('account') : '';
   const model = account ? clean('model') : '';
@@ -810,17 +875,6 @@ function focusRouteTarget() {
 }
 function goto(route, params = {}) { const next = routeHash(route, params); if (location.hash === next) { applyRouteFromHash(); render(); focusRouteTarget(); refresh(); } else location.hash = next.slice(1); }
 window.addEventListener('hashchange', () => { if (!S.authenticated) return; applyRouteFromHash(); render(); focusRouteTarget(); refresh(); });
-document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && S.sidebarOpen) {
-    setSidebarOpen(false);
-    $('sidebar-toggle')?.focus({ preventScroll: true });
-  }
-});
-document.addEventListener('pointerdown', event => {
-  if (!S.sidebarOpen) return;
-  if (event.target.closest?.('.sidebar-dock, #sidebar-toggle')) return;
-  setSidebarOpen(false);
-});
 function syncScrollHeader() {
   document.documentElement.dataset.scrolled = window.scrollY > 12 ? 'true' : 'false';
 }

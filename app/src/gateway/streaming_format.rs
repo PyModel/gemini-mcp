@@ -26,12 +26,21 @@ use crate::openai::response::{
 use crate::openai::text_filter::safe_streaming_trigger_end;
 
 const DEFAULT_SSE_SEND_TIMEOUT_MS: u64 = 15_000;
+const DEFAULT_SSE_KEEPALIVE_MS: u64 = 4_000;
 
 pub(crate) fn resolve_sse_send_timeout(env: &EnvSnapshot) -> Duration {
     let ms = env
         .get("GATEWAY_SSE_SEND_TIMEOUT_MS")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .map_or(DEFAULT_SSE_SEND_TIMEOUT_MS, |v| v.clamp(50, 60_000));
+    Duration::from_millis(ms)
+}
+
+pub(crate) fn resolve_sse_keepalive_interval(env: &EnvSnapshot) -> Duration {
+    let ms = env
+        .get("GATEWAY_SSE_KEEPALIVE_MS")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_SSE_KEEPALIVE_MS, |v| v.clamp(50, 30_000));
     Duration::from_millis(ms)
 }
 
@@ -100,16 +109,125 @@ impl Stream for ChannelByteStream {
 }
 
 pub(crate) struct SseSender {
-    pub tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
-    pub timeout: Duration,
+    tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
+    timeout: Duration,
+    started: Instant,
+    last_write_ms: AtomicU64,
 }
 
 impl SseSender {
+    pub fn new(tx: mpsc::Sender<Result<Bytes, std::io::Error>>, timeout: Duration) -> Self {
+        Self {
+            tx,
+            timeout,
+            started: Instant::now(),
+            last_write_ms: AtomicU64::new(0),
+        }
+    }
+
     pub async fn send(&self, data: Bytes) -> bool {
-        matches!(
+        let ok = matches!(
             tokio::time::timeout(self.timeout, self.tx.send(Ok(data))).await,
             Ok(Ok(()))
-        )
+        );
+        if ok {
+            let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.last_write_ms.store(now_ms, Ordering::Relaxed);
+        }
+        ok
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    /// Sleeps for the full `wait` duration while aborting immediately on client disconnect and
+    /// emitting periodic keepalives so multi-second quota backoffs stay below client idle limits.
+    pub async fn sleep_or_disconnect(
+        &self,
+        wait: Duration,
+        keepalive_interval: Duration,
+        keepalive_frame: &'static [u8],
+    ) -> bool {
+        let end = Instant::now() + wait;
+        loop {
+            let rem = end.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return !self.tx.is_closed();
+            }
+            let step = rem.min(keepalive_interval);
+            tokio::select! {
+                biased;
+                () = self.tx.closed() => return false,
+                () = tokio::time::sleep(step) => {
+                    if Instant::now() < end
+                        && !self.maybe_keepalive(keepalive_interval, keepalive_frame).await
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Emits `keepalive` when at least `interval` elapsed since the last SSE frame write,
+    /// keeping downstream clients alive while output is held back for tool tags or retries.
+    pub async fn maybe_keepalive(&self, interval: Duration, keepalive: &'static [u8]) -> bool {
+        if self.tx.is_closed() {
+            return false;
+        }
+        let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let last_ms = self.last_write_ms.load(Ordering::Relaxed);
+        let threshold_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
+        if now_ms.saturating_sub(last_ms) >= threshold_ms {
+            return self.send(Bytes::from_static(keepalive)).await;
+        }
+        true
+    }
+}
+
+/// Polls one upstream HTTP/2 chunk bounded by `idle_wait`, aborting immediately on client
+/// disconnect and emitting periodic keepalives while waiting on quiet held output without
+/// shortening the caller's `idle_wait` completion window.
+pub(crate) async fn next_chunk_or_disconnect(
+    stream: &mut crate::wire::transport::H2Stream,
+    idle_wait: Option<Duration>,
+    sse: &SseSender,
+    keepalive_interval: Duration,
+    keepalive_frame: &'static [u8],
+) -> Option<Result<crate::wire::transport::H2ChunkPoll, GatewayFault>> {
+    let idle_deadline = idle_wait.map(|w| Instant::now() + w);
+    loop {
+        let (step_wait, hit_full_idle) = match idle_deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Some(Ok(crate::wire::transport::H2ChunkPoll::IdleTimeout));
+                }
+                if rem <= keepalive_interval {
+                    (Some(rem), true)
+                } else {
+                    (Some(keepalive_interval), false)
+                }
+            }
+            None => (Some(keepalive_interval), false),
+        };
+        let chunk_res = tokio::select! {
+            biased;
+            () = sse.tx.closed() => return None,
+            res = stream.next_chunk(step_wait) => res,
+        };
+        match chunk_res {
+            Ok(crate::wire::transport::H2ChunkPoll::IdleTimeout) if !hit_full_idle => {
+                if !sse
+                    .maybe_keepalive(keepalive_interval, keepalive_frame)
+                    .await
+                {
+                    return None;
+                }
+            }
+            other => return Some(other),
+        }
     }
 }
 
@@ -373,6 +491,106 @@ pub(crate) async fn emit_text_delta(
     d.insert("delta".into(), Value::String(delta.to_string()));
     let ev = format_responses_event("response.output_text.delta", resp_seq, d);
     sse.send(Bytes::from(ev)).await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Chat SSE terminal flush"
+)]
+pub(crate) async fn emit_chat_terminal_sse(
+    sse: &SseSender,
+    chat_id: &str,
+    created: u64,
+    model_id: &str,
+    requested_effort: Option<&str>,
+    native_search: Option<&Value>,
+    native_youtube: Option<&Value>,
+    include_usage: bool,
+    can_stream_deltas: bool,
+    emitted_text: &str,
+    turn: &crate::openai::response::TurnResult,
+) {
+    let tail = if can_stream_deltas {
+        compute_unsent_suffix(&turn.content, emitted_text)
+    } else {
+        turn.content.as_str()
+    };
+    if !tail.is_empty() {
+        let evt = format_chat_chunk(
+            chat_id,
+            created,
+            model_id,
+            requested_effort,
+            None,
+            None,
+            json!({ "content": tail }),
+            Value::Null,
+            include_usage,
+        );
+        if !sse.send(Bytes::from(evt)).await {
+            return;
+        }
+    }
+    for (idx, call) in turn.calls.iter().enumerate() {
+        let mut indexed = call.as_object().cloned().unwrap_or_default();
+        indexed.insert("index".into(), Value::from(idx));
+        let evt = format_chat_chunk(
+            chat_id,
+            created,
+            model_id,
+            requested_effort,
+            None,
+            None,
+            json!({ "tool_calls": [Value::Object(indexed)] }),
+            Value::Null,
+            include_usage,
+        );
+        if !sse.send(Bytes::from(evt)).await {
+            return;
+        }
+    }
+    // A-022: incomplete Chat Completions streams emit the incomplete error marker without `[DONE]`.
+    if turn.incomplete {
+        let err_line = json!({ "error": turn.output_error, "incomplete": true });
+        sse.send(Bytes::from(format!("data: {err_line}\n\n"))).await;
+        return;
+    }
+    let finish = if turn.calls.is_empty() {
+        Value::String("stop".into())
+    } else {
+        Value::String("tool_calls".into())
+    };
+    let end_evt = format_chat_chunk(
+        chat_id,
+        created,
+        model_id,
+        requested_effort,
+        native_search,
+        native_youtube,
+        json!({}),
+        finish,
+        include_usage,
+    );
+    if !sse.send(Bytes::from(end_evt)).await {
+        return;
+    }
+    if include_usage {
+        let usage_chunk = json!({
+            "id": chat_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model_id,
+            "choices": [],
+            "usage": turn.usage.clone().unwrap_or(Value::Null),
+        });
+        if !sse
+            .send(Bytes::from(format!("data: {usage_chunk}\n\n")))
+            .await
+        {
+            return;
+        }
+    }
+    sse.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
 }
 
 #[cfg(test)]

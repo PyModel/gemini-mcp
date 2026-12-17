@@ -815,4 +815,40 @@ async fn login_pending_recovery_replace_and_cancel_regressions() {
     assert!(js_text.contains("Cancel previous & start fresh"));
     assert!(js_text.contains("oauth-retry-replace"));
     assert!(js_text.contains("pagehide"));
+
+    // 8. Main-screen Accept Terms surfaces, error recovery, and CSS tokens are embedded.
+    assert!(js_text.contains("function accountTermsRequired("));
+    assert!(js_text.contains("function termsActionBanner("));
+    assert!(js_text.contains("function accountCardTermsView("));
+    assert!(js_text.contains("NATIVE_TERMS_REQUIRED:"));
+    assert!(js_text.contains("CLIENT_DISCONNECTED:"));
+    assert!(js_text.contains("termsEvidence"));
+    assert!(js_text.contains("function setSidebarCollapsed("));
+    assert!(js_text.contains("gemini_sidebar_collapsed"));
+    assert!(js_text.contains("nav-tooltip"));
+
+    let css_resp = gw
+        .handle_with_remote(
+            Request::builder()
+                .method("GET")
+                .uri("/admin/styles.css")
+                .header("Host", host)
+                .body(Body::empty())
+                .unwrap(),
+            loopback,
+        )
+        .await;
+    assert_eq!(css_resp.status(), StatusCode::OK);
+    let css_text = String::from_utf8(
+        axum::body::to_bytes(css_resp.into_body(), 512 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(css_text.contains(".terms-page-banner"));
+    assert!(css_text.contains(".account-terms-strip"));
+    assert!(css_text.contains(".daily-account.is-terms-required"));
+    assert!(css_text.contains("[data-sidebar-collapsed='true']"));
+    assert!(css_text.contains(".nav-tooltip"));
 }

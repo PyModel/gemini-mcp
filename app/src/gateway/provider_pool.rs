@@ -142,11 +142,16 @@ pub(crate) fn record_account_turn_success(
     store_mu: &Mutex<StateStore>,
     accounts_mu: &Mutex<AccountManager>,
     account_id: &str,
+    refresh_token: &str,
 ) {
     let persist = || {
         let mut store = store_mu.lock()?;
         let acct_mgr = accounts_mu.lock()?;
-        acct_mgr.record_account_success(&mut store, account_id)
+        acct_mgr.record_account_success_for_token(
+            &mut store,
+            account_id,
+            (!refresh_token.is_empty()).then_some(refresh_token),
+        )
     };
     if let Err(err) = persist() {
         eprintln!("account.success_persist_failed {}", err.code);

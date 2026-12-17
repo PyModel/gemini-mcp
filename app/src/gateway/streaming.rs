@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::StatusCode;
@@ -33,10 +33,11 @@ use crate::gateway::state::{StateStore, random_hex};
 pub(crate) use crate::gateway::streaming_format::OwnedActiveGuard;
 use crate::gateway::streaming_format::{
     AbortTelemetryGuard, ChannelByteStream, SseSender, build_buffered_sse_response,
-    compute_unsent_suffix, downgrade_backoff_delay, emit_text_delta, format_chat_chunk,
-    format_stream_error_event, resolve_sse_send_timeout, safe_tool_raw_prefix_end,
+    compute_unsent_suffix, downgrade_backoff_delay, emit_chat_terminal_sse, emit_text_delta,
+    format_chat_chunk, format_stream_error_event, next_chunk_or_disconnect,
+    resolve_sse_keepalive_interval, resolve_sse_send_timeout, safe_tool_raw_prefix_end,
 };
-use crate::gateway::telemetry::{RequestSample, TelemetryStore, now_iso};
+use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample, TelemetryStore, now_iso};
 use crate::openai::contract::{NormalizedChatRequest, ToolChoice};
 use crate::openai::response::{
     UsageInclusion, format_responses_event, format_responses_terminal_sse,
@@ -54,8 +55,8 @@ use crate::wire::robin::{
 };
 use crate::wire::transport::H2ChunkPoll;
 
-const THINKING_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(4);
 const PRE_COMMIT_TOOL_BUFFER_BYTES: usize = 320;
+const SSE_KEEPALIVE_FRAME: &[u8] = b": keepalive\n\n";
 
 /// Starts a true streaming SSE response over HTTP/2 `ProcessQuery`.
 /// Opens the upstream HTTP/2 stream under a single request deadline and validates initial
@@ -88,6 +89,11 @@ pub(crate) async fn start_streaming_chat_or_responses(
         UsageInclusion::Omit
     };
     if normalized.native_search || normalized.native_youtube {
+        let _model_flight = ModelInFlightGuard::enter(
+            Arc::clone(&telemetry_mu),
+            normalized.model.id,
+            forced_account_id.map(str::to_string),
+        );
         let out = execute_chat_turn(
             &store_mu,
             &accounts_mu,
@@ -106,16 +112,20 @@ pub(crate) async fn start_streaming_chat_or_responses(
             for (from_id, to_id, reason) in &out.failover_events {
                 telem.record_failover(from_id, to_id, reason, &out.request_id);
             }
-            telem.record_request(RequestSample {
-                id: out.request_id.clone(),
-                at: now_iso(),
-                path: telemetry_path,
-                model: normalized.model.id.into(),
-                account_id: Some(out.account_id.clone()),
-                status: 200,
-                duration_ms: elapsed_ms,
-                error_code: None,
-            });
+            telem.record_request_with_metrics(
+                RequestSample {
+                    id: out.request_id.clone(),
+                    at: now_iso(),
+                    path: telemetry_path,
+                    model: normalized.model.id.into(),
+                    account_id: Some(out.account_id.clone()),
+                    status: 200,
+                    duration_ms: elapsed_ms,
+                    error_code: None,
+                },
+                out.turn.output_bytes(),
+                u64::try_from(out.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
+            );
         }
         return build_buffered_sse_response(
             &route,
@@ -219,10 +229,8 @@ pub(crate) async fn start_streaming_chat_or_responses(
                 attempts,
             )
         })?;
-    let sse = SseSender {
-        tx,
-        timeout: sse_send_timeout,
-    };
+    let sse = SseSender::new(tx, sse_send_timeout);
+    let keepalive_interval = resolve_sse_keepalive_interval(env);
     let declared_schemas = prep.declared_schemas;
     let tool_nonce = prep.tool_nonce;
     let base_user_text = prep.base_user_text;
@@ -239,6 +247,11 @@ pub(crate) async fn start_streaming_chat_or_responses(
 
     tokio::spawn(async move {
         let _active_slot = active_guard;
+        let mut model_flight = ModelInFlightGuard::enter(
+            Arc::clone(&telemetry_mu),
+            normalized.model.id,
+            Some(account_id.clone()),
+        );
         let mut abort_telem = AbortTelemetryGuard {
             telemetry_mu: Arc::clone(&telemetry_mu),
             total_errors: Arc::clone(&total_errors),
@@ -308,7 +321,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
         }
 
         let mut emitted_text = String::new();
-        let mut emitted_thought = String::new();
+        let mut any_thought_emitted = false;
         let mut latest_thought = String::new();
         let mut drift_retries = 0usize;
         let mut backoff_round = 0usize;
@@ -322,6 +335,10 @@ pub(crate) async fn start_streaming_chat_or_responses(
         loop {
             let mut buf = Vec::new();
             final_text = String::new();
+            let mut attempt_thought = String::new();
+            if !splice_mode {
+                latest_thought.clear();
+            }
             let mut raw_emitted = String::new();
             let mut text_filter = StreamingTextFilter::new(can_stream_deltas);
             let mut stop_filter = StopSequenceFilter::new(&normalized.stop_sequences);
@@ -342,9 +359,20 @@ pub(crate) async fn start_streaming_chat_or_responses(
                 } else if !final_text.is_empty() {
                     post_text_idle
                 } else {
-                    THINKING_KEEPALIVE_INTERVAL
+                    keepalive_interval
                 };
-                match h2_stream.next_chunk(Some(idle)).await {
+                let Some(chunk_res) = next_chunk_or_disconnect(
+                    &mut h2_stream,
+                    Some(idle),
+                    &sse,
+                    keepalive_interval,
+                    SSE_KEEPALIVE_FRAME,
+                )
+                .await
+                else {
+                    return;
+                };
+                match chunk_res {
                     Ok(H2ChunkPoll::Data(chunk)) => {
                         if buf.len().saturating_add(chunk.len()) > MAX_MESSAGE_BYTES {
                             stream_err = Some(GatewayFault::new("NATIVE_STREAM_FAILED", 502));
@@ -377,12 +405,11 @@ pub(crate) async fn start_streaming_chat_or_responses(
                                     if !decoded.thoughts.is_empty() {
                                         let joined = decoded.thoughts.join("\n");
                                         if joined.len() > latest_thought.len() {
-                                            latest_thought = joined;
+                                            latest_thought.clone_from(&joined);
                                         }
                                         if is_chat
                                             && !splice_mode
-                                            && let Some(td) =
-                                                latest_thought.strip_prefix(&emitted_thought)
+                                            && let Some(td) = joined.strip_prefix(&attempt_thought)
                                             && !td.is_empty()
                                         {
                                             let evt = format_chat_chunk(
@@ -399,7 +426,8 @@ pub(crate) async fn start_streaming_chat_or_responses(
                                             if !sse.send(Bytes::from(evt)).await {
                                                 return;
                                             }
-                                            emitted_thought = latest_thought.clone();
+                                            attempt_thought = joined;
+                                            any_thought_emitted = true;
                                         }
                                     }
                                     if let Some(t) = decoded.text {
@@ -509,6 +537,12 @@ pub(crate) async fn start_streaming_chat_or_responses(
                         if stream_err.is_some() || completed || saw_code_exec || stop_matched {
                             break;
                         }
+                        if !sse
+                            .maybe_keepalive(keepalive_interval, SSE_KEEPALIVE_FRAME)
+                            .await
+                        {
+                            return;
+                        }
                     }
                     Ok(H2ChunkPoll::Eof) => {
                         hit_eof = true;
@@ -522,7 +556,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
                             }
                             break;
                         }
-                        if !sse.send(Bytes::from_static(b": keepalive\n\n")).await {
+                        if !sse.send(Bytes::from_static(SSE_KEEPALIVE_FRAME)).await {
                             return;
                         }
                     }
@@ -615,7 +649,17 @@ pub(crate) async fn start_streaming_chat_or_responses(
                     let can_retry = drift_retries < 2
                         && (emitted_text.is_empty()
                             || drift_reason == ToolDriftReason::BuiltinCodeExec);
-                    if can_retry && let Ok(budget) = remaining_budget(deadline) {
+                    if can_retry && remaining_budget(deadline).is_ok() {
+                        if !sse
+                            .maybe_keepalive(keepalive_interval, SSE_KEEPALIVE_FRAME)
+                            .await
+                        {
+                            return;
+                        }
+                        let Ok(budget) = remaining_budget(deadline) else {
+                            stream_err = Some(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504));
+                            break;
+                        };
                         let retry_prompt = if emitted_text.is_empty() {
                             build_tool_drift_retry_prompt(&base_user_text, nonce, drift_reason)
                         } else {
@@ -666,8 +710,11 @@ pub(crate) async fn start_streaming_chat_or_responses(
             }
             if let Some(ref err) = stream_err
                 && emitted_text.is_empty()
-                && emitted_thought.is_empty()
+                && !any_thought_emitted
             {
+                if sse.is_closed() {
+                    return;
+                }
                 let retryable = should_failover_fault(&pool_bg.policy, err);
                 let has_alt = retryable && candidate_idx + 1 < selected_candidates.len();
                 if has_alt {
@@ -709,6 +756,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
                             candidate_idx = next.candidate_idx;
                             active_candidate = next.candidate;
                             account_id = active_candidate.id.clone();
+                            model_flight.set_account(account_id.clone());
                             abort_telem.account_id.clone_from(&account_id);
                             h2_stream = next.stream;
                             uploaded_media = next.uploaded_media;
@@ -736,7 +784,18 @@ pub(crate) async fn start_streaming_chat_or_responses(
                         downgrade_backoff_delay(backoff_round, downgrade_backoff_retries, deadline)
                 {
                     record_account_turn_failure(&store_mu, &accounts_mu, &account_id, err);
-                    tokio::time::sleep(wait).await;
+                    if !sse
+                        .sleep_or_disconnect(wait, keepalive_interval, SSE_KEEPALIVE_FRAME)
+                        .await
+                    {
+                        return;
+                    }
+                    if !sse
+                        .maybe_keepalive(keepalive_interval, SSE_KEEPALIVE_FRAME)
+                        .await
+                    {
+                        return;
+                    }
                     if let Ok(budget) = remaining_budget(deadline)
                         && let Ok(reopened) = open_h2_with_token_retry(
                             &accounts_mu,
@@ -788,7 +847,12 @@ pub(crate) async fn start_streaming_chat_or_responses(
         };
 
         if result.is_ok() {
-            record_account_turn_success(&store_mu, &accounts_mu, &account_id);
+            record_account_turn_success(
+                &store_mu,
+                &accounts_mu,
+                &account_id,
+                &active_candidate.refresh_token,
+            );
         }
         // A-009 / A-029: only mark model verified when explicitly completed (not purely idle timeout).
         if result.is_ok() && completed && !idle_completed && !final_text.is_empty() {
@@ -802,19 +866,33 @@ pub(crate) async fn start_streaming_chat_or_responses(
         }
         // The response is already committed. Telemetry must not truncate the stream.
         abort_telem.recorded = true;
+        let out_bytes = result
+            .as_ref()
+            .map_or(0, crate::openai::response::TurnResult::output_bytes);
+        let total_retries = u64::try_from(
+            attempts
+                .saturating_sub(1)
+                .saturating_add(drift_retries)
+                .saturating_add(backoff_round),
+        )
+        .unwrap_or(u64::MAX);
         match telemetry_mu.lock() {
-            Ok(mut telemetry) => telemetry.record_request(RequestSample {
-                id: request_id,
-                at: now_iso(),
-                path: telemetry_path,
-                model: normalized.model.id.into(),
-                account_id: Some(account_id),
-                status: result
-                    .as_ref()
-                    .map_or_else(GatewayFault::http_status, |_| 200),
-                duration_ms: elapsed_ms,
-                error_code: result.as_ref().err().map(|err| err.code.clone()),
-            }),
+            Ok(mut telemetry) => telemetry.record_request_with_metrics(
+                RequestSample {
+                    id: request_id,
+                    at: now_iso(),
+                    path: telemetry_path,
+                    model: normalized.model.id.into(),
+                    account_id: Some(account_id),
+                    status: result
+                        .as_ref()
+                        .map_or_else(GatewayFault::http_status, |_| 200),
+                    duration_ms: elapsed_ms,
+                    error_code: result.as_ref().err().map(|err| err.code.clone()),
+                },
+                out_bytes,
+                total_retries,
+            ),
             Err(_) => eprintln!("stream.telemetry_unavailable"),
         }
 
@@ -854,92 +932,20 @@ pub(crate) async fn start_streaming_chat_or_responses(
             return;
         }
 
-        // Chat Completions: flush any remaining visible prose safely (`A-017`).
-        let tail = if can_stream_deltas {
-            compute_unsent_suffix(&turn.content, &emitted_text)
-        } else {
-            turn.content.as_str()
-        };
-        if !tail.is_empty() {
-            let evt = format_chat_chunk(
-                &chat_id,
-                created,
-                normalized.model.id,
-                requested_effort.as_deref(),
-                None,
-                None,
-                json!({ "content": tail }),
-                Value::Null,
-                include_usage,
-            );
-            if !sse.send(Bytes::from(evt)).await {
-                return;
-            }
-        }
-
-        for (idx, call) in turn.calls.iter().enumerate() {
-            let mut indexed = call.as_object().cloned().unwrap_or_default();
-            indexed.insert("index".into(), Value::from(idx));
-            let evt = format_chat_chunk(
-                &chat_id,
-                created,
-                normalized.model.id,
-                requested_effort.as_deref(),
-                None,
-                None,
-                json!({ "tool_calls": [Value::Object(indexed)] }),
-                Value::Null,
-                include_usage,
-            );
-            if !sse.send(Bytes::from(evt)).await {
-                return;
-            }
-        }
-
-        // A-022: incomplete Chat Completions streams emit the incomplete error marker without `[DONE]`.
-        if turn.incomplete {
-            let err_line = json!({ "error": turn.output_error, "incomplete": true });
-            sse.send(Bytes::from(format!("data: {err_line}\n\n"))).await;
-            return;
-        }
-
-        let finish = if turn.calls.is_empty() {
-            Value::String("stop".into())
-        } else {
-            Value::String("tool_calls".into())
-        };
-        let end_evt = format_chat_chunk(
+        emit_chat_terminal_sse(
+            &sse,
             &chat_id,
             created,
             normalized.model.id,
             requested_effort.as_deref(),
             native_search.as_ref(),
             native_youtube.as_ref(),
-            json!({}),
-            finish,
             include_usage,
-        );
-        if !sse.send(Bytes::from(end_evt)).await {
-            return;
-        }
-
-        if include_usage {
-            let usage_chunk = json!({
-                "id": chat_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": normalized.model.id,
-                "choices": [],
-                "usage": turn.usage.clone().unwrap_or(Value::Null),
-            });
-            if !sse
-                .send(Bytes::from(format!("data: {usage_chunk}\n\n")))
-                .await
-            {
-                return;
-            }
-        }
-        sse.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
+            can_stream_deltas,
+            &emitted_text,
+            &turn,
+        )
+        .await;
     });
 
     Ok(response)

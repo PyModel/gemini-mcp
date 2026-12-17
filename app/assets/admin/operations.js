@@ -76,11 +76,25 @@ function requestRecovery(r) {
   const account = (S.accounts || []).find(a => a.id === r.accountId);
   let message = 'No verified recovery guidance for this code. Inspect the sanitized diagnostics without assuming a provider cause.';
   let label = 'Open diagnostics', route = 'settings', params = { diagnostics: '1' };
-  if (r.errorCode === 'NATIVE_PRECONDITION_REQUIRED') { message = 'The upstream rejected this request. This observation does not block later requests locally; no retry allowance is required. Only a later complete validated response verifies access.'; if (account) { route = 'accounts'; params = { account: account.id, model: r.model }; label = 'Review affected account / model'; } }
+  let customAction = null;
+  if (r.errorCode === 'NATIVE_TERMS_REQUIRED' || (typeof r.errorCode === 'string' && r.errorCode.startsWith('TOS_'))) {
+    message = 'Google rejected this request because Gemini Terms of Service have not been accepted for the account. Accept terms directly on the account card or in the official Gemini App, then retry.';
+    if (account && account.authenticationStatus === 'signed_in') {
+      label = `Accept terms for ${accountDisplayName(account)}`;
+      customAction = () => { closeDialog(); acceptAccountTerms(account); };
+    } else if (account) {
+      route = 'accounts'; params = { account: account.id }; label = 'Review affected account';
+    } else {
+      route = 'accounts'; params = {}; label = 'Review accounts';
+    }
+  } else if (r.errorCode === 'CLIENT_DISCONNECTED') {
+    message = 'The caller closed the connection before the stream finished (for example due to a client read timeout or manual cancel during long reasoning or tool generation). Check client timeout settings or review request latency.';
+    route = 'settings'; params = {}; label = 'Review gateway limits';
+  } else if (r.errorCode === 'NATIVE_PRECONDITION_REQUIRED') { message = 'The upstream rejected this request. This observation does not block later requests locally; no retry allowance is required. Only a later complete validated response verifies access.'; if (account) { route = 'accounts'; params = { account: account.id, model: r.model }; label = 'Review affected account / model'; } }
   else if (['ACCOUNT_LOGIN_REQUIRED', 'NATIVE_PERMISSION_OR_AUTH', 'OAUTH_REFRESH_FAILED', 'NATIVE_AUTH_REJECTED'].includes(r.errorCode) && account) { route = 'accounts'; params = { account: account.id }; label = 'Review account evidence'; message = 'Review the reported authentication state and original evidence. No sign-in or retry will be started automatically.'; }
   else if (r.errorCode === 'INVALID_API_KEY') { route = 'keys'; params = {}; label = 'Manage API keys'; message = 'The caller key was rejected. Copy an active key or create a new one in API keys.'; }
   else if (['SESSION_BUSY', 'SESSION_CAPACITY', 'INVALID_SESSION_ID'].includes(r.errorCode)) { route = 'sessions'; params = {}; label = 'Review routing sessions'; message = 'Review the reported routing sessions and caller session usage. This action only navigates; it does not retry the request.'; }
-  return el('section', { class: 'recovery-guide', 'data-request-recovery': '' }, el('h3', {}, 'Safe next step'), el('p', {}, message), btn(label, () => { closeDialog(); goto(route, params); }, { id: 'request-recovery-link' }));
+  return el('section', { class: 'recovery-guide', 'data-request-recovery': '' }, el('h3', {}, 'Safe next step'), el('p', {}, message), btn(label, customAction || (() => { closeDialog(); goto(route, params); }), { id: 'request-recovery-link', class: customAction ? 'primary' : '' }));
 }
 function inspectRequest(raw) {
   const r = requestMetadata(raw), original = S.overview?.requests?.find(item => item.id === r.id) || r;
@@ -405,20 +419,135 @@ function accountReconnectView(a) {
       el('span', {}, 'Google authorization expired or was revoked. Reconnect this account to resume routing.')),
     btn('Sign in again', addAccount, { class: 'compact reconnect-btn', 'data-action': 'reconnect-account', 'data-id': a.id, disabled: Boolean(OAuth.attempt), 'aria-label': `${'Sign in again'} ${accountDisplayName(a)}` }));
 }
+function termsShortReason(a) {
+  const msg = a.terms?.evidence?.upstreamMessage;
+  if (typeof msg === 'string' && msg.trim()) return msg.trim().slice(0, 180);
+  const code = a.terms?.errorCode;
+  if (typeof code === 'string' && /^[A-Z0-9_]{1,64}$/.test(code)) return `Last error: ${code}`;
+  return '';
+}
+function termsActionBanner(accounts = []) {
+  const blocked = (accounts || []).filter(accountTermsRequired);
+  if (!blocked.length) return null;
+  const single = blocked.length === 1 ? blocked[0] : null;
+  const title = single
+    ? `Accept Gemini terms for ${accountDisplayName(single)}`
+    : `Accept Gemini terms for ${num(blocked.length)} accounts`;
+  const detail = single
+    ? (termsShortReason(single) || 'Google rejected requests for this account until Gemini main-service terms are accepted.')
+    : 'Google requires Gemini main-service Terms acceptance before routing resumes for these accounts.';
+  return el('section', { class: 'panel terms-page-banner', id: 'terms-action-banner', role: 'alert', 'aria-labelledby': 'terms-banner-title' },
+    el('div', { class: 'terms-banner-copy' },
+      el('span', { class: 'terms-banner-icon', 'aria-hidden': true }, icon('warning')),
+      el('div', { class: 'terms-banner-text' },
+        el('div', { class: 'terms-banner-head' },
+          badge('Action required', 'rose', true),
+          el('h2', { id: 'terms-banner-title' }, title)),
+        el('p', {}, detail))),
+    el('div', { class: 'terms-banner-actions' },
+      single
+        ? [
+          btn([icon('shield'), 'Accept terms'], () => acceptAccountTerms(single), {
+            id: 'banner-accept-terms',
+            class: 'primary terms-accept-btn',
+            'data-action': 'accept-terms-banner',
+            'data-id': single.id,
+            'aria-label': `Accept terms for ${accountDisplayName(single)}`,
+          }),
+          el('a', { class: 'button compact', href: 'https://gemini.google.com/', target: '_blank', rel: 'noopener noreferrer', referrerpolicy: 'no-referrer' }, 'Open Gemini'),
+          btn('Details', () => (S.route === 'accounts' ? openAccountDrawer(single.id) : goto('accounts', { account: single.id })), { class: 'compact quiet', 'data-action': 'banner-open-drawer', 'data-id': single.id }),
+        ]
+        : [
+          ...blocked.slice(0, 3).map(acc => btn([icon('shield'), `Accept terms · ${accountDisplayName(acc)}`], () => acceptAccountTerms(acc), {
+            class: 'primary compact terms-accept-btn',
+            'data-action': 'accept-terms-banner',
+            'data-id': acc.id,
+            'aria-label': `Accept terms for ${accountDisplayName(acc)}`,
+          })),
+          btn('Show needing terms', () => {
+            S.accountQuery = ''; S.accountQuickFilter = ''; S.accountCategory = ''; S.accountAttention = false; S.accountStatus = 'terms_required';
+            if (S.route === 'accounts') updateContent(); else goto('accounts');
+          }, { class: 'compact', id: 'banner-filter-terms' }),
+        ]));
+}
+function accountCardTermsView(a) {
+  if (!a?.enabled || accountNeedsSignIn(a) || a.terms?.status === 'accepted') return null;
+  const isError = accountTermsRequired(a);
+  const isLegacyVerified = !isError && accountHasVerifiedModel(a);
+  const tone = isError ? 'error' : isLegacyVerified ? 'subtle' : 'unconfirmed';
+  const badgeText = isError ? 'Terms required' : isLegacyVerified ? 'Terms not recorded locally' : 'Terms not confirmed';
+  const badgeTone = isError ? 'rose' : isLegacyVerified ? '' : 'amber';
+  const copy = isError
+    ? 'Google requires Gemini Terms acceptance before this account can serve requests.'
+    : isLegacyVerified
+      ? 'Confirm once here to record acceptance locally.'
+      : 'Accept Gemini terms here before first use, or confirm in the official Gemini App.';
+  const reason = isError ? termsShortReason(a) : '';
+  return el('div', {
+    class: `account-terms-strip is-${tone}`,
+    'data-account-terms-strip': a.id,
+    'data-terms-tone': tone,
+  },
+    el('div', { class: 'account-terms-strip-copy' },
+      el('div', { class: 'account-terms-strip-head' },
+        isError && el('span', { class: 'terms-strip-icon', 'aria-hidden': true }, icon('warning')),
+        badge(badgeText, badgeTone, isError),
+        el('span', { class: 'account-terms-strip-msg' }, copy)),
+      reason && el('small', { class: 'account-terms-strip-reason' }, reason)),
+    el('div', { class: 'account-terms-strip-actions' },
+      btn([icon('shield'), 'Accept terms'], () => acceptAccountTerms(a), {
+        class: `compact ${isLegacyVerified ? '' : 'primary '}terms-accept-btn`.trim(),
+        'data-action': 'accept-terms',
+        'data-id': a.id,
+        'aria-label': `Accept terms for ${accountDisplayName(a)}`,
+      }),
+      el('a', {
+        class: 'terms-app-link',
+        'data-action': 'open-terms-app',
+        'data-id': a.id,
+        href: 'https://gemini.google.com/',
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        referrerpolicy: 'no-referrer',
+      }, 'Open Gemini')));
+}
 function accountTermsView(a) {
   const status = a.terms?.status, accepted = status === 'accepted';
   const localOnly = accepted && a.terms?.source === 'operator_confirmed';
-  const explanation = accepted ? (localOnly ? 'Confirmed locally in Gemini-mcp state; Google App terms status is not queried remotely.' : 'Acceptance recorded here; later changes in the official App are not checked.') : 'No acceptance confirmed here. You can accept below or open the official Gemini App, then return and Test. App acceptance is not automatically reflected here.';
+  const verifiedByRequest = accepted && a.terms?.source === 'upstream_verified';
+  const statusLabel = accepted
+    ? (localOnly ? 'Confirmed locally' : verifiedByRequest ? 'Verified by request' : 'Acceptance recorded')
+    : status === 'error' ? 'Acceptance required' : 'Not confirmed';
+  const explanation = accepted ? (localOnly ? 'Confirmed locally in Gemini-mcp state; Google App terms status is not queried remotely.' : verifiedByRequest ? 'Verified automatically after a successful Gemini request.' : 'Acceptance recorded here; later changes in the official App are not checked.') : 'No acceptance confirmed here. Accept below or open the official Gemini App, then return and Test.';
   return el('div', { class: 'account-terms', 'data-account-terms': a.id },
-    el('span', { class: 'account-terms-status', title: explanation }, 'Gemini terms', badge(accepted ? (localOnly ? 'Confirmed locally' : 'Acceptance recorded') : status === 'error' ? 'Acceptance failed' : 'Not confirmed', accepted ? 'teal' : status === 'error' ? 'rose' : '', false, { 'data-terms-status': status || 'unknown' })),
-    !accepted && btn('Accept terms', () => acceptAccountTerms(a), { class: 'compact', 'data-action': 'accept-terms', 'data-id': a.id, disabled: a.authenticationStatus !== 'signed_in', title: a.authenticationStatus !== 'signed_in' ? 'Sign in first.' : explanation }),
+    el('span', { class: 'account-terms-status', title: explanation }, 'Gemini terms', badge(statusLabel, accepted ? 'teal' : status === 'error' ? 'rose' : 'amber', status === 'error', { 'data-terms-status': status || 'unknown' })),
+    !accepted && btn([icon('shield'), 'Accept terms'], () => acceptAccountTerms(a), { class: 'compact primary terms-accept-btn', 'data-action': 'accept-terms', 'data-id': a.id, disabled: a.authenticationStatus !== 'signed_in', 'aria-label': `Accept terms for ${accountDisplayName(a)}`, title: a.authenticationStatus !== 'signed_in' ? 'Sign in first.' : explanation }),
     !accepted && el('a', { class: 'terms-app-link', 'data-action': 'open-terms-app', 'data-id': a.id, href: 'https://gemini.google.com/', target: '_blank', rel: 'noopener noreferrer', referrerpolicy: 'no-referrer', title: explanation }, 'Open Gemini'),
     status === 'error' && el('small', { class: 'terms-error', role: 'status' }, 'Not recorded as accepted. Retry explicitly, or accept in the official App.'));
 }
 function acceptAccountTerms(a) {
+  const evidenceSlot = el('div', { class: 'form-stack', id: 'terms-dialog-evidence', hidden: !(a.terms?.status === 'error' && a.terms?.evidence) },
+    a.terms?.status === 'error' && termsEvidenceView(a.terms.evidence));
   openDialog('Accept Gemini terms for this account?', 'Confirm only if you agree to the Gemini main-service terms. This submits official Terms acceptance directly via Google native RPCs (no model request is sent).',
-    el('div', { class: 'form-stack' }, el('strong', {}, accountDisplayName(a)), el('a', { href: 'https://gemini.google.com/', target: '_blank', rel: 'noopener noreferrer' }, 'Open official Gemini App'), DEMO && notice('Synthetic demo only. No Google request.', 'amber')),
-    async () => { const epoch = S.epoch; try { await api(`/accounts/${encodeURIComponent(a.id)}/terms/accept`, { method: 'POST', data: { confirmed: true } }); } catch (error) { if (epoch === S.epoch && S.authenticated) await refresh(); throw error; } if (epoch !== S.epoch) return false; await mutationDone('Gemini terms accepted. No model request sent.'); }, 'I agree · accept terms');
+    el('div', { class: 'form-stack' },
+      el('strong', {}, accountDisplayName(a)),
+      evidenceSlot,
+      el('a', { href: 'https://gemini.google.com/', target: '_blank', rel: 'noopener noreferrer', referrerpolicy: 'no-referrer' }, 'Open official Gemini App'),
+      DEMO && notice('Synthetic demo only. No Google request.', 'amber')),
+    async () => {
+      const epoch = S.epoch;
+      try {
+        await api(`/accounts/${encodeURIComponent(a.id)}/terms/accept`, { method: 'POST', data: { confirmed: true } });
+      } catch (error) {
+        const evNode = error?.termsEvidence ? termsEvidenceView(error.termsEvidence) : null;
+        evidenceSlot.replaceChildren(...(evNode ? [evNode] : []));
+        evidenceSlot.hidden = !evNode;
+        if (epoch === S.epoch && S.authenticated) await refresh();
+        throw error;
+      }
+      if (epoch !== S.epoch) return false;
+      await mutationDone('Gemini terms accepted. No model request sent.');
+    }, 'I agree · accept terms');
 }
 // OAuth is user-initiated only. Never read a popup's Google page, URL or credentials.
 const OAuth = { attempt: null, pendingDelete: null };
