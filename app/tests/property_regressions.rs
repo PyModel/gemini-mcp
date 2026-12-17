@@ -4,11 +4,13 @@
 
 use std::collections::BTreeMap;
 
+use bytes::BytesMut;
 use gemini_gateway::gateway::environment::parse_dotenv;
 use gemini_gateway::gateway::native_tool_diag::{
     NativeToolMode, NativeToolTurnTracker, is_safe_web_url, is_thought_summary_status,
 };
 use gemini_gateway::gateway::security::parse_host_header;
+use gemini_gateway::gateway::streaming::ThoughtAccumulator;
 use gemini_gateway::openai::contract::ToolChoice;
 use gemini_gateway::openai::media_validate::{
     decode_inline_image_data_url, decode_inline_pdf_data_url, decode_inline_video_data_url,
@@ -22,14 +24,16 @@ use gemini_gateway::openai::text_filter::{
     strip_grounding_span_markers,
 };
 use gemini_gateway::openai::tool_nonce::{
-    extract_nonce_tool_calls, safe_stream_prefix_end_with_nonce, strip_builtin_code_exec_tail,
+    contains_builtin_code_exec_from, extract_nonce_tool_calls, safe_stream_prefix_end_with_nonce,
+    strip_builtin_code_exec_tail,
 };
 use gemini_gateway::openai::tool_protocol::{
-    collect_declared_tool_schemas, extract_tool_calls, parse_bounded_json,
+    collect_declared_tool_schemas, extract_tool_calls, parse_bounded_json, utf16_len,
 };
 use gemini_gateway::wire::protobuf::{encode_varint, parse, read_varint, replace_fields};
 use gemini_gateway::wire::robin::{
-    decode_grpc_frames, decode_process_query_frame, decode_usage_info, decode_user_status,
+    TurnWireOptions, build_turn_wire_with_instance_id, decode_grpc_frames,
+    decode_grpc_frames_bytes, decode_process_query_frame, decode_usage_info, decode_user_status,
     encode_grpc_frame,
 };
 use gemini_gateway::wire::robin_media::{
@@ -195,5 +199,101 @@ proptest! {
         let end = safe_streaming_trigger_end(&raw, emitted, strip);
         prop_assert!(end >= emitted && end <= raw.len());
         prop_assert!(raw.is_char_boundary(end));
+    }
+
+    #[test]
+    fn thought_accumulator_deltas_always_concat_to_full_text_and_suppress_duplicates(
+        frames in prop::collection::vec(prop::collection::vec(".{0,32}", 0..4), 0..24)
+    ) {
+        let mut acc = ThoughtAccumulator::new();
+        let mut emitted = String::new();
+        for frame in &frames {
+            if let Some(delta) = acc.push(frame) {
+                emitted.push_str(&delta);
+            }
+            // Immediate duplicate frame must never emit again.
+            prop_assert_eq!(acc.push(frame), None);
+            prop_assert_eq!(emitted.as_str(), acc.as_str());
+        }
+    }
+
+    #[test]
+    fn zero_alloc_code_exec_matches_lowercase_oracle_and_never_panics_mid_utf8(
+        text in model_text(),
+        extra_fence in prop_oneof![
+            Just(""),
+            Just("```Python?Code_Reference\nx"),
+            Just("```BASH?CODE_REFERENCE\ny"),
+            Just("```sh?code_reference\nz"),
+            Just("```TOOL_CODE\nw"),
+        ],
+        offset in 0usize..256,
+    ) {
+        let combined = format!("{text}{extra_fence}");
+        let lower = combined.to_ascii_lowercase();
+        let expected_pos = [
+            "```python?code_reference",
+            "```bash?code_reference",
+            "```sh?code_reference",
+            "```tool_code",
+        ]
+        .into_iter()
+        .filter_map(|needle| lower.find(needle))
+        .min();
+        let (got_head, got_found) = strip_builtin_code_exec_tail(&combined);
+        if let Some(pos) = expected_pos {
+            prop_assert!(got_found);
+            let expected_head = combined.get(..pos).map(str::trim_end);
+            prop_assert_eq!(Some(got_head), expected_head);
+        } else {
+            prop_assert!(!got_found);
+            prop_assert_eq!(got_head, combined.as_str());
+        }
+        // Must never panic even when `from_byte` lands inside a multibyte UTF-8 char.
+        let _ = contains_builtin_code_exec_from(&combined, offset);
+        prop_assert_eq!(utf16_len(&combined), combined.encode_utf16().count());
+    }
+
+    #[test]
+    fn single_pass_turn_wire_and_bytesmut_decoder_round_trip(
+        prompt in ".{0,256}",
+        repeat_large in any::<bool>(),
+    ) {
+        let user_text = if repeat_large {
+            prompt.repeat(40)
+        } else {
+            prompt
+        };
+        let wire = build_turn_wire_with_instance_id(
+            &TurnWireOptions {
+                user_text: user_text.clone(),
+                system_text: None,
+                images: Vec::new(),
+                mode_category: 3,
+                thinking_level: 2,
+                temporary_chat: true,
+                allow_native_tools: false,
+                image_generation: false,
+            },
+            "11111111-2222-3333-4444-555555555555",
+        )
+        .unwrap();
+        let mut vec_buf = wire.clone();
+        let vec_frames = decode_grpc_frames(&mut vec_buf).unwrap();
+        let mut bytes_buf = BytesMut::from(wire.as_slice());
+        let bytes_frames = decode_grpc_frames_bytes(&mut bytes_buf).unwrap();
+        prop_assert!(vec_buf.is_empty());
+        prop_assert!(bytes_buf.is_empty());
+        prop_assert_eq!(vec_frames.len(), 3);
+        prop_assert_eq!(bytes_frames.len(), 3);
+        for (a, b) in vec_frames.iter().zip(bytes_frames.iter()) {
+            prop_assert_eq!(a.as_slice(), b.as_ref());
+        }
+        // Frame 2 must carry exact user_text in 1007.1.
+        let f2 = parse(&vec_frames[1]).unwrap();
+        let f1007 = f2.iter().find(|f| f.number == 1007 && f.wire == 2).unwrap();
+        let inner = parse(f1007.payload).unwrap();
+        let text_f = inner.iter().find(|f| f.number == 1 && f.wire == 2).unwrap();
+        prop_assert_eq!(text_f.payload, user_text.as_bytes());
     }
 }
