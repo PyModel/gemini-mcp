@@ -606,6 +606,13 @@ impl GatewayApp {
             }
         }
 
+        if let Some(resp) = self
+            .handle_model_mapping_admin(method, path, headers, body)
+            .await?
+        {
+            return Ok(resp);
+        }
+
         if method == Method::GET && path == "/admin/api/settings" {
             let store = self.store.lock()?;
             let val = serde_json::to_value(store.settings()).unwrap_or_else(|_| json!({}));

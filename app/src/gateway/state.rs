@@ -24,12 +24,17 @@ use crate::wire::oauth::OAuthProfile;
 mod fs_guard;
 mod key_policy;
 mod keys;
+mod model_mappings;
 
 pub use key_policy::{
     ClearableField, DAY_MS, KeyCreateRequest, KeyLimits, KeyPatch, MAX_DURATION_DAYS,
     MAX_KEY_BATCH, canonical_key_model, parse_key_create, parse_key_patch,
 };
 pub use keys::{ApiKeyRecord, KeyGrant, KeyState};
+pub use model_mappings::{
+    MAX_MODEL_MAPPINGS, MappedModel, ModelMapping, map_model, validate_model_alias,
+    validate_model_target,
+};
 
 #[cfg(unix)]
 use fs_guard::{FileIdentity, file_identity, meta_identity};
@@ -193,6 +198,12 @@ pub struct StateData {
     pub accounts: Vec<Value>,
     pub keys: Vec<ApiKeyRecord>,
     pub profile: Option<Value>,
+    #[serde(
+        default,
+        rename = "modelMappings",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub model_mappings: Vec<ModelMapping>,
 }
 
 impl Default for StateData {
@@ -220,6 +231,7 @@ impl Default for StateData {
             accounts: Vec::new(),
             keys: Vec::new(),
             profile: None,
+            model_mappings: Vec::new(),
         }
     }
 }

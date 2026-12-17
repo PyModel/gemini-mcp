@@ -119,12 +119,15 @@ impl GatewayApp {
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(1_048_576);
         let raw_body = read_json_object(headers, body, limit, true).await?;
         let is_stream = parsed_route.action == VertexAction::StreamGenerateContent;
-        let compiled = translate_vertex_request(
-            &parsed_route.raw_model,
-            &raw_body,
-            is_stream,
-            settings.thinking_policy(),
-        )?;
+        let mapped = self.mapped_model(&parsed_route.raw_model)?;
+        let raw_model = mapped
+            .as_ref()
+            .map_or(&parsed_route.raw_model, |m| &m.model);
+        let mut compiled =
+            translate_vertex_request(raw_model, &raw_body, is_stream, settings.thinking_policy())?;
+        if let Some(mapped) = mapped {
+            compiled.response_model = mapped.echo;
+        }
         grant.check_model(compiled.normalized.model.id)?;
 
         if parsed_route.action == VertexAction::CountTokens {

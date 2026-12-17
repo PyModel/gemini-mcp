@@ -421,6 +421,7 @@ impl crate::gateway::http::GatewayApp {
                         return Ok(json_response(200, &err, &[]));
                     }
                 };
+                let args = self.map_tool_args(tool_name, args)?;
                 let max_prompt = usize::try_from(settings.max_prompt_bytes).unwrap_or(0);
                 let outcome = if matches!(
                     tool_name,

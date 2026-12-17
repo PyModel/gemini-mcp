@@ -522,7 +522,7 @@ Two Admin settings control thinking for all clients. `defaultThinkingLevel` (`au
 | `POST /v1/videos/generations` | Veo MP4 video and animated GIF generation |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic Messages API (`x-api-key`, SSE, `tool_use`, thinking deltas, image/PDF blocks) |
 | `GET /v1beta/models`, `POST /v1beta/models/*:generateContent` | Gemini / Vertex AI REST and `:streamGenerateContent?alt=sse` (`x-goog-api-key`) |
-| `GET /v1/models`, `GET /v1/models/{id}` | Advertised model list, or one listed model (exact ID; `404 model_not_found` otherwise) |
+| `GET /v1/models`, `GET /v1/models/{id}` | Advertised model list plus visible model aliases, or one listed model or alias (`404 model_not_found` otherwise) |
 | `GET /claude/v1/models`, `GET /claude/v1/models/{id}` | The same models in Anthropic list format (`x-api-key` or Bearer) |
 | `/openai/v1/*`, `/claude/v1/*`, `/gemini/v1beta/*` | Prefix aliases for `/v1/*` and `/v1beta/*`, for clients that need a provider base URL. Same handlers, checks and query string |
 | `POST /mcp`, `GET /mcp`, `DELETE /mcp` | Streamable HTTP MCP (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`): `ask_gemini`, `gemini_search`, `gemini_youtube`, `gemini_generate_image`, `gemini_generate_music`, `gemini_generate_video`, `gemini_quota`, `gemini_task_start` / `status` / `cancel` |
@@ -540,6 +540,14 @@ Each `gsk_` key can carry optional limits. Set them in **API keys → Create key
 Counts are written to `state.json` every 5 seconds and at shutdown. Scoped `gskt1.*` tokens carry no key limits.
 
 MCP async tasks (`gemini_task_start`) belong to the key or scoped token that started them. `gemini_task_status` and `gemini_task_cancel` from any other credential get `TASK_NOT_FOUND`, the same as an unknown task ID. Tasks stored before this change stay visible to every caller.
+
+### Model mapping
+
+Map a model name that clients already send to a model this gateway serves, for example `gpt-4o` to `gemini-neon` or `my-coder` to `gemini-carbon@think=high`. Use **Models → Model mapping**, or `GET /admin/api/model-mappings`, `PUT /admin/api/model-mappings/{alias}` with `{"target": "..."}` and `DELETE /admin/api/model-mappings/{alias}` (percent-encode the alias).
+
+- An alias is 1 to 128 printable ASCII characters, matched without regard to case. It may not end in `@think=` or name a native model, a native alias or a media model (`MODEL_ALIAS_RESERVED`). The target must resolve to a native chat model and may carry `@think=` (`INVALID_MODEL_TARGET`). A gateway holds at most 256 mappings.
+- Every protocol applies the mapping once, before model resolution: Chat Completions, Responses, Anthropic messages and `count_tokens`, the Vertex model path, the media routes (the target without its `@think=` suffix) and MCP tool `model` arguments. Mappings never chain. A `@think=` suffix on the request, such as `gpt-4o@think=low`, replaces the target's.
+- Responses name the alias the client sent. `allowedModels` checks the target. Model lists show an alias only to keys that may use its target. The MCP `tools/list` schemas still advertise only native model IDs.
 
 ---
 

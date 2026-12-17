@@ -1,5 +1,6 @@
-//! Harness shared by the per-key limit crates: a loopback HTTP/2 upstream that records which
-//! account token each turn used, two routable accounts, an admin session and request helpers.
+//! Harness shared by the per-key crates: a loopback HTTP/2 upstream that records which account
+//! token each turn used and its native thinking level and mode, two routable accounts, an admin
+//! session and request helpers.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -10,6 +11,8 @@ use bytes::Bytes;
 use gemini_gateway::gateway::environment::EnvSnapshot;
 use gemini_gateway::gateway::http::GatewayApp;
 use gemini_gateway::gateway::pool::PoolPolicy;
+use gemini_gateway::wire::protobuf::{FieldRequirement, singular};
+use gemini_gateway::wire::robin::{decode_grpc_frames, decode_scalar_field};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::Barrier;
@@ -19,14 +22,33 @@ use super::support::{TempDir, done_frame, make_gw, text_frame};
 const HOST: &str = "127.0.0.1:47821";
 pub const ORIGIN: &str = "http://127.0.0.1:47821";
 
-/// Bearer tokens the upstream saw, one per native turn, in arrival order.
+/// One native turn the upstream received: the account bearer token and, when the request
+/// decoded, its `(thinking_level, mode_category)` (`ClientGenerate.48` and `.47`).
+pub type NativeTurn = (String, Option<(u64, u64)>);
+
+/// Native turns the upstream saw, in arrival order.
 #[derive(Clone, Default)]
-pub struct UpstreamLog(Arc<Mutex<Vec<String>>>);
+pub struct UpstreamLog(Arc<Mutex<Vec<NativeTurn>>>);
 
 impl UpstreamLog {
-    pub fn tokens(&self) -> Vec<String> {
+    pub fn turns(&self) -> Vec<NativeTurn> {
         self.0.lock().unwrap().clone()
     }
+
+    pub fn tokens(&self) -> Vec<String> {
+        self.turns().into_iter().map(|(token, _)| token).collect()
+    }
+}
+
+fn native_turn_levels(raw: &[u8]) -> Option<(u64, u64)> {
+    let mut buf = raw.to_vec();
+    let frames = decode_grpc_frames(&mut buf).ok()?;
+    let initial = singular(frames.first()?, 1000, FieldRequirement::Required).ok()??;
+    let generate = singular(initial, 1001, FieldRequirement::Required).ok()??;
+    let template = singular(generate, 1, FieldRequirement::Required).ok()??;
+    let level = decode_scalar_field(template, 48).ok()??;
+    let mode = decode_scalar_field(template, 47).ok()??;
+    Some((level, mode))
 }
 
 /// Starts the mock upstream. With `hold`, every turn waits at the barrier before it answers,
@@ -55,11 +77,16 @@ async fn spawn_upstream(hold: Option<Arc<Barrier>>) -> (SocketAddr, UpstreamLog)
                             .unwrap_or("")
                             .trim_start_matches("Bearer ")
                             .to_string();
-                        log.0.lock().unwrap().push(token);
                         let mut body = req.into_body();
+                        let mut raw = Vec::new();
                         while let Some(Ok(c)) = body.data().await {
                             let _ = body.flow_control().release_capacity(c.len());
+                            raw.extend_from_slice(&c);
                         }
+                        log.0
+                            .lock()
+                            .unwrap()
+                            .push((token, native_turn_levels(&raw)));
                         if let Some(barrier) = hold {
                             barrier.wait().await;
                         }

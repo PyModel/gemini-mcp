@@ -11,8 +11,8 @@ use gemini_gateway::gateway::native_tool_diag::{
 };
 use gemini_gateway::gateway::security::parse_host_header;
 use gemini_gateway::gateway::state::{
-    ClearableField, KeyLimits, MAX_DURATION_DAYS, MAX_KEY_BATCH, canonical_key_model,
-    parse_key_create, parse_key_patch,
+    ClearableField, KeyLimits, MAX_DURATION_DAYS, MAX_KEY_BATCH, ModelMapping, canonical_key_model,
+    map_model, parse_key_create, parse_key_patch, validate_model_alias, validate_model_target,
 };
 use gemini_gateway::openai::contract::ToolChoice;
 use gemini_gateway::openai::media_validate::{
@@ -288,6 +288,31 @@ proptest! {
                 (ClearableField::BoundAccountIds, patch.set.bound_account_ids.is_some()),
             ] {
                 prop_assert!(!(is_set && patch.clear.contains(&field)));
+            }
+        }
+    }
+
+    #[test]
+    fn model_mapping_parsers_never_panic_and_never_chain(
+        alias in prop_oneof![model_name(), ".{0,140}"],
+        target in model_name(),
+        request in prop_oneof![model_name(), ".{0,40}"],
+    ) {
+        let valid_alias = validate_model_alias(&alias);
+        if let Ok(ref valid) = valid_alias {
+            prop_assert!(!valid.is_empty() && valid.len() <= 128);
+            prop_assert!(valid.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+            prop_assert!(canonical_key_model(valid).is_none());
+        }
+        let valid_target = validate_model_target(&target);
+        if let Ok(ref valid) = valid_target {
+            prop_assert!(canonical_key_model(valid).is_some());
+        }
+        if let (Ok(alias), Ok(target)) = (valid_alias, valid_target) {
+            let table = [ModelMapping { alias, target }];
+            if let Some(mapped) = map_model(&table, &request) {
+                prop_assert!(canonical_key_model(&mapped.model).is_some(), "{mapped:?}");
+                prop_assert!(map_model(&table, &mapped.model).is_none(), "no chaining");
             }
         }
     }

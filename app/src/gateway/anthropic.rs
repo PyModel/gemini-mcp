@@ -20,6 +20,7 @@ use crate::gateway::anthropic_codec::{
 };
 use crate::gateway::error::GatewayFault;
 use crate::gateway::http::{GatewayApp, json_response, read_json_object};
+use crate::gateway::model_mapping::MappedTarget;
 use crate::gateway::pool::{AccountPool, account_supports_model};
 use crate::gateway::provider::{
     CANDIDATE_FINISH_IDLE_TIMEOUT, OpenedCandidateStream, StreamOpenContext,
@@ -114,7 +115,12 @@ impl GatewayApp {
         };
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(1_048_576);
         let raw_body = read_json_object(headers, body, limit, true).await?;
-        let compiled = translate_anthropic_request(&raw_body, caps, settings.thinking_policy())?;
+        let mapped = self.map_body_model(&raw_body, MappedTarget::WithThinking)?;
+        let body = mapped.as_ref().map_or(&raw_body, |(body, _)| body);
+        let mut compiled = translate_anthropic_request(body, caps, settings.thinking_policy())?;
+        if let Some((_, echo)) = mapped {
+            compiled.response_model = echo;
+        }
         grant.check_model(compiled.normalized.model.id)?;
 
         if path == "/v1/messages/count_tokens" {

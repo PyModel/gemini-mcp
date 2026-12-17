@@ -271,6 +271,11 @@ function safeError(error) {
     INVALID_KEY_COUNT: 'Create from 1 to 50 keys at a time.',
     UNKNOWN_ACCOUNT_ID: 'A bound account is no longer connected to this gateway. Refresh and choose again.',
     KEY_LIMIT: 'This gateway holds at most 256 active API keys. Revoke unused keys first.',
+    INVALID_MODEL_ALIAS: 'An alias is 1 to 128 printable ASCII characters and may not end in @think=.',
+    MODEL_ALIAS_RESERVED: 'That alias is a model name this gateway already serves. Choose another alias.',
+    INVALID_MODEL_TARGET: 'The target must be a model this gateway serves, optionally with @think=low, medium or high.',
+    MODEL_MAPPING_LIMIT: 'This gateway holds at most 256 model mappings. Delete unused mappings first.',
+    MODEL_MAPPING_NOT_FOUND: 'This model mapping no longer exists. Refresh to see the current list.',
     MCP_DISABLED: 'The MCP endpoint (POST /mcp) is disabled in Settings.',
     NATIVE_YOUTUBE_DISABLED: 'Native YouTube analysis (native_youtube) is disabled in Settings.',
     OAUTH_ACCOUNT_MISMATCH: 'Signed into a different Google account than the one selected. No account was modified; try again with the matching Google account.',
@@ -343,7 +348,7 @@ function resetBulkRefresh() {
 function expireSession() {
   modelTests.clear(); revealedKeys.clear();
   quotaRefreshErrors.clear(); subscriptionRefreshErrors.clear(); accountDisclosures.clear();
-  S.epoch++; S.routeEpoch++; S.authenticated = false; S.csrf = ''; S.overview = null; S.accounts = null; S.keys = null; S.settings = null; S.draft = null; S.diagnostics = null; S.configCopied = false; S.lastInspectedRequestId = ''; S.folds = {}; S.deepLink = {}; S.accountNotice = '';
+  S.epoch++; S.routeEpoch++; S.authenticated = false; S.csrf = ''; S.overview = null; S.accounts = null; S.keys = null; S.modelMappings = null; S.settings = null; S.draft = null; S.diagnostics = null; S.configCopied = false; S.lastInspectedRequestId = ''; S.folds = {}; S.deepLink = {}; S.accountNotice = '';
   S.accountQuery = ''; S.accountStatus = ''; S.accountAttention = false; S.accountCategory = ''; S.accountQuickFilter = ''; S.selectedAccountId = ''; S.pendingAccountLookup = ''; closeAccountDrawer(false);
   S.loginAcceptTerms = false;
   S.lastLoaded = null; S.error = ''; S.settingsError = ''; S.settingsSaved = false; S.diagnosticsError = ''; S.testError = '';
@@ -813,6 +818,7 @@ async function refresh() {
     if (!S.settings) S.settings = overview.settings;
     if (route === 'accounts') { const result = await api('/accounts'); if (!Array.isArray(result.accounts)) throw { code: 'INVALID_RESPONSE' }; if (epoch === S.epoch) S.accounts = result.accounts; }
     if (route === 'keys') { const result = await api('/keys'); if (!Array.isArray(result.keys)) throw { code: 'INVALID_RESPONSE' }; if (epoch === S.epoch) S.keys = result.keys; }
+    if (route === 'models') { const result = await api('/model-mappings'); if (!Array.isArray(result.mappings)) throw { code: 'INVALID_RESPONSE' }; if (epoch === S.epoch) S.modelMappings = result.mappings; }
     if (route === 'settings') { const result = await api('/settings'); if (!editableSettings.every(key => key in result)) throw { code: 'INVALID_RESPONSE' }; if (epoch === S.epoch) S.settings = result; }
   } catch (error) { if (epoch === S.epoch && S.authenticated) S.error = safeError(error); }
   finally {

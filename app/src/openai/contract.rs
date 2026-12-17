@@ -120,6 +120,16 @@ pub struct NormalizedChatRequest {
     pub requested_reasoning_effort: Option<String>,
     pub reasoning_output: ReasoningOutput,
     pub stop_sequences: Vec<String>,
+    /// Model name responses echo instead of the native ID: the alias of a mapped request.
+    pub response_model: Option<String>,
+}
+
+impl NormalizedChatRequest {
+    /// Model name to put in responses.
+    #[must_use]
+    pub fn echo_model(&self) -> &str {
+        self.response_model.as_deref().unwrap_or(self.model.id)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -417,6 +427,7 @@ pub fn normalize_chat_request_with_policy(
     }
 
     Ok(NormalizedChatRequest {
+        response_model: None,
         model,
         stream,
         thinking_level,
@@ -529,6 +540,7 @@ pub fn normalize_responses_request_with_policy(
     }
 
     Ok(NormalizedChatRequest {
+        response_model: None,
         model,
         stream,
         thinking_level,

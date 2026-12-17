@@ -22,6 +22,7 @@ pub mod mcp_tasks;
 pub mod mcp_tools;
 pub mod media_turn;
 pub mod media_upload;
+mod model_mapping;
 pub mod music_gen;
 mod native_tool_citations;
 pub mod native_tool_diag;

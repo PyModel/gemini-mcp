@@ -113,6 +113,7 @@ function makeDemo() {
       { id: 'key_demo_ci', label: 'CI runner', secret: 'DEMO_ONLY_CI_KEY_2d6e', preview: 'DEMO_O••••••2d6e', copyable: true, createdAt: ago(604800), lastUsedAt: ago(3600), revokedAt: null, requestCount: 500, requestLimit: 500, expiresAt: now + 14 * 86400000 },
       { id: 'key_demo_retired', label: 'Retired test client', preview: null, copyable: false, createdAt: ago(172800), lastUsedAt: ago(86400), revokedAt: ago(7200) },
     ],
+    modelMappings: [{ alias: 'gpt-4o', target: 'gemini-neon' }, { alias: 'my-coder', target: 'gemini-carbon@think=high' }],
   });
 }
 const demo = DEMO ? makeDemo() : null;
@@ -161,7 +162,7 @@ function setDemoScenario(value) {
   if (value === 'quota') fixture.accounts.forEach((a, i) => { a.quota = demoUsage(i); });
   syncDemoState(fixture);
   Object.keys(demo).forEach(key => delete demo[key]); Object.assign(demo, fixture);
-  S.keys = null; S.settings = null; S.draft = null; S.diagnostics = null; S.settingsError = ''; S.settingsSaved = false; S.output = ''; S.testError = ''; refresh();
+  S.keys = null; S.modelMappings = null; S.settings = null; S.draft = null; S.diagnostics = null; S.settingsError = ''; S.settingsSaved = false; S.output = ''; S.testError = ''; refresh();
 }
 /* Mirrors the gateway's key list entry: state order is disabled, expired, quota_exceeded, pending, valid. */
 function demoKeyEntry({ secret: _secret, ...k }, now = Date.now()) {
@@ -196,10 +197,11 @@ async function demoApi(path, method, data) {
   }
   if (method === 'GET') {
     if (path === '/session') return { authenticated: true, csrf: 'demo-csrf-not-a-real-session' };
-    if (path === '/overview') { syncDemoState(); const { keys, ...overview } = demo; return clone(overview); }
+    if (path === '/overview') { syncDemoState(); const { keys, modelMappings, ...overview } = demo; return clone(overview); }
     if (path === '/accounts') { syncDemoState(); return { accounts: clone(demo.accounts) }; }
     if (path === '/keys') return { keys: demo.keys.filter(k => !k.revokedAt).map(k => clone(demoKeyEntry(k))) };
     if (path === '/settings') return clone(demo.settings);
+    if (path === '/model-mappings') return { mappings: clone(demo.modelMappings) };
     if (path === '/diagnostics') { syncDemoState(); return { demo: true, version: demo.version, mode: demo.mode, toolProtocol: demo.toolProtocol, ready: demo.ready, metrics: clone(demo.metrics), modelTelemetry: clone(demo.modelTelemetry), accountCounts: { total: demo.accounts.length, ready: demo.accounts.filter(accountRoutingEligible).length }, settings: clone(demo.settings) }; }
   }
   const audit = (action, target) => demo.audit.unshift({ id: `audit_demo_${demo.audit.length + 1}`, at: new Date().toISOString(), action, target });
@@ -248,6 +250,19 @@ async function demoApi(path, method, data) {
     for (const [field, value] of Object.entries(set)) if (value !== null) key[field] = clone(value);
     if (Number.isFinite(key.expiresAt) && Number.isFinite(key.durationDays)) throw { code: 'KEY_EXPIRY_CONFLICT', status: 400 };
     audit('key.updated', key.label); return clone(demoKeyEntry(key));
+  }
+  const mappingMatch = /^\/model-mappings\/([^/]+)$/.exec(path);
+  if (mappingMatch) {
+    const alias = decodeURIComponent(mappingMatch[1]).trim(), index = demo.modelMappings.findIndex(m => m.alias.toLowerCase() === alias.toLowerCase());
+    if (method === 'DELETE') { if (index < 0) throw { code: 'MODEL_MAPPING_NOT_FOUND', status: 404 }; demo.modelMappings.splice(index, 1); audit('model_mapping.deleted', alias); return { ok: true }; }
+    if (method === 'PUT') {
+      if (demo.models.includes(alias.toLowerCase())) throw { code: 'MODEL_ALIAS_RESERVED', status: 400 };
+      const target = String(data?.target || '').trim();
+      if (!demo.models.includes(target.split('@')[0])) throw { code: 'INVALID_MODEL_TARGET', status: 400 };
+      const mapping = { alias, target };
+      if (index < 0) demo.modelMappings.push(mapping); else demo.modelMappings[index] = mapping;
+      audit('model_mapping.saved', alias); return clone(mapping);
+    }
   }
   const keyReveal = /^\/keys\/([^/]+)\/reveal$/.exec(path);
   if (keyReveal && method === 'POST') { const id = decodeURIComponent(keyReveal[1]), key = demo.keys.find(k => k.id === id && !k.revokedAt); if (!key) throw { code: 'KEY_NOT_FOUND', status: 404 }; if (!key.secret) throw { code: 'KEY_SECRET_UNAVAILABLE', status: 409 }; audit('key.revealed', key.label); return { id: key.id, label: key.label, key: key.secret }; }

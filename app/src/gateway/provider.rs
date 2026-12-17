@@ -928,7 +928,7 @@ pub(crate) fn finalize_turn_result(
     Ok(TurnResult {
         id: format!("chatcmpl-{}", random_hex(12)),
         created,
-        model: normalized.model.id.to_string(),
+        model: normalized.echo_model().to_string(),
         content: extracted.visible_text,
         calls: extracted.tool_calls,
         annotations: Vec::new(),

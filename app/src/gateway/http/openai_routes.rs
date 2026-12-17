@@ -14,6 +14,7 @@ use serde_json::Value;
 use super::{GatewayApp, json_response, model_routes, read_json_object};
 use crate::gateway::api_auth::ApiGrant;
 use crate::gateway::error::GatewayFault;
+use crate::gateway::model_mapping::MappedTarget;
 use crate::gateway::provider::execute_chat_turn;
 use crate::gateway::streaming::start_streaming_chat_or_responses;
 use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample, now_iso};
@@ -84,11 +85,14 @@ impl GatewayApp {
             return Err(GatewayFault::new("NATIVE_YOUTUBE_DISABLED", 403));
         }
         let policy = settings.thinking_policy();
-        let normalized = if route == "responses" {
+        let mapped = self.map_body_model(raw_body, MappedTarget::WithThinking)?;
+        let raw_body = mapped.as_ref().map_or(raw_body, |(body, _)| body);
+        let mut normalized = if route == "responses" {
             normalize_responses_request_with_policy(raw_body, policy)?
         } else {
             normalize_chat_request_with_policy(raw_body, policy)?
         };
+        normalized.response_model = mapped.as_ref().map(|(_, echo)| echo.clone());
         grant.check_model(normalized.model.id)?;
         let pool = grant.pool(&self.pool);
         if normalized.native_youtube && !settings.native_youtube_enabled {
@@ -233,7 +237,10 @@ impl GatewayApp {
         if method == Method::GET
             && let Some(route) = model_routes::model_route(path)
         {
-            return Ok(model_routes::openai_models_response(route, &grant));
+            let aliases = self.visible_aliases(&grant)?;
+            return Ok(model_routes::openai_models_response(
+                route, &grant, &aliases,
+            ));
         }
         if !grant.allows_write() {
             return Err(GatewayFault::new("TOKEN_SCOPE_INSUFFICIENT", 403));
