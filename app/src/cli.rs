@@ -21,6 +21,7 @@ use crate::gateway::mcp::{
     DEFAULT_MCP_PROTOCOL_VERSION, McpRequest, SUPPORTED_MCP_PROTOCOL_VERSIONS, json_rpc_error,
 };
 use crate::gateway::state::{OpenMode, StateStore};
+use crate::wire::http1_stream::{SseEventDecoder, send_http1_stream};
 use crate::wire::transport::send_http1_request;
 
 const MAX_MCP_LINE_BYTES: usize = 32 * 1024 * 1024;
@@ -446,6 +447,38 @@ fn valid_mcp_reply(reply: &Value, id: &Value, initialize: bool) -> bool {
     }
 }
 
+async fn handle_sse_mcp_payload(
+    payload: &str,
+    req_id: &Value,
+    is_initialize: bool,
+    proto_clone: &Arc<Mutex<String>>,
+    stdout_clone: &Arc<tokio::sync::Mutex<()>>,
+) -> Result<bool, GatewayFault> {
+    let Ok(msg) = serde_json::from_str::<Value>(payload) else {
+        return Ok(false);
+    };
+    if msg.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+        && msg.get("method").and_then(Value::as_str).is_some()
+        && msg.get("id").is_none()
+    {
+        write_stdout_json(stdout_clone, &msg).await?;
+        return Ok(false);
+    }
+    if valid_mcp_reply(&msg, req_id, is_initialize) {
+        if is_initialize
+            && let Some(ver) = msg
+                .pointer("/result/protocolVersion")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        {
+            *proto_clone.lock()? = ver.to_string();
+        }
+        write_stdout_json(stdout_clone, &msg).await?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn check_bridge_task(
     joined: Result<Result<(), GatewayFault>, tokio::task::JoinError>,
 ) -> Result<(), GatewayFault> {
@@ -619,75 +652,155 @@ async fn run_mcp_stdio_bridge(env: &EnvSnapshot) -> Result<CliOutcome, GatewayFa
             }
             let body = serde_json::to_vec(&parsed)
                 .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
-            let result = send_http1_request(
+            let result = send_http1_stream(
                 &url_clone,
                 Method::POST,
                 headers,
                 Bytes::from(body),
                 Duration::from_secs(300),
-                MAX_MCP_RESPONSE_BYTES,
                 &env_clone,
             )
             .await;
 
-            drop(active_cleanup);
-
             match result {
-                Ok(resp) => {
+                Ok(mut resp) => {
                     if !has_id {
+                        drop(active_cleanup);
                         return Ok(());
                     }
-                    let parsed_reply: Option<Value> = serde_json::from_slice(&resp.body).ok();
-                    if !resp.status.is_success() {
-                        let code = parsed_reply
-                            .as_ref()
-                            .and_then(|v| v.pointer("/error/code"))
-                            .and_then(Value::as_str)
-                            .map_or_else(
-                                || format!("HTTP_{}", resp.status.as_u16()),
-                                str::to_string,
-                            );
-                        let msg = parsed_reply
-                            .as_ref()
-                            .and_then(|v| v.pointer("/error/message"))
-                            .and_then(Value::as_str)
-                            .map_or_else(
-                                || format!("Gateway /mcp returned HTTP {}", resp.status.as_u16()),
-                                str::to_string,
-                            );
-                        let text = if msg.is_empty() {
-                            code
-                        } else if msg.contains(&code) {
-                            msg
-                        } else {
-                            format!("{code}: {msg}")
-                        };
-                        let err = json_rpc_error(req_id, -32000, text);
-                        write_stdout_json(&stdout_clone, &err).await?;
-                    } else if resp.status != http::StatusCode::ACCEPTED
-                        && let Some(reply) = parsed_reply
-                        && valid_mcp_reply(&reply, &req_id, is_initialize)
-                    {
-                        // Retain negotiated MCP protocolVersion for subsequent requests (`A-043`).
-                        if is_initialize
-                            && let Some(ver) = reply
-                                .pointer("/result/protocolVersion")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                        {
-                            *proto_clone.lock()? = ver.to_string();
+                    if resp.status.is_success() && resp.is_event_stream() {
+                        let mut decoder = SseEventDecoder::new(MAX_MCP_RESPONSE_BYTES);
+                        let mut delivered = false;
+                        let mut stream_err: Option<GatewayFault> = None;
+                        loop {
+                            match resp.next_chunk(Duration::from_secs(300)).await {
+                                Ok(Some(chunk)) => match decoder.push(&chunk) {
+                                    Ok(events) => {
+                                        for payload in events {
+                                            if handle_sse_mcp_payload(
+                                                &payload,
+                                                &req_id,
+                                                is_initialize,
+                                                &proto_clone,
+                                                &stdout_clone,
+                                            )
+                                            .await?
+                                            {
+                                                delivered = true;
+                                                break;
+                                            }
+                                        }
+                                        if delivered {
+                                            break;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        stream_err = Some(err);
+                                        break;
+                                    }
+                                },
+                                Ok(None) => {
+                                    match decoder.finish() {
+                                        Ok(Some(payload)) => {
+                                            if handle_sse_mcp_payload(
+                                                &payload,
+                                                &req_id,
+                                                is_initialize,
+                                                &proto_clone,
+                                                &stdout_clone,
+                                            )
+                                            .await?
+                                            {
+                                                delivered = true;
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => stream_err = Some(err),
+                                    }
+                                    break;
+                                }
+                                Err(err) => {
+                                    stream_err = Some(err);
+                                    break;
+                                }
+                            }
                         }
-                        write_stdout_json(&stdout_clone, &reply).await?;
+                        drop(active_cleanup);
+                        if !delivered {
+                            let msg = stream_err.map_or_else(
+                                || "Invalid JSON-RPC response from gateway /mcp".to_string(),
+                                |e| e.to_string(),
+                            );
+                            let err = json_rpc_error(req_id, -32603, msg);
+                            write_stdout_json(&stdout_clone, &err).await?;
+                        }
                     } else {
-                        let err = json_rpc_error(
-                            req_id,
-                            -32603,
-                            "Invalid JSON-RPC response from gateway /mcp",
-                        );
-                        write_stdout_json(&stdout_clone, &err).await?;
+                        let status = resp.status;
+                        let body_res = resp
+                            .collect_limited(MAX_MCP_RESPONSE_BYTES, Duration::from_secs(300))
+                            .await;
+                        drop(active_cleanup);
+                        let body = match body_res {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let err = json_rpc_error(req_id, -32603, e.to_string());
+                                write_stdout_json(&stdout_clone, &err).await?;
+                                return Ok(());
+                            }
+                        };
+                        let parsed_reply: Option<Value> = serde_json::from_slice(&body).ok();
+                        if !status.is_success() {
+                            let code = parsed_reply
+                                .as_ref()
+                                .and_then(|v| v.pointer("/error/code"))
+                                .and_then(Value::as_str)
+                                .map_or_else(
+                                    || format!("HTTP_{}", status.as_u16()),
+                                    str::to_string,
+                                );
+                            let msg = parsed_reply
+                                .as_ref()
+                                .and_then(|v| v.pointer("/error/message"))
+                                .and_then(Value::as_str)
+                                .map_or_else(
+                                    || format!("Gateway /mcp returned HTTP {}", status.as_u16()),
+                                    str::to_string,
+                                );
+                            let text = if msg.is_empty() {
+                                code
+                            } else if msg.contains(&code) {
+                                msg
+                            } else {
+                                format!("{code}: {msg}")
+                            };
+                            let err = json_rpc_error(req_id, -32000, text);
+                            write_stdout_json(&stdout_clone, &err).await?;
+                        } else if status != http::StatusCode::ACCEPTED
+                            && let Some(reply) = parsed_reply
+                            && valid_mcp_reply(&reply, &req_id, is_initialize)
+                        {
+                            // Retain negotiated MCP protocolVersion for subsequent requests (`A-043`).
+                            if is_initialize
+                                && let Some(ver) = reply
+                                    .pointer("/result/protocolVersion")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                *proto_clone.lock()? = ver.to_string();
+                            }
+                            write_stdout_json(&stdout_clone, &reply).await?;
+                        } else {
+                            let err = json_rpc_error(
+                                req_id,
+                                -32603,
+                                "Invalid JSON-RPC response from gateway /mcp",
+                            );
+                            write_stdout_json(&stdout_clone, &err).await?;
+                        }
                     }
                 }
                 Err(e) => {
+                    drop(active_cleanup);
                     if has_id {
                         let err = json_rpc_error(req_id, -32603, e.to_string());
                         write_stdout_json(&stdout_clone, &err).await?;
