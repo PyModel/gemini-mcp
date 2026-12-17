@@ -34,10 +34,15 @@
   overflow-wrap: anywhere;
 }
 .endpoint-strip-aside { width: 100%; justify-content: space-between; gap: .75rem; padding-top: .25rem; }
+/* The key stays on one line: a masked key ellipsizes and a revealed key scrolls, so the
+   column never squeezes it to a few characters per line. The reveal button keeps its label
+   on one line and wraps below the key as a whole. */
 .key-secret-cell { gap: .5rem; }
+.key-secret-cell > button { flex-shrink: 0; white-space: nowrap; }
 .key-preview {
   display: inline-block;
-  max-width: 100%;
+  min-width: 0;
+  max-width: 18rem;
   padding: .5rem .75rem;
   border-radius: .625rem;
   background: var(--inset);
@@ -45,13 +50,18 @@
   color: var(--muted);
   font-size: .8125rem;
   line-height: 1.5;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow-wrap: normal;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .key-preview.is-revealed {
   background: var(--code-bg);
   border-color: var(--code-border);
   color: var(--code-text);
   user-select: all;
+  overflow-x: auto;
+  text-overflow: clip;
 }
 .key-actions { justify-content: flex-start; gap: .5rem; flex-wrap: wrap; }
 .key-label-cell { min-width: 9rem; overflow-wrap: anywhere; }
@@ -300,6 +310,7 @@ dialog details > summary { display: list-item; min-height: 44px; padding: .75rem
   td:last-child { white-space: normal; }
   td::before { content: attr(data-label); color: var(--muted); font-size: .8125rem; font-weight: 550; overflow-wrap: anywhere; }
   td > * { min-width: 0; max-width: 100%; justify-self: start; }
+  .key-preview { max-width: 100%; }
   tbody tr td:last-child { border-bottom: 0; }
   tbody tr:last-child td:not(:last-child) { border-bottom: 1px solid var(--border); }
   .table-foot { padding: 1rem; }
