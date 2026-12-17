@@ -57,9 +57,19 @@ pub struct McpTaskRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
     pub duration_ms: u64,
+    /// Credential that started the task (see `ApiGrant::owner`). Kept out of the public JSON.
+    /// Records written before task ownership have none and stay visible to every caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 impl McpTaskRecord {
+    /// Whether `caller` may see this task; a foreign task must look exactly like an unknown ID.
+    #[must_use]
+    pub fn visible_to(&self, caller: &str) -> bool {
+        self.owner.as_deref().is_none_or(|owner| owner == caller)
+    }
+
     #[must_use]
     pub fn to_public_json(&self) -> Value {
         json!({
@@ -144,6 +154,7 @@ impl McpTaskManager {
         &self,
         model: &str,
         thinking_level: u8,
+        owner: &str,
     ) -> Result<(McpTaskRecord, Arc<Notify>), GatewayFault> {
         let mut reg = self.inner.lock()?;
         self.sweep_locked(&mut reg);
@@ -171,6 +182,7 @@ impl McpTaskManager {
             error_code: None,
             error_message: None,
             duration_ms: 0,
+            owner: Some(owner.to_string()),
         };
         let notify = Arc::new(Notify::new());
         persist_task_record(&self.dir, &rec)?;
@@ -252,20 +264,26 @@ impl McpTaskManager {
         }
     }
 
+    /// Returns `caller`'s task and its completion waiter. A task another caller owns fails with
+    /// the same `TASK_NOT_FOUND` as an unknown ID, before any state changes.
     pub fn get_task_and_waiter(
         &self,
         task_id: &str,
+        caller: &str,
     ) -> Result<(McpTaskRecord, Option<Arc<Notify>>), GatewayFault> {
         if !is_valid_task_id(task_id) {
             return Err(GatewayFault::bad_request("INVALID_TASK_ID"));
         }
         let mut reg = self.inner.lock()?;
         if let Some(rec) = reg.records.get(task_id) {
+            if !rec.visible_to(caller) {
+                return Err(task_not_found());
+            }
             let notify = reg.waiters.get(task_id).map(Arc::clone);
             return Ok((rec.clone(), notify));
         }
         // Reload persisted task from disk if created in an earlier gateway run.
-        let mut disk_rec = load_task_record(&self.dir, task_id)?;
+        let mut disk_rec = load_owned_task_record(&self.dir, task_id, caller)?;
         if disk_rec.status == TaskStatus::Running {
             let ts = now_iso();
             disk_rec.status = TaskStatus::Interrupted;
@@ -282,10 +300,11 @@ impl McpTaskManager {
     pub async fn wait_for_task(
         &self,
         task_id: &str,
+        caller: &str,
         wait_seconds: u64,
     ) -> Result<McpTaskRecord, GatewayFault> {
         let clamped = wait_seconds.min(MAX_WAIT_SECONDS);
-        let (rec, notify) = self.get_task_and_waiter(task_id)?;
+        let (rec, notify) = self.get_task_and_waiter(task_id, caller)?;
         if clamped == 0 || rec.status != TaskStatus::Running {
             return Ok(rec);
         }
@@ -293,23 +312,29 @@ impl McpTaskManager {
             let waiter = n.notified();
             tokio::pin!(waiter);
             waiter.as_mut().enable();
-            let (latest, _) = self.get_task_and_waiter(task_id)?;
+            let (latest, _) = self.get_task_and_waiter(task_id, caller)?;
             if latest.status != TaskStatus::Running {
                 return Ok(latest);
             }
             let _ = tokio::time::timeout(Duration::from_secs(clamped), waiter).await;
         }
-        Ok(self.get_task_and_waiter(task_id)?.0)
+        Ok(self.get_task_and_waiter(task_id, caller)?.0)
     }
 
-    pub fn cancel_task(&self, task_id: &str) -> Result<McpTaskRecord, GatewayFault> {
+    /// Cancels `caller`'s task. A task another caller owns fails like an unknown ID and is
+    /// neither aborted nor changed.
+    pub fn cancel_task(&self, task_id: &str, caller: &str) -> Result<McpTaskRecord, GatewayFault> {
         if !is_valid_task_id(task_id) {
             return Err(GatewayFault::bad_request("INVALID_TASK_ID"));
         }
         let mut reg = self.inner.lock()?;
-        if !reg.records.contains_key(task_id) {
-            let disk_rec = load_task_record(&self.dir, task_id)?;
-            reg.records.insert(task_id.to_string(), disk_rec);
+        match reg.records.get(task_id) {
+            Some(rec) if !rec.visible_to(caller) => return Err(task_not_found()),
+            Some(_) => {}
+            None => {
+                let disk_rec = load_owned_task_record(&self.dir, task_id, caller)?;
+                reg.records.insert(task_id.to_string(), disk_rec);
+            }
         }
         if let Some(abort) = reg.aborts.remove(task_id) {
             abort.abort();
@@ -317,10 +342,7 @@ impl McpTaskManager {
         if let Some(waiter) = reg.waiters.remove(task_id) {
             waiter.notify_waiters();
         }
-        let rec = reg
-            .records
-            .get_mut(task_id)
-            .ok_or_else(|| GatewayFault::new("TASK_NOT_FOUND", 404))?;
+        let rec = reg.records.get_mut(task_id).ok_or_else(task_not_found)?;
         if rec.status == TaskStatus::Running {
             let ts = now_iso();
             rec.status = TaskStatus::Cancelled;
@@ -467,12 +489,30 @@ fn persist_task_record(dir: &Path, rec: &McpTaskRecord) -> Result<(), GatewayFau
     })
 }
 
+fn task_not_found() -> GatewayFault {
+    GatewayFault::new("TASK_NOT_FOUND", 404)
+}
+
+/// [`load_task_record`] limited to records `caller` may see.
+fn load_owned_task_record(
+    dir: &Path,
+    task_id: &str,
+    caller: &str,
+) -> Result<McpTaskRecord, GatewayFault> {
+    let rec = load_task_record(dir, task_id)?;
+    if rec.visible_to(caller) {
+        Ok(rec)
+    } else {
+        Err(task_not_found())
+    }
+}
+
 fn load_task_record(dir: &Path, task_id: &str) -> Result<McpTaskRecord, GatewayFault> {
     let clean_dir = check_no_symlink_ancestors(dir, "UNSAFE_STATE_PATH")?;
     let path = clean_dir.join(format!("{task_id}.json"));
     let meta = fs::symlink_metadata(&path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
-            GatewayFault::new("TASK_NOT_FOUND", 404)
+            task_not_found()
         } else {
             GatewayFault::new("UNSAFE_STATE_PATH", 503)
         }

@@ -144,6 +144,7 @@ impl KeyState {
 /// Model and account restrictions an admitted key carries into its request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyGrant {
+    pub key_id: String,
     pub allowed_models: Option<Vec<String>>,
     pub bound_account_ids: Option<BTreeSet<String>>,
 }
@@ -272,6 +273,7 @@ impl ApiKeyRecord {
 
     fn grant(&self) -> KeyGrant {
         KeyGrant {
+            key_id: self.id.clone(),
             allowed_models: self.allowed_models.clone(),
             bound_account_ids: self
                 .bound_account_ids

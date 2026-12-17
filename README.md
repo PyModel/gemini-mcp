@@ -539,6 +539,8 @@ Each `gsk_` key can carry optional limits. Set them in **API keys → Create key
 
 Counts are written to `state.json` every 5 seconds and at shutdown. Scoped `gskt1.*` tokens carry no key limits.
 
+MCP async tasks (`gemini_task_start`) belong to the key or scoped token that started them. `gemini_task_status` and `gemini_task_cancel` from any other credential get `TASK_NOT_FOUND`, the same as an unknown task ID. Tasks stored before this change stay visible to every caller.
+
 ---
 
 ## CLI Reference

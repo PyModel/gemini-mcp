@@ -2,15 +2,20 @@
 
 //! Per-key model allowlists and bound accounts: disallowed models fail with `MODEL_NOT_ALLOWED`
 //! before any upstream call on every protocol, model lists hide models the key may not use, and
-//! bound keys route only to their accounts.
+//! bound keys route only to their accounts. MCP async tasks answer only the key that started
+//! them.
 
 mod key_support;
 mod support;
 
+use std::sync::Arc;
+
 use axum::http::StatusCode;
-use key_support::{chat, harness, harness_in, two_accounts};
+use gemini_gateway::gateway::state::now_ms;
+use key_support::{Harness, chat, harness, harness_in, two_accounts};
 use serde_json::{Value, json};
 use support::TempDir;
+use tokio::sync::Barrier;
 
 fn bearer(secret: &str) -> String {
     format!("Bearer {secret}")
@@ -398,6 +403,112 @@ async fn bound_keys_without_a_usable_account_get_the_pool_fault_and_unknown_ids_
         assert_eq!(
             reply["error"]["param"], "boundAccountIds",
             "{path}: {reply}"
+        );
+    }
+}
+
+/// Runs one MCP task tool with `secret` and returns the JSON-RPC reply.
+async fn task_tool(h: &Harness, secret: &str, tool: &str, arguments: &Value) -> Value {
+    let auth = bearer(secret);
+    let (status, reply) = h
+        .call(
+            "POST",
+            "/mcp",
+            ("Authorization", auth.as_str()),
+            Some(&mcp_call(tool, arguments)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{tool}: {reply}");
+    reply
+}
+
+/// The task record a successful task tool reply carries as text.
+fn task_record(reply: &Value) -> Value {
+    assert!(reply["result"]["isError"].is_null(), "{reply}");
+    serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+fn seed_task(tmp: &TempDir, task_id: &str, status: &str, owner: Option<&str>) {
+    let dir = tmp.path().join("state/mcp_tasks");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rec = json!({
+        "taskId": task_id, "status": status, "model": "gemini-neon", "thinkingLevel": 2,
+        "createdAt": "2026-12-16T00:00:00.000Z", "createdAtMs": now_ms(),
+        "updatedAt": "2026-12-16T00:00:00.000Z", "durationMs": 0
+    });
+    if let Some(owner) = owner {
+        rec["owner"] = json!(owner);
+    }
+    std::fs::write(dir.join(format!("{task_id}.json")), rec.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn mcp_tasks_answer_only_the_key_that_started_them() {
+    let hold = Arc::new(Barrier::new(2));
+    let h = harness("scope-tasks", two_accounts(), Some(hold)).await;
+    let (a_id, a) = h.issue_key(&json!({ "label": "owner" })).await;
+    let (_, b) = h.issue_key(&json!({ "label": "other" })).await;
+    let start = json!({ "prompt": "hi" });
+    let started = task_record(&task_tool(&h, &a, "gemini_task_start", &start).await);
+    assert_eq!(started["status"], "running", "{started}");
+    assert!(
+        started.get("owner").is_none(),
+        "owner stays private: {started}"
+    );
+    let task_id = started["taskId"].as_str().unwrap().to_string();
+    let unknown = "task_0123456789ab";
+
+    for (tool, wait) in [
+        ("gemini_task_status", Some(2)),
+        ("gemini_task_cancel", None),
+    ] {
+        let args = |id: &str| match wait {
+            Some(secs) => json!({ "task_id": id, "wait_seconds": secs }),
+            None => json!({ "task_id": id }),
+        };
+        let foreign = task_tool(&h, &b, tool, &args(&task_id)).await;
+        let missing = task_tool(&h, &b, tool, &args(unknown)).await;
+        assert_eq!(missing["result"]["isError"], true, "{tool}: {missing}");
+        assert_eq!(foreign, missing, "{tool}: a foreign task looks unknown");
+    }
+    let own_args = json!({ "task_id": task_id });
+    let own = task_record(&task_tool(&h, &a, "gemini_task_status", &own_args).await);
+    assert_eq!(
+        own["status"], "running",
+        "B's cancel left A's task running: {own}"
+    );
+    let cancelled = task_record(&task_tool(&h, &a, "gemini_task_cancel", &own_args).await);
+    assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
+
+    let owned = "task_ownedbya0001";
+    let legacy = "task_legacy000001";
+    seed_task(&h.tmp, owned, "running", Some(&format!("key:{a_id}")));
+    seed_task(&h.tmp, legacy, "completed", None);
+    let Harness { gw, tmp, .. } = h;
+    gw.shutdown();
+    drop(gw);
+    let h = harness_in(tmp, two_accounts(), None).await;
+    let owned_args = json!({ "task_id": owned });
+    let unknown_args = json!({ "task_id": unknown });
+    for tool in ["gemini_task_status", "gemini_task_cancel"] {
+        let foreign = task_tool(&h, &b, tool, &owned_args).await;
+        let missing = task_tool(&h, &b, tool, &unknown_args).await;
+        assert_eq!(foreign, missing, "{tool} after restart");
+    }
+    let path = h.tmp.path().join(format!("state/mcp_tasks/{owned}.json"));
+    let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(
+        on_disk["status"], "running",
+        "a foreign read leaves the record alone"
+    );
+    let reloaded = task_record(&task_tool(&h, &a, "gemini_task_status", &owned_args).await);
+    assert_eq!(reloaded["status"], "interrupted", "{reloaded}");
+    let legacy_args = json!({ "task_id": legacy });
+    for secret in [&a, &b] {
+        let rec = task_record(&task_tool(&h, secret, "gemini_task_status", &legacy_args).await);
+        assert_eq!(
+            rec["status"], "completed",
+            "an ownerless task stays shared: {rec}"
         );
     }
 }

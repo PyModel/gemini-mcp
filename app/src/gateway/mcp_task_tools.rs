@@ -175,10 +175,11 @@ impl crate::gateway::http::GatewayApp {
                     return McpToolOutcome::Refused(e);
                 }
 
-                let (rec, notify) = match self
-                    .mcp_tasks
-                    .reserve_task(norm.model.id, norm.thinking_level)
-                {
+                let (rec, notify) = match self.mcp_tasks.reserve_task(
+                    norm.model.id,
+                    norm.thinking_level,
+                    grant.owner(),
+                ) {
                     Ok(v) => v,
                     Err(e) if e.http_status() == 500 && e.code == "INTERNAL_ERROR" => {
                         return McpToolOutcome::InternalFault(e);
@@ -322,7 +323,11 @@ impl crate::gateway::http::GatewayApp {
                 });
 
                 self.mcp_tasks.attach_abort(&task_id, handle.abort_handle());
-                let final_rec = match self.mcp_tasks.wait_for_task(&task_id, wait_secs).await {
+                let final_rec = match self
+                    .mcp_tasks
+                    .wait_for_task(&task_id, grant.owner(), wait_secs)
+                    .await
+                {
                     Ok(r) => r,
                     Err(e) => return McpToolOutcome::ExecutionError(e),
                 };
@@ -346,7 +351,11 @@ impl crate::gateway::http::GatewayApp {
                     Ok(v) => v,
                     Err(e) => return e,
                 };
-                match self.mcp_tasks.wait_for_task(task_id, wait_secs).await {
+                match self
+                    .mcp_tasks
+                    .wait_for_task(task_id, grant.owner(), wait_secs)
+                    .await
+                {
                     Ok(rec) => {
                         let text = serde_json::to_string_pretty(&rec.to_public_json())
                             .unwrap_or_else(|_| "{}".into());
@@ -370,7 +379,7 @@ impl crate::gateway::http::GatewayApp {
                         );
                     }
                 };
-                match self.mcp_tasks.cancel_task(task_id) {
+                match self.mcp_tasks.cancel_task(task_id, grant.owner()) {
                     Ok(rec) => {
                         let text = serde_json::to_string_pretty(&rec.to_public_json())
                             .unwrap_or_else(|_| "{}".into());

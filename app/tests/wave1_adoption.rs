@@ -882,7 +882,7 @@ async fn g02_streaming_early_drift_and_midstream_prose_splice_plus_g03_restart_a
 
     // 3. G-03: verify 0600/0700 Unix perms + restart recovery (`running` -> `interrupted`)
     let mgr1 = gemini_gateway::gateway::mcp_tasks::McpTaskManager::new(&tmp.path().join("state"));
-    let (rec, _notify) = mgr1.reserve_task("gemini-neon", 2).unwrap();
+    let (rec, _notify) = mgr1.reserve_task("gemini-neon", 2, "admin").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -905,7 +905,7 @@ async fn g02_streaming_early_drift_and_midstream_prose_splice_plus_g03_restart_a
     }
     // Simulate cold gateway restart: a new McpTaskManager loads the orphaned running task as interrupted
     let mgr2 = gemini_gateway::gateway::mcp_tasks::McpTaskManager::new(&tmp.path().join("state"));
-    let (reloaded, _) = mgr2.get_task_and_waiter(&rec.task_id).unwrap();
+    let (reloaded, _) = mgr2.get_task_and_waiter(&rec.task_id, "admin").unwrap();
     assert_eq!(
         reloaded.status,
         gemini_gateway::gateway::mcp_tasks::TaskStatus::Interrupted

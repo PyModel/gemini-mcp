@@ -20,21 +20,32 @@ use crate::openai::models::{MODEL_SPECS, ModelSpec};
 /// window plus one save. Graceful shutdown flushes before it releases the state lock.
 const KEY_USAGE_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Owner of everything the admin session starts; no API credential can present it.
+const ADMIN_OWNER: &str = "admin";
+
 /// What one authenticated business request may do: its scope and, for a `gsk_` key, the key's
 /// model allowlist and bound accounts.
 #[derive(Debug, Clone)]
 pub(crate) struct ApiGrant {
     scope: TokenScope,
     key: Option<KeyGrant>,
+    owner: String,
 }
 
 impl ApiGrant {
     /// Full access with no key limits, for admin-initiated turns.
-    pub(crate) const fn unrestricted() -> Self {
+    pub(crate) fn unrestricted() -> Self {
         Self {
             scope: TokenScope::Full,
             key: None,
+            owner: ADMIN_OWNER.to_string(),
         }
+    }
+
+    /// Stable identity of the credential: `key:<id>` for a `gsk_` key, `token:<jti>` for a
+    /// scoped token and `admin` for the admin session. MCP tasks answer only their owner.
+    pub(crate) fn owner(&self) -> &str {
+        &self.owner
     }
 
     pub(crate) const fn allows_write(&self) -> bool {
@@ -97,6 +108,7 @@ impl GatewayApp {
                     return Ok(ApiGrant {
                         scope: claims.scope,
                         key: None,
+                        owner: format!("token:{}", claims.jti),
                     });
                 }
                 Err(fault) => {
@@ -113,6 +125,7 @@ impl GatewayApp {
                 self.shield.record_auth_success(peer_ip);
                 Ok(ApiGrant {
                     scope: TokenScope::Full,
+                    owner: format!("key:{}", key.key_id),
                     key: Some(key),
                 })
             }
