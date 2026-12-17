@@ -1,0 +1,388 @@
+//! MCP `gemini_task_start`, `gemini_task_status` and `gemini_task_cancel` tool execution over the
+//! persisted [`McpTaskManager`](crate::gateway::mcp_tasks::McpTaskManager) (`G-03`).
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use crate::gateway::error::GatewayFault;
+use crate::gateway::mcp_tasks::{MAX_WAIT_SECONDS, is_valid_task_id};
+use crate::gateway::telemetry::now_iso;
+
+impl crate::gateway::http::GatewayApp {
+    pub(crate) async fn execute_mcp_task_tool(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        max_prompt_bytes: usize,
+        thinking: crate::openai::thinking::ThinkingPolicy,
+        grant: &crate::gateway::api_auth::ApiGrant,
+    ) -> crate::gateway::mcp::McpToolOutcome {
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+
+        use crate::gateway::mcp::McpToolOutcome;
+        use crate::gateway::provider::execute_chat_turn;
+        use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample};
+        use crate::openai::contract::normalize_chat_request_with_policy;
+        use crate::openai::models::reasoning_effort_level;
+        use crate::openai::thinking::model_carries_thinking_control;
+
+        let Some(ao) = args.as_object() else {
+            return McpToolOutcome::InvalidParams(
+                "Invalid params: `arguments` must be an object".into(),
+            );
+        };
+        let check_keys = |allowed: &[&str]| -> Result<(), McpToolOutcome> {
+            if ao.keys().any(|k| !allowed.contains(&k.as_str())) {
+                return Err(McpToolOutcome::InvalidParams(
+                    "Invalid params: unexpected tool argument".into(),
+                ));
+            }
+            Ok(())
+        };
+        let opt_str = |key: &str| -> Result<Option<&str>, McpToolOutcome> {
+            match ao.get(key) {
+                None => Ok(None),
+                Some(Value::String(s)) => Ok(Some(s.as_str())),
+                Some(_) => Err(McpToolOutcome::InvalidParams(format!(
+                    "Invalid params: `{key}` must be a string"
+                ))),
+            }
+        };
+        let opt_wait = || -> Result<u64, McpToolOutcome> {
+            match ao.get("wait_seconds") {
+                None => Ok(0),
+                Some(Value::Number(n)) => {
+                    n.as_u64()
+                        .filter(|&v| v <= MAX_WAIT_SECONDS)
+                        .ok_or_else(|| {
+                            McpToolOutcome::InvalidParams(
+                                "Invalid params: `wait_seconds` must be 0..=25".into(),
+                            )
+                        })
+                }
+                Some(_) => Err(McpToolOutcome::InvalidParams(
+                    "Invalid params: `wait_seconds` must be an integer 0..=25".into(),
+                )),
+            }
+        };
+
+        match tool_name {
+            "gemini_task_start" => {
+                if let Err(e) = check_keys(&[
+                    "prompt",
+                    "system",
+                    "model",
+                    "thinking_level",
+                    "native_search",
+                    "wait_seconds",
+                ]) {
+                    return e;
+                }
+                let prompt = match opt_str("prompt") {
+                    Ok(Some(s)) if !s.trim().is_empty() => s.trim(),
+                    Ok(_) => {
+                        return McpToolOutcome::InvalidParams(
+                            "Invalid params: `prompt` must be a non-empty string".into(),
+                        );
+                    }
+                    Err(e) => return e,
+                };
+                let system = match opt_str("system") {
+                    Ok(v) => v.filter(|s| !s.trim().is_empty()),
+                    Err(e) => return e,
+                };
+                if max_prompt_bytes > 0
+                    && prompt.len().saturating_add(system.map_or(0, str::len)) > max_prompt_bytes
+                {
+                    return McpToolOutcome::ExecutionError(GatewayFault::new(
+                        "PROMPT_TOO_LARGE",
+                        413,
+                    ));
+                }
+                let model = match opt_str("model") {
+                    Ok(v) => v.unwrap_or("gemini-neon"),
+                    Err(e) => return e,
+                };
+                let thinking_level = match ao.get("thinking_level") {
+                    None if model_carries_thinking_control(model) => 2u8,
+                    None => thinking.uncontrolled_level(2),
+                    Some(Value::Number(n)) => match n
+                        .as_u64()
+                        .and_then(|v| u8::try_from(v).ok())
+                        .filter(|&v| v <= 2)
+                    {
+                        Some(v) => v,
+                        None => {
+                            return McpToolOutcome::InvalidParams(
+                                "Invalid params: `thinking_level` must be 0..=2".into(),
+                            );
+                        }
+                    },
+                    Some(Value::String(s)) => match s.as_str() {
+                        "off" => 0,
+                        other => match reasoning_effort_level(other) {
+                            Some(v) => v,
+                            None => {
+                                return McpToolOutcome::InvalidParams(
+                                    "Invalid params: unsupported `thinking_level`".into(),
+                                );
+                            }
+                        },
+                    },
+                    Some(_) => {
+                        return McpToolOutcome::InvalidParams(
+                            "Invalid params: invalid `thinking_level`".into(),
+                        );
+                    }
+                };
+                let native_search = match ao.get("native_search") {
+                    None => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => {
+                        return McpToolOutcome::InvalidParams(
+                            "Invalid params: `native_search` must be a boolean".into(),
+                        );
+                    }
+                };
+                let wait_secs = match opt_wait() {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+
+                let mut msgs = Vec::new();
+                if let Some(sys) = system {
+                    msgs.push(json!({ "role": "system", "content": sys }));
+                }
+                msgs.push(json!({ "role": "user", "content": prompt }));
+                let chat_body = json!({
+                    "model": model,
+                    "thinking_level": thinking_level,
+                    "native_search": native_search,
+                    "messages": msgs
+                });
+                let norm = match normalize_chat_request_with_policy(&chat_body, thinking) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        return McpToolOutcome::InvalidParams(format!(
+                            "Invalid params: {}",
+                            e.code
+                        ));
+                    }
+                };
+                if let Err(e) = grant.check_model(norm.model.id) {
+                    return McpToolOutcome::Refused(e);
+                }
+
+                let (rec, notify) = match self
+                    .mcp_tasks
+                    .reserve_task(norm.model.id, norm.thinking_level)
+                {
+                    Ok(v) => v,
+                    Err(e) if e.http_status() == 500 && e.code == "INTERNAL_ERROR" => {
+                        return McpToolOutcome::InternalFault(e);
+                    }
+                    Err(e) => return McpToolOutcome::ExecutionError(e),
+                };
+
+                let task_id = rec.task_id.clone();
+                let tasks_arc = Arc::clone(&self.mcp_tasks);
+                let store_arc = Arc::clone(&self.store);
+                let accounts_arc = Arc::clone(&self.accounts);
+                let telemetry_arc = Arc::clone(&self.telemetry);
+                let total_errors = Arc::clone(&self.metrics.total_errors);
+                let metrics_active = Arc::clone(&self.metrics.active);
+                let metrics_notify = Arc::clone(&self.metrics.slot_freed);
+                let pool = grant.pool(&self.pool);
+                let endpoints = self.endpoints.clone();
+                let env = self.env.clone();
+                let task_id_bg = task_id.clone();
+                let notify_bg = Arc::clone(&notify);
+
+                let handle = tokio::spawn(async move {
+                    let started = Instant::now();
+                    // Acquire shared admission slot inside background task under configured settings.
+                    let settings = match store_arc.lock() {
+                        Ok(s) => s.settings(),
+                        Err(err) => {
+                            let f = GatewayFault::from(err);
+                            tasks_arc.fail_task(&task_id_bg, &f.code, &f.to_string(), 0);
+                            return;
+                        }
+                    };
+                    let max_c = settings.max_concurrent.max(1);
+                    let taken = loop {
+                        let cur = metrics_active.load(Ordering::Acquire);
+                        if cur >= max_c {
+                            break false;
+                        }
+                        if metrics_active
+                            .compare_exchange_weak(
+                                cur,
+                                cur + 1,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            break true;
+                        }
+                    };
+                    if !taken {
+                        tasks_arc.fail_task(
+                            &task_id_bg,
+                            "MAX_CONCURRENT_REQUESTS",
+                            "MAX_CONCURRENT_REQUESTS",
+                            0,
+                        );
+                        return;
+                    }
+                    let _slot = crate::gateway::streaming::OwnedActiveGuard::new(
+                        metrics_active,
+                        metrics_notify,
+                    );
+                    let _model_flight =
+                        ModelInFlightGuard::enter(Arc::clone(&telemetry_arc), norm.model.id, None);
+                    match execute_chat_turn(
+                        &store_arc,
+                        &accounts_arc,
+                        Some(&telemetry_arc),
+                        &pool,
+                        &endpoints,
+                        &env,
+                        &chat_body,
+                        &norm,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(out) => {
+                            let ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            if let Ok(mut telem) = telemetry_arc.lock() {
+                                for (from_id, to_id, reason) in &out.failover_events {
+                                    telem.record_failover(from_id, to_id, reason, &out.request_id);
+                                }
+                                telem.record_request_with_metrics(
+                                    RequestSample {
+                                        id: out.request_id,
+                                        at: now_iso(),
+                                        path: "/mcp".into(),
+                                        model: norm.model.id.into(),
+                                        account_id: Some(out.account_id.clone()),
+                                        status: 200,
+                                        duration_ms: ms,
+                                        error_code: None,
+                                    },
+                                    out.turn.output_bytes(),
+                                    u64::try_from(out.attempts.saturating_sub(1))
+                                        .unwrap_or(u64::MAX),
+                                );
+                            }
+                            tasks_arc.complete_task(
+                                &task_id_bg,
+                                Some(out.account_id),
+                                out.turn.content,
+                                ms,
+                            );
+                        }
+                        Err(e) => {
+                            total_errors.fetch_add(1, Ordering::Relaxed);
+                            let ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            if let Ok(mut telem) = telemetry_arc.lock() {
+                                for (from_id, to_id, reason) in &e.failover_events {
+                                    telem.record_failover(from_id, to_id, reason, &e.request_id);
+                                }
+                                telem.record_request_with_metrics(
+                                    RequestSample {
+                                        id: e.request_id,
+                                        at: now_iso(),
+                                        path: "/mcp".into(),
+                                        model: norm.model.id.into(),
+                                        account_id: None,
+                                        status: e.fault.http_status(),
+                                        duration_ms: ms,
+                                        error_code: Some(e.fault.code.clone()),
+                                    },
+                                    0,
+                                    u64::try_from(e.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
+                                );
+                            }
+                            tasks_arc.fail_task(
+                                &task_id_bg,
+                                &e.fault.code,
+                                &e.fault.to_string(),
+                                ms,
+                            );
+                        }
+                    }
+                    notify_bg.notify_waiters();
+                });
+
+                self.mcp_tasks.attach_abort(&task_id, handle.abort_handle());
+                let final_rec = match self.mcp_tasks.wait_for_task(&task_id, wait_secs).await {
+                    Ok(r) => r,
+                    Err(e) => return McpToolOutcome::ExecutionError(e),
+                };
+                let text = serde_json::to_string_pretty(&final_rec.to_public_json())
+                    .unwrap_or_else(|_| "{}".into());
+                McpToolOutcome::Ok(json!({ "content": [{ "type": "text", "text": text }] }))
+            }
+            "gemini_task_status" => {
+                if let Err(e) = check_keys(&["task_id", "wait_seconds"]) {
+                    return e;
+                }
+                let task_id = match opt_str("task_id") {
+                    Ok(Some(s)) if is_valid_task_id(s) => s,
+                    _ => {
+                        return McpToolOutcome::InvalidParams(
+                            "Invalid params: valid `task_id` is required".into(),
+                        );
+                    }
+                };
+                let wait_secs = match opt_wait() {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                match self.mcp_tasks.wait_for_task(task_id, wait_secs).await {
+                    Ok(rec) => {
+                        let text = serde_json::to_string_pretty(&rec.to_public_json())
+                            .unwrap_or_else(|_| "{}".into());
+                        McpToolOutcome::Ok(json!({ "content": [{ "type": "text", "text": text }] }))
+                    }
+                    Err(e) if e.http_status() == 500 && e.code == "INTERNAL_ERROR" => {
+                        McpToolOutcome::InternalFault(e)
+                    }
+                    Err(e) => McpToolOutcome::ExecutionError(e),
+                }
+            }
+            "gemini_task_cancel" => {
+                if let Err(e) = check_keys(&["task_id"]) {
+                    return e;
+                }
+                let task_id = match opt_str("task_id") {
+                    Ok(Some(s)) if is_valid_task_id(s) => s,
+                    _ => {
+                        return McpToolOutcome::InvalidParams(
+                            "Invalid params: valid `task_id` is required".into(),
+                        );
+                    }
+                };
+                match self.mcp_tasks.cancel_task(task_id) {
+                    Ok(rec) => {
+                        let text = serde_json::to_string_pretty(&rec.to_public_json())
+                            .unwrap_or_else(|_| "{}".into());
+                        McpToolOutcome::Ok(json!({ "content": [{ "type": "text", "text": text }] }))
+                    }
+                    Err(e) if e.http_status() == 500 && e.code == "INTERNAL_ERROR" => {
+                        McpToolOutcome::InternalFault(e)
+                    }
+                    Err(e) => McpToolOutcome::ExecutionError(e),
+                }
+            }
+            _ => McpToolOutcome::ExecutionError(GatewayFault::bad_request("UNKNOWN_TOOL")),
+        }
+    }
+}

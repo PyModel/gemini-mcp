@@ -17,6 +17,7 @@ pub mod image_gen;
 pub mod mcp;
 pub mod mcp_format;
 pub mod mcp_sessions;
+mod mcp_task_tools;
 pub mod mcp_tasks;
 pub mod mcp_tools;
 pub mod media_turn;
