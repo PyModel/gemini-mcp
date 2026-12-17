@@ -3,6 +3,7 @@ pub const ADMIN_JS_FILES: &[&str] = &[
     "select.js",
     "overview-accounts.js",
     "operations.js",
+    "keys.js",
     "demo-boot.js",
 ];
 
@@ -23,6 +24,7 @@ const ADMIN_APP_JS: &[u8] = concat!(
     include_str!("../../../assets/admin/select.js"),
     include_str!("../../../assets/admin/overview-accounts.js"),
     include_str!("../../../assets/admin/operations.js"),
+    include_str!("../../../assets/admin/keys.js"),
     include_str!("../../../assets/admin/demo-boot.js"),
 )
 .as_bytes();

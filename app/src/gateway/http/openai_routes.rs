@@ -1,0 +1,266 @@
+//! `OpenAI`-compatible `/v1/*` routes: Chat Completions, Responses, model catalog and the
+//! native media generation endpoints.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use axum::body::Body;
+use axum::http::{HeaderMap, Method};
+use axum::response::Response;
+use serde_json::Value;
+
+use super::{GatewayApp, json_response, model_routes, read_json_object};
+use crate::gateway::error::GatewayFault;
+use crate::gateway::provider::execute_chat_turn;
+use crate::gateway::streaming::start_streaming_chat_or_responses;
+use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample, now_iso};
+use crate::openai::contract::{
+    normalize_chat_request_with_policy, normalize_responses_request_with_policy,
+};
+use crate::openai::response::{build_chat_completion_json, build_responses_json};
+
+impl GatewayApp {
+    fn record_turn_error_response(
+        &self,
+        telemetry_path: &str,
+        model_id: &str,
+        forced_account_id: Option<&str>,
+        started: Instant,
+        err: &crate::gateway::provider::TurnExecutionError,
+    ) -> Result<Response, GatewayFault> {
+        self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        {
+            let mut telem = self.telemetry.lock()?;
+            for (from_id, to_id, reason) in &err.failover_events {
+                telem.record_failover(from_id, to_id, reason, &err.request_id);
+            }
+            telem.record_request_with_metrics(
+                RequestSample {
+                    id: err.request_id.clone(),
+                    at: now_iso(),
+                    path: telemetry_path.into(),
+                    model: model_id.into(),
+                    account_id: forced_account_id.map(str::to_string),
+                    status: err.fault.http_status(),
+                    duration_ms: elapsed_ms,
+                    error_code: Some(err.fault.code.clone()),
+                },
+                0,
+                u64::try_from(err.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
+            );
+        }
+        let fc = err.failovers.to_string();
+        let att = err.attempts.to_string();
+        let status = err.fault.http_status();
+        let mut hdrs = vec![
+            ("X-Request-Id", err.request_id.as_str()),
+            ("X-Gemini-Failover-Count", fc.as_str()),
+            ("X-Gemini-Provider-Attempts", att.as_str()),
+        ];
+        if status == 413 || err.fault.is_generation_committed() {
+            hdrs.push(("X-Should-Retry", "false"));
+        } else if err.fault.code == "SERVER_SHUTDOWN" {
+            hdrs.push(("Retry-After", "2"));
+        }
+        Ok(json_response(status, &err.fault.to_error_payload(), &hdrs))
+    }
+
+    pub(in crate::gateway) async fn render_chat_or_responses(
+        &self,
+        route: &str,
+        telemetry_path: &str,
+        raw_body: &Value,
+        forced_account_id: Option<&str>,
+    ) -> Result<Response, GatewayFault> {
+        let settings = self.store.lock()?.settings();
+        if raw_body.get("native_youtube") == Some(&Value::Bool(true))
+            && !settings.native_youtube_enabled
+        {
+            return Err(GatewayFault::new("NATIVE_YOUTUBE_DISABLED", 403));
+        }
+        let policy = settings.thinking_policy();
+        let normalized = if route == "responses" {
+            normalize_responses_request_with_policy(raw_body, policy)?
+        } else {
+            normalize_chat_request_with_policy(raw_body, policy)?
+        };
+        if normalized.native_youtube && !settings.native_youtube_enabled {
+            return Err(GatewayFault::new("NATIVE_YOUTUBE_DISABLED", 403));
+        }
+        if normalized.has_remote_image && !settings.allow_remote_images {
+            return Err(GatewayFault::new("REMOTE_IMAGES_DISABLED", 403));
+        }
+        let max_images = if settings.max_request_images == 0 {
+            256
+        } else {
+            usize::try_from(settings.max_request_images).unwrap_or(256)
+        };
+        if normalized.total_media_count > max_images {
+            return Err(GatewayFault::new("IMAGE_COUNT_EXCEEDED", 413));
+        }
+
+        let slot = self.acquire_concurrency_slot().await?;
+        let started = Instant::now();
+
+        if normalized.stream {
+            return match start_streaming_chat_or_responses(
+                route.to_string(),
+                telemetry_path.to_string(),
+                Arc::clone(&self.store),
+                Arc::clone(&self.accounts),
+                Arc::clone(&self.telemetry),
+                Arc::clone(&self.metrics.total_errors),
+                &self.pool,
+                &self.endpoints,
+                &self.env,
+                raw_body.clone(),
+                normalized,
+                forced_account_id,
+                slot,
+            )
+            .await
+            {
+                Ok(resp) => Ok(resp),
+                Err(err) => {
+                    let model_id = raw_body
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("gemini-neon");
+                    self.record_turn_error_response(
+                        telemetry_path,
+                        model_id,
+                        forced_account_id,
+                        started,
+                        &err,
+                    )
+                }
+            };
+        }
+
+        let _model_flight = ModelInFlightGuard::enter(
+            Arc::clone(&self.telemetry),
+            normalized.model.id,
+            forced_account_id.map(str::to_string),
+        );
+        let outcome = match execute_chat_turn(
+            &self.store,
+            &self.accounts,
+            Some(&self.telemetry),
+            &self.pool,
+            &self.endpoints,
+            &self.env,
+            raw_body,
+            &normalized,
+            forced_account_id,
+        )
+        .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                return self.record_turn_error_response(
+                    telemetry_path,
+                    normalized.model.id,
+                    forced_account_id,
+                    started,
+                    &err,
+                );
+            }
+        };
+
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        {
+            let mut telem = self.telemetry.lock()?;
+            for (from_id, to_id, reason) in &outcome.failover_events {
+                telem.record_failover(from_id, to_id, reason, &outcome.request_id);
+            }
+            telem.record_request_with_metrics(
+                RequestSample {
+                    id: outcome.request_id.clone(),
+                    at: now_iso(),
+                    path: telemetry_path.into(),
+                    model: normalized.model.id.into(),
+                    account_id: Some(outcome.account_id.clone()),
+                    status: 200,
+                    duration_ms: elapsed_ms,
+                    error_code: None,
+                },
+                outcome.turn.output_bytes(),
+                u64::try_from(outcome.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
+            );
+        }
+        drop(slot);
+
+        let tl = outcome.turn.thinking_level.to_string();
+        let mode = normalized.model.mode_category.to_string();
+        let fc = outcome.failovers.to_string();
+        let att = outcome.attempts.to_string();
+        let extra = [
+            ("X-Request-Id", outcome.request_id.as_str()),
+            ("X-Native-Mode", mode.as_str()),
+            ("X-Thinking-Level", tl.as_str()),
+            ("X-Gemini-Failover-Count", fc.as_str()),
+            ("X-Gemini-Provider-Attempts", att.as_str()),
+        ];
+
+        let payload = if route == "responses" {
+            build_responses_json(&outcome.turn)
+        } else {
+            build_chat_completion_json(&outcome.turn)
+        };
+        Ok(json_response(200, &payload, &extra))
+    }
+
+    pub(super) async fn handle_v1_api(
+        &self,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &HeaderMap,
+        body: &mut Option<Body>,
+        peer_ip: Option<IpAddr>,
+    ) -> Result<Response, GatewayFault> {
+        let scope = self.authenticate_bearer_header(headers, peer_ip, path)?;
+        if query.is_some() {
+            return Err(GatewayFault::bad_request("UNSUPPORTED_QUERY_PARAMETER"));
+        }
+        if method == Method::GET
+            && let Some(route) = model_routes::model_route(path)
+        {
+            return Ok(model_routes::openai_models_response(route));
+        }
+        if !scope.allows_write() {
+            return Err(GatewayFault::new("TOKEN_SCOPE_INSUFFICIENT", 403));
+        }
+
+        if method == Method::POST && (path == "/v1/chat/completions" || path == "/v1/responses") {
+            let limit = {
+                let s = self.store.lock()?.settings();
+                usize::try_from(s.max_body_bytes).unwrap_or(usize::MAX)
+            };
+            let parsed = read_json_object(headers, body, limit, false).await?;
+            let route = if path == "/v1/responses" {
+                "responses"
+            } else {
+                "chat"
+            };
+            return self
+                .render_chat_or_responses(route, path, &parsed, None)
+                .await;
+        }
+
+        if method == Method::POST && path == "/v1/images/generations" {
+            return self.handle_image_generations(headers, body).await;
+        }
+        if method == Method::POST && path == "/v1/music/generations" {
+            return self.handle_music_generations(headers, body).await;
+        }
+        if method == Method::POST && path == "/v1/videos/generations" {
+            return self.handle_video_generations(headers, body).await;
+        }
+
+        Err(GatewayFault::new("UNSUPPORTED_ENDPOINT", 404))
+    }
+}

@@ -6,6 +6,7 @@ pub mod accounts_loopback;
 mod admin_api;
 pub mod anthropic;
 mod anthropic_codec;
+mod api_auth;
 pub mod blob_cache;
 pub mod contribution_download;
 pub mod environment;
