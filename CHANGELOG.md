@@ -5,6 +5,22 @@ Releases follow Semantic Versioning (`0.Y.Z` pre-1.0) automated via Release Plea
 
 > **Disclaimer:** Independent open-source software provided "AS IS" without warranty. Use at your own risk.
 
+## [0.3.0](https://github.com/PyModel/gemini-mcp/compare/v0.2.0...v0.3.0) (2026-12-17)
+
+
+### Features
+
+* **admin:** keep sidebar visible with DS4-style icon rail collapse ([89de465](https://github.com/PyModel/gemini-mcp/commit/89de465ab32dce29e5dd1e69d98fe8f66e768828))
+
+
+### Bug Fixes
+
+* **ci:** run MSRV 1.89 tests sequentially to avoid deadline-test contention ([fd57f80](https://github.com/PyModel/gemini-mcp/commit/fd57f80589a915c8a3d58b618b8e9a4b8ae43f9c))
+* **ci:** trigger homebrew-tap via workflow_run and stage formula before diff check ([061c1b2](https://github.com/PyModel/gemini-mcp/commit/061c1b26312c17018605db70231b81d52bc9d5f4))
+* surface Accept Terms on main screen and harden SSE keepalives ([5ecb491](https://github.com/PyModel/gemini-mcp/commit/5ecb49186d126ed1595553622774397c63c7172b))
+* surface Accept Terms, persistent icon-rail sidebar, and SSE keepalives ([5ed8536](https://github.com/PyModel/gemini-mcp/commit/5ed85368fde0f2f597e8514259b7f996202901cd))
+* track real model telemetry and resolve PR review edge cases ([f11f388](https://github.com/PyModel/gemini-mcp/commit/f11f388aeb202acafecac25472592714539b8df9))
+
 ## [0.2.0](https://github.com/PyModel/gemini-mcp/compare/v0.1.0...v0.2.0) (2026-12-16)
 
 
