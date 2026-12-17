@@ -210,7 +210,7 @@ impl crate::gateway::http::GatewayApp {
         {
             return Err(GatewayFault::new("ORIGIN_REJECTED", 403));
         }
-        let scope = self.authenticate_bearer_header(headers, peer_ip, path)?;
+        let grant = self.authenticate_bearer_header(headers, peer_ip, path)?;
         let settings = self.store.lock()?.settings();
         if !settings.mcp_enabled {
             return Err(GatewayFault::new("MCP_DISABLED", 403));
@@ -248,7 +248,7 @@ impl crate::gateway::http::GatewayApp {
 
         // Reuse the canonical POST /mcp JSON-RPC handler without minting a duplicate session (`G-17`).
         let resp = self
-            .execute_mcp_jsonrpc_post(headers, body, scope, McpSessionMint::ReuseExisting)
+            .execute_mcp_jsonrpc_post(headers, body, &grant, McpSessionMint::ReuseExisting)
             .await?;
         let status = resp.status();
         if status == StatusCode::ACCEPTED {

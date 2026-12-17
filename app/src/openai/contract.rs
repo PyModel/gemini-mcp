@@ -7,13 +7,16 @@ use serde_json::{Map, Value};
 use crate::gateway::error::GatewayFault;
 use crate::openai::models::{
     ModelSpec, has_youtube_url_in_user_content, is_native_search_allowed,
-    is_native_youtube_allowed, reasoning_effort_level, resolve_native_model_alias,
+    is_native_youtube_allowed, resolve_native_model_alias,
 };
 use crate::openai::stop_filter::parse_stop_sequences;
 pub use crate::openai::structured_output::{
     StructuredOutputSpec, build_structured_output_instruction, validate_structured_output_text,
 };
 use crate::openai::structured_output::{validate_chat_response_format, validate_responses_text};
+use crate::openai::thinking::{
+    ReasoningOutput, ThinkingPolicy, resolve_openai_thinking, split_think_suffix,
+};
 
 const MAX_MESSAGES: usize = 8192;
 const MAX_IMAGE_GEN_PROMPT_BYTES: usize = 32 * 1024;
@@ -115,7 +118,18 @@ pub struct NormalizedChatRequest {
     pub tool_choice: ToolChoice,
     pub parallel_tool_calls: bool,
     pub requested_reasoning_effort: Option<String>,
+    pub reasoning_output: ReasoningOutput,
     pub stop_sequences: Vec<String>,
+    /// Model name responses echo instead of the native ID: the alias of a mapped request.
+    pub response_model: Option<String>,
+}
+
+impl NormalizedChatRequest {
+    /// Model name to put in responses.
+    #[must_use]
+    pub fn echo_model(&self) -> &str {
+        self.response_model.as_deref().unwrap_or(self.model.id)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -323,14 +337,23 @@ fn canonicalize_responses_tools(tools: &Value) -> Value {
     Value::Array(out)
 }
 
-/// Validates and normalizes a `/v1/chat/completions` JSON object payload.
+/// Validates and normalizes a `/v1/chat/completions` JSON object payload with the default
+/// thinking policy.
 pub fn normalize_chat_request(body: &Value) -> Result<NormalizedChatRequest, GatewayFault> {
+    normalize_chat_request_with_policy(body, ThinkingPolicy::default())
+}
+
+/// Validates and normalizes a `/v1/chat/completions` payload under the operator thinking policy.
+pub fn normalize_chat_request_with_policy(
+    body: &Value,
+    policy: ThinkingPolicy,
+) -> Result<NormalizedChatRequest, GatewayFault> {
     let Some(obj) = body.as_object() else {
         return Err(GatewayFault::bad_request("INVALID_JSON"));
     };
     check_allowed_keys(obj, ALLOWED_CHAT_KEYS, None)?;
     let (model, thinking_level, stream, native_search, native_youtube, requested_reasoning_effort) =
-        validate_common_settings(obj)?;
+        validate_common_settings(obj, policy)?;
 
     if native_search && native_youtube {
         return Err(GatewayFault::bad_request("NATIVE_TOOL_CONFLICT"));
@@ -404,6 +427,7 @@ pub fn normalize_chat_request(body: &Value) -> Result<NormalizedChatRequest, Gat
     }
 
     Ok(NormalizedChatRequest {
+        response_model: None,
         model,
         stream,
         thinking_level,
@@ -417,18 +441,27 @@ pub fn normalize_chat_request(body: &Value) -> Result<NormalizedChatRequest, Gat
         tool_choice,
         parallel_tool_calls,
         requested_reasoning_effort,
+        reasoning_output: policy.reasoning_output(),
         stop_sequences,
     })
 }
 
-/// Validates and normalizes a `/v1/responses` JSON object payload.
+/// Validates and normalizes a `/v1/responses` JSON object payload with the default thinking policy.
 pub fn normalize_responses_request(body: &Value) -> Result<NormalizedChatRequest, GatewayFault> {
+    normalize_responses_request_with_policy(body, ThinkingPolicy::default())
+}
+
+/// Validates and normalizes a `/v1/responses` payload under the operator thinking policy.
+pub fn normalize_responses_request_with_policy(
+    body: &Value,
+    policy: ThinkingPolicy,
+) -> Result<NormalizedChatRequest, GatewayFault> {
     let Some(obj) = body.as_object() else {
         return Err(GatewayFault::bad_request("INVALID_JSON"));
     };
     check_allowed_keys(obj, ALLOWED_RESPONSES_KEYS, None)?;
     let (model, thinking_level, stream, native_search, native_youtube, requested_reasoning_effort) =
-        validate_common_settings(obj)?;
+        validate_common_settings(obj, policy)?;
 
     if native_search && native_youtube {
         return Err(GatewayFault::bad_request("NATIVE_TOOL_CONFLICT"));
@@ -507,6 +540,7 @@ pub fn normalize_responses_request(body: &Value) -> Result<NormalizedChatRequest
     }
 
     Ok(NormalizedChatRequest {
+        response_model: None,
         model,
         stream,
         thinking_level,
@@ -520,6 +554,7 @@ pub fn normalize_responses_request(body: &Value) -> Result<NormalizedChatRequest
         tool_choice,
         parallel_tool_calls,
         requested_reasoning_effort,
+        reasoning_output: policy.reasoning_output(),
         stop_sequences: Vec::new(),
     })
 }
@@ -732,71 +767,19 @@ pub fn normalize_image_generation_request_with_limits(
 #[expect(clippy::type_complexity, reason = "internal normalized settings tuple")]
 fn validate_common_settings(
     obj: &Map<String, Value>,
+    policy: ThinkingPolicy,
 ) -> Result<(ModelSpec, u8, bool, bool, bool, Option<String>), GatewayFault> {
     let raw_model = match obj.get("model") {
         None => "gemini-neon",
         Some(Value::String(s)) => s.as_str(),
         Some(_) => "",
     };
-    let resolved = resolve_native_model_alias(raw_model)
+    let (base_model, suffix) = split_think_suffix(raw_model)?;
+    let resolved = resolve_native_model_alias(base_model)
         .ok_or_else(|| GatewayFault::bad_request("UNSUPPORTED_MODEL").with_param("model"))?;
     let model = resolved.spec;
-
-    let mut controls = Vec::new();
-    let mut requested_effort = None;
-    if let Some(eff) = obj.get("reasoning_effort") {
-        let s = eff
-            .as_str()
-            .ok_or_else(|| GatewayFault::bad_request("INVALID_REASONING_EFFORT"))?;
-        let level = reasoning_effort_level(s)
-            .ok_or_else(|| GatewayFault::bad_request("INVALID_REASONING_EFFORT"))?;
-        controls.push(level);
-        requested_effort = Some(s.to_string());
-    }
-    if let Some(r_val) = obj.get("reasoning")
-        && !r_val.is_null()
-    {
-        let r_obj = r_val
-            .as_object()
-            .ok_or_else(|| GatewayFault::bad_request("INVALID_REASONING_EFFORT"))?;
-        if let Some(eff) = r_obj.get("effort")
-            && !eff.is_null()
-        {
-            let s = eff
-                .as_str()
-                .ok_or_else(|| GatewayFault::bad_request("INVALID_REASONING_EFFORT"))?;
-            let level = reasoning_effort_level(s)
-                .ok_or_else(|| GatewayFault::bad_request("INVALID_REASONING_EFFORT"))?;
-            controls.push(level);
-            if requested_effort.is_none() {
-                requested_effort = Some(s.to_string());
-            }
-        }
-    }
-    if let Some(tl) = obj.get("thinking_level") {
-        let n = tl
-            .as_u64()
-            .and_then(|v| u8::try_from(v).ok())
-            .filter(|&v| v <= 4)
-            .ok_or_else(|| GatewayFault::bad_request("INVALID_THINKING_LEVEL"))?;
-        if n == 3 {
-            return Err(GatewayFault::new("NATIVE_DEEP_THINK_UNSUPPORTED", 422));
-        }
-        controls.push(n);
-    }
-    if let Some((first, rest)) = controls.split_first()
-        && rest.iter().any(|c| c != first)
-    {
-        return Err(GatewayFault::bad_request("CONFLICTING_THINKING_SETTINGS"));
-    }
-    let thinking_level = controls
-        .first()
-        .copied()
-        .or(resolved.default_thinking_level)
-        .unwrap_or(2);
-    if requested_effort.is_none() && controls.is_empty() {
-        requested_effort = resolved.default_effort_label.map(str::to_string);
-    }
+    let thinking = resolve_openai_thinking(obj, &resolved, suffix, policy)?;
+    let (thinking_level, requested_effort) = (thinking.level, thinking.requested_effort);
     let stream = match obj.get("stream") {
         None => false,
         Some(Value::Bool(b)) => *b,

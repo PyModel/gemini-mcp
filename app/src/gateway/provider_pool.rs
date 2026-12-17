@@ -12,6 +12,7 @@ use url::Url;
 use crate::gateway::accounts::AccountManager;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
+use crate::gateway::generic_replies::UPSTREAM_GENERIC_FAILURE;
 use crate::gateway::media_upload::{
     DEFAULT_SCOTTY_UPLOAD_ENDPOINT, ExtractedMediaItem, ResolvedAttachments,
     is_stale_blob_rejection, resolve_native_image_attachments,
@@ -172,6 +173,35 @@ pub(crate) async fn open_h2_with_token_retry(
     timeout: Duration,
     env: &EnvSnapshot,
 ) -> Result<H2Stream, GatewayFault> {
+    open_h2_with_token_retry_bytes(
+        accounts_mu,
+        profile,
+        candidate,
+        token_endpoint,
+        rpc_url,
+        Bytes::copy_from_slice(wire_bytes),
+        timeout,
+        env,
+    )
+    .await
+}
+
+/// Zero-copy [`Bytes`] variant of [`open_h2_with_token_retry`] so multi-MiB prompts share
+/// one reference-counted buffer across retries and account failover.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal H2 stream + 401 retry helper"
+)]
+pub(crate) async fn open_h2_with_token_retry_bytes(
+    accounts_mu: &Mutex<AccountManager>,
+    profile: Option<&OAuthProfile>,
+    candidate: &CandidateAccount,
+    token_endpoint: &str,
+    rpc_url: &Url,
+    wire_bytes: Bytes,
+    timeout: Duration,
+    env: &EnvSnapshot,
+) -> Result<H2Stream, GatewayFault> {
     let deadline = Instant::now() + timeout;
     for force_refresh in [false, true] {
         let token = resolve_access_token(
@@ -207,7 +237,7 @@ pub(crate) async fn open_h2_with_token_retry(
         let stream = open_h2_stream(
             rpc_url,
             headers,
-            Bytes::from(wire_bytes.to_vec()),
+            wire_bytes.clone(),
             budget,
             H2Keepalive::default(),
             env,
@@ -427,7 +457,7 @@ pub(crate) struct StreamOpenContext<'a> {
     pub token_endpoint: &'a str,
     pub allow_insecure_test_downloads: bool,
     pub rpc_url: &'a Url,
-    pub wire_bytes: &'a [u8],
+    pub wire_bytes: Bytes,
     pub base_user_text: &'a str,
     pub media_items: &'a [ExtractedMediaItem],
     pub mode_category: u8,
@@ -506,9 +536,8 @@ pub(crate) async fn open_streaming_candidate(
         };
         let mut stale_blob_retried = false;
         let open_res = loop {
-            let wire_owned;
-            let wire_for_cand: &[u8] = if uploaded_resolved.attachments.is_empty() {
-                ctx.wire_bytes
+            let wire_for_cand = if uploaded_resolved.attachments.is_empty() {
+                ctx.wire_bytes.clone()
             } else {
                 match build_turn_wire(&TurnWireOptions {
                     user_text: ctx.base_user_text.to_string(),
@@ -520,10 +549,7 @@ pub(crate) async fn open_streaming_candidate(
                     allow_native_tools: ctx.allow_native_tools,
                     image_generation: false,
                 }) {
-                    Ok(w) => {
-                        wire_owned = w;
-                        &wire_owned
-                    }
+                    Ok(w) => Bytes::from(w),
                     Err(_) => {
                         return Err((
                             GatewayFault::new("PROMPT_TOO_LARGE", 413),
@@ -537,7 +563,7 @@ pub(crate) async fn open_streaming_candidate(
                 Ok(b) => b,
                 Err(e) => break Err(e),
             };
-            match open_h2_with_token_retry(
+            match open_h2_with_token_retry_bytes(
                 ctx.accounts_mu,
                 ctx.profile,
                 candidate,
@@ -613,6 +639,23 @@ pub(crate) async fn open_streaming_candidate(
     Err((last_err, attempts, failover_events))
 }
 
+/// Ensures an in-flight OAuth refresh slot is always cleared and waiters woken on drop/cancel.
+struct RefreshInflightGuard<'a> {
+    accounts_mu: &'a Mutex<AccountManager>,
+    account_id: String,
+    refresh_id: u64,
+    tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for RefreshInflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut accts) = self.accounts_mu.lock() {
+            accts.finish_token_refresh(&self.account_id, self.refresh_id);
+        }
+        let _ = self.tx.send(true);
+    }
+}
+
 pub(crate) async fn resolve_access_token(
     accounts_mu: &Mutex<AccountManager>,
     profile: Option<&OAuthProfile>,
@@ -635,6 +678,37 @@ pub(crate) async fn resolve_access_token(
     }
     let prof = profile.ok_or_else(|| GatewayFault::new("OAUTH_PROFILE_REQUIRED", 409))?;
     let deadline = Instant::now() + timeout;
+
+    // Singleflight coalescing: if another request is already refreshing this account's token,
+    // wait on its `watch` channel under our deadline instead of firing duplicate OAuth calls.
+    let (refresh_id, leader_tx) = loop {
+        let state = {
+            let mut accts = accounts_mu.lock()?;
+            if !force_refresh && let Some(cached) = accts.cached_access_token(&candidate.id) {
+                return Ok(cached);
+            }
+            accts.begin_or_join_token_refresh(&candidate.id)
+        };
+        match state {
+            Ok(pair) => break pair,
+            Err(mut waiter_rx) => {
+                let rem = remaining_budget(deadline)?;
+                let _ = tokio::time::timeout(rem, waiter_rx.wait_for(|&done| done))
+                    .await
+                    .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?;
+                if let Some(cached) = accounts_mu.lock()?.cached_access_token(&candidate.id) {
+                    return Ok(cached);
+                }
+            }
+        }
+    };
+    let _guard = RefreshInflightGuard {
+        accounts_mu,
+        account_id: candidate.id.clone(),
+        refresh_id,
+        tx: leader_tx,
+    };
+
     let mut last_err = GatewayFault::new("OAUTH_REFRESH_FAILED", 502);
     for attempt in 0..2 {
         let rem = remaining_budget(deadline)?;
@@ -751,13 +825,13 @@ pub(crate) fn map_grpc_status_with_message(code: u32, message: Option<&str>) -> 
     fault
 }
 
-const DEFAULT_POST_TEXT_IDLE_MS: u64 = 8_000;
+const DEFAULT_POST_TEXT_IDLE_MS: u64 = 3_500;
 
 pub(crate) fn resolve_post_text_idle_timeout(env: &EnvSnapshot) -> Duration {
     let ms = env
         .get("GATEWAY_POST_TEXT_IDLE_MS")
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .map_or(DEFAULT_POST_TEXT_IDLE_MS, |v| v.clamp(1_500, 30_000));
+        .map_or(DEFAULT_POST_TEXT_IDLE_MS, |v| v.clamp(1_000, 60_000));
     Duration::from_millis(ms)
 }
 
@@ -796,7 +870,7 @@ pub(crate) fn should_failover_fault(policy: &PoolPolicy, fault: &GatewayFault) -
         "NATIVE_QUOTA_EXHAUSTED" | "NATIVE_QUOTA_INSUFFICIENT" => {
             policy.allow_quota_failover || policy.allow_failover || policy.allow_automatic_recovery
         }
-        "EMPTY_NATIVE_RESPONSE" => {
+        "EMPTY_NATIVE_RESPONSE" | UPSTREAM_GENERIC_FAILURE => {
             policy.allow_empty_response_failover
                 || policy.allow_failover
                 || policy.allow_automatic_recovery

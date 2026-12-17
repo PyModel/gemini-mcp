@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::gateway::error::GatewayFault;
+use crate::gateway::generate_timeouts::GenerateTimeouts;
+use crate::gateway::generic_replies::GenericReplies;
+use crate::gateway::state::{StateStore, TokenPrices};
+use crate::openai::thinking::DefaultThinkingLevel;
 
 const MAX_ENV_FILE_BYTES: u64 = 64 * 1024;
 
@@ -316,6 +320,61 @@ pub fn parse_downgrade_backoff_retries_env(raw: Option<&str>) -> Result<Option<u
     Ok(Some(n))
 }
 
+/// Parses `GATEWAY_DEFAULT_THINKING_LEVEL` (`auto`, `off`, `low`, `medium` or `high`).
+pub fn parse_default_thinking_level_env(
+    raw: Option<&str>,
+) -> Result<Option<DefaultThinkingLevel>, GatewayFault> {
+    match raw.filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(s) => DefaultThinkingLevel::parse(s)
+            .map(Some)
+            .ok_or_else(|| GatewayFault::bad_request("INVALID_DEFAULT_THINKING_LEVEL")),
+    }
+}
+
+/// Loads the `GATEWAY_*` defaults for settings that `state.json` does not set itself, and the
+/// `GATEWAY_TOKEN_PRICES`, `GATEWAY_GENERATE_TIMEOUTS` and `GATEWAY_FAILURE_REPLIES` tables,
+/// whose bad entries are logged by index and ignored.
+pub fn apply_settings_env_defaults(
+    store: &mut StateStore,
+    env: &EnvSnapshot,
+) -> Result<(), GatewayFault> {
+    store.native_youtube_default = parse_bool_env(
+        env.get("GATEWAY_NATIVE_YOUTUBE").as_deref(),
+        "INVALID_NATIVE_YOUTUBE",
+    )?;
+    store.prefix_cache_default = parse_bool_env(
+        env.get("GATEWAY_PREFIX_CACHE").as_deref(),
+        "INVALID_PREFIX_CACHE",
+    )?;
+    store.queue_wait_ms_default =
+        parse_queue_wait_ms_env(env.get("GATEWAY_QUEUE_WAIT_MS").as_deref())?;
+    store.queue_max_pending_default =
+        parse_queue_max_pending_env(env.get("GATEWAY_QUEUE_MAX_PENDING").as_deref())?;
+    store.downgrade_backoff_retries_default = parse_downgrade_backoff_retries_env(
+        env.get("GATEWAY_DOWNGRADE_BACKOFF_RETRIES").as_deref(),
+    )?;
+    store.default_thinking_level_default =
+        parse_default_thinking_level_env(env.get("GATEWAY_DEFAULT_THINKING_LEVEL").as_deref())?;
+    store.extended_thinking_default = parse_bool_env(
+        env.get("GATEWAY_EXTENDED_THINKING").as_deref(),
+        "INVALID_EXTENDED_THINKING",
+    )?;
+    store.runtime_token_prices = TokenPrices::from_env(env);
+    store.runtime_generate_timeouts = GenerateTimeouts::from_env(env);
+    store.runtime_generic_replies = GenericReplies::from_env(env);
+    Ok(())
+}
+
+/// Account ID syntax accepted in routing allowlists: 1 to 128 ASCII letters, digits, `_` or `-`.
+#[must_use]
+pub fn is_valid_account_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Parses the `GATEWAY_ROUTING_ACCOUNT_IDS` JSON array allowlist.
 pub fn parse_routing_account_ids(
     raw: Option<&str>,
@@ -342,11 +401,7 @@ pub fn parse_routing_account_ids(
     }
     let mut set = BTreeSet::new();
     for item in arr {
-        let Some(id) = item.as_str().filter(|s| {
-            (1..=128).contains(&s.len())
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        }) else {
+        let Some(id) = item.as_str().filter(|s| is_valid_account_id(s)) else {
             return Err(GatewayFault::bad_request("INVALID_ROUTING_ACCOUNT_IDS"));
         };
         if !set.insert(id.to_string()) {
@@ -382,6 +437,18 @@ mod tests {
         assert_eq!(
             parse_routing_account_ids(Some("[]")).unwrap(),
             Some(BTreeSet::new())
+        );
+        assert_eq!(parse_default_thinking_level_env(None).unwrap(), None);
+        assert_eq!(parse_default_thinking_level_env(Some("")).unwrap(), None);
+        assert_eq!(
+            parse_default_thinking_level_env(Some("low")).unwrap(),
+            Some(DefaultThinkingLevel::Low)
+        );
+        assert_eq!(
+            parse_default_thinking_level_env(Some("max"))
+                .unwrap_err()
+                .code,
+            "INVALID_DEFAULT_THINKING_LEVEL"
         );
     }
 }

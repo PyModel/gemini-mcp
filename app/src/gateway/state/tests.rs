@@ -148,3 +148,81 @@ fn oauth_profile_starts_empty_and_runtime_env_fallback_survives_reload() {
     );
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn thinking_settings_default_from_env_until_state_sets_them() {
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join(format!("gemini-gateway-thinking-{}", random_hex(8)));
+    let mut store = StateStore::open(&dir, None, OpenMode::CreateIfMissing).unwrap();
+    let defaults = store.settings();
+    assert_eq!(defaults.default_thinking_level, DefaultThinkingLevel::Auto);
+    assert!(defaults.extended_thinking_enabled);
+    assert_eq!(defaults.thinking_policy(), ThinkingPolicy::default());
+
+    let env = crate::gateway::environment::EnvSnapshot::from_pairs([
+        ("GATEWAY_DEFAULT_THINKING_LEVEL", "medium"),
+        ("GATEWAY_EXTENDED_THINKING", "0"),
+    ]);
+    crate::gateway::environment::apply_settings_env_defaults(&mut store, &env).unwrap();
+    let from_env = store.settings();
+    assert_eq!(
+        from_env.default_thinking_level,
+        DefaultThinkingLevel::Medium
+    );
+    assert!(!from_env.extended_thinking_enabled);
+
+    let saved = store
+        .update_settings(&json!({ "defaultThinkingLevel": "off", "extendedThinkingEnabled": true }))
+        .unwrap();
+    assert_eq!(saved.default_thinking_level, DefaultThinkingLevel::Off);
+    assert!(saved.extended_thinking_enabled);
+
+    let bad_env = crate::gateway::environment::EnvSnapshot::from_pairs([(
+        "GATEWAY_EXTENDED_THINKING",
+        "yes",
+    )]);
+    assert_eq!(
+        crate::gateway::environment::apply_settings_env_defaults(&mut store, &bad_env)
+            .unwrap_err()
+            .code,
+        "INVALID_EXTENDED_THINKING"
+    );
+    for scope in [SettingsScope::Full, SettingsScope::Partial] {
+        for bad in [
+            json!({ "defaultThinkingLevel": "max" }),
+            json!({ "extendedThinkingEnabled": 1 }),
+        ] {
+            assert_eq!(
+                validate_settings_value(&bad, scope).unwrap_err().code,
+                "INVALID_SETTINGS",
+                "{bad}"
+            );
+        }
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn startup_env_defaults_load_token_prices() {
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join(format!("gemini-gateway-prices-{}", random_hex(8)));
+    let mut store = StateStore::open(&dir, None, OpenMode::CreateIfMissing).unwrap();
+    assert_eq!(store.runtime_token_prices, TokenPrices::default());
+    let env = crate::gateway::environment::EnvSnapshot::from_pairs([(
+        "GATEWAY_TOKEN_PRICES",
+        "gemini-neon=1.25/10,bogus",
+    )]);
+    crate::gateway::environment::apply_settings_env_defaults(&mut store, &env).unwrap();
+    assert_eq!(
+        store.runtime_token_prices.get("gemini-neon"),
+        Some(TokenPrice {
+            input: 1.25,
+            output: 10.0
+        })
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}

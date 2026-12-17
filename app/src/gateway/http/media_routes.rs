@@ -11,14 +11,19 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use serde_json::{Map, Value, json};
 
+use crate::gateway::api_auth::ApiGrant;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::http::GatewayApp;
 use crate::gateway::http::helpers::{json_response, read_json_object};
-use crate::gateway::music_gen::{execute_music_generation, normalize_music_generation_request};
+use crate::gateway::image_gen::image_native_model;
+use crate::gateway::music_gen::{
+    execute_music_generation, music_native_model, normalize_music_generation_request,
+};
 use crate::gateway::provider::execute_image_generation;
 use crate::gateway::telemetry::{RequestSample, now_iso};
 use crate::gateway::video_gen::{
-    MAX_HTTP_JSON_VIDEO_BYTES, execute_video_generation, normalize_video_generation_request,
+    MAX_HTTP_JSON_VIDEO_BYTES, VIDEO_NATIVE_MODEL, execute_video_generation,
+    normalize_video_generation_request,
 };
 use crate::openai::contract::normalize_image_generation_request_with_limits;
 
@@ -38,13 +43,17 @@ impl GatewayApp {
         &self,
         headers: &HeaderMap,
         body: &mut Option<Body>,
+        grant: &ApiGrant,
     ) -> Result<Response, GatewayFault> {
         let settings = self.store.lock()?.settings();
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(usize::MAX);
         let parsed = read_json_object(headers, body, limit, false).await?;
+        let (parsed, echo) = self.map_media_body(parsed)?;
         let max_prompt = usize::try_from(settings.max_prompt_bytes).unwrap_or(0);
         let max_images = usize::try_from(settings.max_request_images).unwrap_or(24);
         let req = normalize_image_generation_request_with_limits(&parsed, max_prompt, max_images)?;
+        grant.check_model(image_native_model(&req.model))?;
+        let pool = grant.pool(&self.pool);
         let _slot = self.acquire_concurrency_slot().await?;
         let started = Instant::now();
         let req_id = format!("req_{}", crate::gateway::state::random_hex(10));
@@ -52,7 +61,7 @@ impl GatewayApp {
             &self.store,
             &self.accounts,
             Some(&self.telemetry),
-            &self.pool,
+            &pool,
             &self.endpoints,
             &self.env,
             &req,
@@ -98,7 +107,7 @@ impl GatewayApp {
         );
         let mut out = Map::new();
         out.insert("created".into(), Value::from(img.created));
-        out.insert("model".into(), Value::String(img.model));
+        out.insert("model".into(), Value::String(echo.unwrap_or(img.model)));
         if let Some(attr) = img.attribution {
             out.insert("attribution".into(), Value::String(attr));
         }
@@ -122,12 +131,16 @@ impl GatewayApp {
         &self,
         headers: &HeaderMap,
         body: &mut Option<Body>,
+        grant: &ApiGrant,
     ) -> Result<Response, GatewayFault> {
         let settings = self.store.lock()?.settings();
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(usize::MAX);
         let parsed = read_json_object(headers, body, limit, false).await?;
+        let (parsed, echo) = self.map_media_body(parsed)?;
         let max_prompt = usize::try_from(settings.max_prompt_bytes).unwrap_or(0);
         let req = normalize_music_generation_request(&parsed, max_prompt)?;
+        grant.check_model(music_native_model(&req.model))?;
+        let pool = grant.pool(&self.pool);
         let _slot = self.acquire_concurrency_slot().await?;
         let started = Instant::now();
         let req_id = format!("req_{}", crate::gateway::state::random_hex(10));
@@ -135,7 +148,7 @@ impl GatewayApp {
             &self.store,
             &self.accounts,
             Some(&self.telemetry),
-            &self.pool,
+            &pool,
             &self.endpoints,
             &self.env,
             &req,
@@ -202,7 +215,7 @@ impl GatewayApp {
         }
         let mut out = Map::new();
         out.insert("created".into(), Value::from(music.created));
-        out.insert("model".into(), Value::String(music.model));
+        out.insert("model".into(), Value::String(echo.unwrap_or(music.model)));
         if let Some(attr) = music.attribution {
             out.insert("attribution".into(), Value::String(attr));
         }
@@ -218,13 +231,17 @@ impl GatewayApp {
         &self,
         headers: &HeaderMap,
         body: &mut Option<Body>,
+        grant: &ApiGrant,
     ) -> Result<Response, GatewayFault> {
         let settings = self.store.lock()?.settings();
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(usize::MAX);
         let parsed = read_json_object(headers, body, limit, false).await?;
+        let (parsed, echo) = self.map_media_body(parsed)?;
         let max_prompt = usize::try_from(settings.max_prompt_bytes).unwrap_or(0);
         let max_images = usize::try_from(settings.max_request_images).unwrap_or(24);
         let req = normalize_video_generation_request(&parsed, max_prompt, max_images)?;
+        grant.check_model(VIDEO_NATIVE_MODEL)?;
+        let pool = grant.pool(&self.pool);
         let _slot = self.acquire_concurrency_slot().await?;
         let started = Instant::now();
         let req_id = format!("req_{}", crate::gateway::state::random_hex(10));
@@ -232,7 +249,7 @@ impl GatewayApp {
             &self.store,
             &self.accounts,
             Some(&self.telemetry),
-            &self.pool,
+            &pool,
             &self.endpoints,
             &self.env,
             &req,
@@ -307,7 +324,7 @@ impl GatewayApp {
         }
         let mut out = Map::new();
         out.insert("created".into(), Value::from(vid.created));
-        out.insert("model".into(), Value::String(vid.model));
+        out.insert("model".into(), Value::String(echo.unwrap_or(vid.model)));
         if let Some(attr) = vid.attribution {
             out.insert("attribution".into(), Value::String(attr));
         }

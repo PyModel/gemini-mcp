@@ -109,6 +109,8 @@ pub struct AccountManager {
     pub callback_port: u16,
     pub token_endpoint: String,
     access_cache: BTreeMap<String, CachedAccessToken>,
+    refresh_inflight: BTreeMap<String, (u64, tokio::sync::watch::Receiver<bool>)>,
+    next_refresh_id: u64,
     flows: BTreeMap<String, LoginFlow>,
     flow_listeners: BTreeMap<String, tokio::task::JoinHandle<()>>,
     quota_jobs: BTreeMap<String, QuotaRefreshJob>,
@@ -146,6 +148,8 @@ impl AccountManager {
             callback_port,
             token_endpoint,
             access_cache: BTreeMap::new(),
+            refresh_inflight: BTreeMap::new(),
+            next_refresh_id: 1,
             flows: BTreeMap::new(),
             flow_listeners: BTreeMap::new(),
             quota_jobs: BTreeMap::new(),
@@ -622,6 +626,33 @@ impl AccountManager {
 
     pub fn evict_access_token(&mut self, account_id: &str) {
         self.access_cache.remove(account_id);
+    }
+
+    /// Coordinates concurrent OAuth refreshes for the same account so N simultaneous cache misses
+    /// coalesce into a single outbound refresh request without lost wakeups (`watch::channel`).
+    pub(crate) fn begin_or_join_token_refresh(
+        &mut self,
+        account_id: &str,
+    ) -> Result<(u64, tokio::sync::watch::Sender<bool>), tokio::sync::watch::Receiver<bool>> {
+        if let Some((_, existing_rx)) = self.refresh_inflight.get(account_id) {
+            return Err(existing_rx.clone());
+        }
+        let id = self.next_refresh_id;
+        self.next_refresh_id = self.next_refresh_id.wrapping_add(1);
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        self.refresh_inflight
+            .insert(account_id.to_string(), (id, rx));
+        Ok((id, tx))
+    }
+
+    pub(crate) fn finish_token_refresh(&mut self, account_id: &str, refresh_id: u64) {
+        if self
+            .refresh_inflight
+            .get(account_id)
+            .is_some_and(|(id, _)| *id == refresh_id)
+        {
+            self.refresh_inflight.remove(account_id);
+        }
     }
 
     pub fn update_account(
