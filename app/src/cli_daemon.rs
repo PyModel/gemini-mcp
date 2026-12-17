@@ -271,7 +271,17 @@ pub fn run_env_cmd(
     Ok(CliOutcome::ExitOk)
 }
 
-fn open_private_append(path: &Path) -> Result<fs::File, GatewayFault> {
+/// How `open_private` opens a `0600` file in the data directory.
+#[derive(Clone, Copy)]
+enum PrivateOpen {
+    /// Append-only, for the daemon log.
+    Append,
+    /// Read and write without truncation. Windows `LockFileEx` needs generic read or write
+    /// access, which an append-only handle lacks.
+    Lock,
+}
+
+fn open_private(path: &Path, mode: PrivateOpen) -> Result<fs::File, GatewayFault> {
     if let Some(parent) = path.parent() {
         let clean = check_no_symlink_ancestors(parent, "UNSAFE_STATE_PATH")?;
         if !clean.exists() {
@@ -289,7 +299,11 @@ fn open_private_append(path: &Path) -> Result<fs::File, GatewayFault> {
         return Err(GatewayFault::new("UNSAFE_STATE_PATH", 503));
     }
     let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
+    opts.create(true);
+    match mode {
+        PrivateOpen::Append => opts.append(true),
+        PrivateOpen::Lock => opts.read(true).write(true).truncate(false),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -367,7 +381,7 @@ async fn acquire_launcher_lock(
 ) -> Result<fs::File, GatewayFault> {
     use std::fs::TryLockError;
 
-    let file = open_private_append(&data_dir.join("daemon-start.lock"))?;
+    let file = open_private(&data_dir.join("daemon-start.lock"), PrivateOpen::Lock)?;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
@@ -402,7 +416,7 @@ pub async fn run_daemon_start(
 
     let exe = std::env::current_exe().map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
     let log_path = log_file_path(data_dir);
-    let log_out = open_private_append(&log_path)?;
+    let log_out = open_private(&log_path, PrivateOpen::Append)?;
     let log_err = log_out
         .try_clone()
         .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
