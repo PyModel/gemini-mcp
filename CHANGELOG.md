@@ -5,6 +5,41 @@ Releases follow Semantic Versioning (`0.Y.Z` pre-1.0) automated via Release Plea
 
 > **Disclaimer:** Independent open-source software provided "AS IS" without warranty. Use at your own risk.
 
+## [0.4.0](https://github.com/PyModel/gemini-mcp/compare/v0.3.0...v0.4.0) (2026-12-17)
+
+
+### Features
+
+* **http:** add provider path aliases and model lookup routes ([20ddd87](https://github.com/PyModel/gemini-mcp/commit/20ddd87e14c93fd142cb07f44729a1104e81aab9))
+* **keys:** per-key limits on gateway API keys ([95b0a6f](https://github.com/PyModel/gemini-mcp/commit/95b0a6fad02d59e9e916f547a94c0203733421e2))
+* **keys:** per-key token usage and estimated cost ([ada9922](https://github.com/PyModel/gemini-mcp/commit/ada9922d636da1a7e58c0773ff049c88e4dce5d3))
+* **mcp:** stream Streamable HTTP SSE progress and keepalives ([43f8909](https://github.com/PyModel/gemini-mcp/commit/43f8909236b0eca9c700669ba66dff4253de9e77))
+* **models:** admin model mapping from client aliases to served models ([8e8ef72](https://github.com/PyModel/gemini-mcp/commit/8e8ef72c4ebe585c2e99718e9e1ced4e9828d76b))
+* **provider:** treat canned upstream replies as failures; per-family turn timeouts ([5d13a0c](https://github.com/PyModel/gemini-mcp/commit/5d13a0c3736887adb44ed97097dff99a223d2ea1))
+* **thinking:** add [@think](https://github.com/think) model suffix, default level and master switch ([4012c5c](https://github.com/PyModel/gemini-mcp/commit/4012c5c5e3548df579403c652f7f5ffe5d81c13f))
+
+
+### Bug Fixes
+
+* **admin:** fit the API keys table without clipping its actions ([3192e25](https://github.com/PyModel/gemini-mcp/commit/3192e251e0d44b8fdeb6501d676e8ac09f825ef3))
+* **admin:** keep the API key and its Show button on one line ([fe5dcb1](https://github.com/PyModel/gemini-mcp/commit/fe5dcb16765acd352734d8eac311dad519e4d9e2))
+* **daemon:** open the launcher lock with read/write access ([b4b6663](https://github.com/PyModel/gemini-mcp/commit/b4b666351447eac999c20531b52bd23d2d967525))
+* **daemon:** serialize concurrent startup and preserve append logs ([f2c15f1](https://github.com/PyModel/gemini-mcp/commit/f2c15f117ff83140773c11f7a05f92be0f4ba267))
+* **daemon:** serialize launchers and settle booting servers on start ([bdc4c33](https://github.com/PyModel/gemini-mcp/commit/bdc4c337d43166c6a9cb8bd453d0e7e4cd575290))
+* **daemon:** serialize launchers and settle booting servers on start ([76038f2](https://github.com/PyModel/gemini-mcp/commit/76038f2d89cd3a4921b818f1d0517324ccc77286))
+* **daemon:** wait for a racing winner after the launcher's child loses the lock ([cb7c8e7](https://github.com/PyModel/gemini-mcp/commit/cb7c8e7e261e5ca12f2b4fa6922b8b05b6b6c455))
+* **gateway:** harden H2 pool/daemon concurrency and stream MCP SSE keepalives & progress ([aee8154](https://github.com/PyModel/gemini-mcp/commit/aee8154ddbe88fb821b59aedcab839c9a30b2781))
+* **mcp:** bind async tasks to the credential that started them ([a99b610](https://github.com/PyModel/gemini-mcp/commit/a99b610004a2a2363468bb06c8f9fe1f2824dac0))
+* **review:** harden cold-dial failure sharing, unary deadline, and Windows test capture ([49cc489](https://github.com/PyModel/gemini-mcp/commit/49cc48970cd8a7b4d3c89036470acac71c9720f9))
+* **telemetry:** count canned upstream replies instead of auditing them ([c8c4ba2](https://github.com/PyModel/gemini-mcp/commit/c8c4ba238fe07f2ca65f259d8f35e8c67ef9f2fd))
+* **wire:** coalesce H2 dials atomically and propagate upload timeouts ([5b4f4c2](https://github.com/PyModel/gemini-mcp/commit/5b4f4c291a480620d979cde836e99cb473379ddd))
+* **wire:** finish long-prompt H2 uploads on early 200 and add multiplexed H2 pool ([046a663](https://github.com/PyModel/gemini-mcp/commit/046a663ba135f09d97c7a31af2ef753f83d8a66c))
+
+
+### Performance Improvements
+
+* **gateway:** optimize long prompts, live thinking, OAuth singleflight, and unify streaming ([cad9a0e](https://github.com/PyModel/gemini-mcp/commit/cad9a0e7481a16c08b1b684864f6ea23d63dbbce))
+
 ## [0.3.0](https://github.com/PyModel/gemini-mcp/compare/v0.2.0...v0.3.0) (2026-12-17)
 
 
