@@ -3,8 +3,8 @@
 //! [`ApiGrant`]; the timer in [`GatewayApp::spawn_key_usage_flusher`] persists key usage.
 
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
@@ -12,7 +12,7 @@ use serde_json::json;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::http::GatewayApp;
 use crate::gateway::pool::AccountPool;
-use crate::gateway::state::{KeyGrant, canonical_key_model};
+use crate::gateway::state::{KeyGrant, StateStore, TokenTally, canonical_key_model};
 use crate::gateway::tokens::{TOKEN_PREFIX, TokenScope};
 use crate::openai::models::{MODEL_SPECS, ModelSpec};
 
@@ -32,6 +32,26 @@ pub(crate) struct ApiGrant {
     owner: String,
 }
 
+/// The `gsk_` key a request's successful generations are credited to, if any. Cheap to clone
+/// into the tasks that finish streams and background turns.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct UsageCredit {
+    key_id: Option<String>,
+}
+
+impl UsageCredit {
+    /// Adds `tokens` on `model` to the key; scoped tokens and admin turns record nothing.
+    pub(crate) fn record(&self, store: &Mutex<StateStore>, model: &str, tokens: TokenTally) {
+        let Some(id) = self.key_id.as_deref() else {
+            return;
+        };
+        match store.lock() {
+            Ok(mut store) => store.record_key_tokens(id, model, tokens),
+            Err(_) => eprintln!("{}", json!({ "event": "key_usage.tokens_unrecorded" })),
+        }
+    }
+}
+
 impl ApiGrant {
     /// Full access with no key limits, for admin-initiated turns.
     pub(crate) fn unrestricted() -> Self {
@@ -39,6 +59,12 @@ impl ApiGrant {
             scope: TokenScope::Full,
             key: None,
             owner: ADMIN_OWNER.to_string(),
+        }
+    }
+
+    pub(crate) fn usage_credit(&self) -> UsageCredit {
+        UsageCredit {
+            key_id: self.key.as_ref().map(|k| k.key_id.clone()),
         }
     }
 

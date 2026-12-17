@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::gateway::error::GatewayFault;
 use crate::gateway::http::json_response;
 use crate::gateway::security::single_header_str;
+use crate::gateway::state::TokenTally;
 use crate::openai::contract::{NormalizedChatRequest, normalize_chat_request_with_policy};
 use crate::openai::models::{ModelSpec, resolve_native_model_alias};
 use crate::openai::response::TurnResult;
@@ -137,6 +138,13 @@ pub(crate) struct CompiledVertexRequest {
     pub response_model: String,
     pub include_thoughts: bool,
     pub input_tokens: u64,
+}
+
+impl CompiledVertexRequest {
+    /// Tokens `turn` used: the estimated input and its generated output, at least 1 token.
+    pub(crate) fn tokens(&self, turn: &TurnResult) -> TokenTally {
+        TokenTally::reported(self.input_tokens, turn)
+    }
 }
 
 pub(crate) fn translate_vertex_request(

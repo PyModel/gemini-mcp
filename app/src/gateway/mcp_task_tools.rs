@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::gateway::error::GatewayFault;
 use crate::gateway::mcp_tasks::{MAX_WAIT_SECONDS, is_valid_task_id};
+use crate::gateway::state::TokenTally;
 use crate::gateway::telemetry::now_iso;
 
 impl crate::gateway::http::GatewayApp {
@@ -196,6 +197,7 @@ impl crate::gateway::http::GatewayApp {
                 let metrics_active = Arc::clone(&self.metrics.active);
                 let metrics_notify = Arc::clone(&self.metrics.slot_freed);
                 let pool = grant.pool(&self.pool);
+                let credit = grant.usage_credit();
                 let endpoints = self.endpoints.clone();
                 let env = self.env.clone();
                 let task_id_bg = task_id.clone();
@@ -281,6 +283,8 @@ impl crate::gateway::http::GatewayApp {
                                         .unwrap_or(u64::MAX),
                                 );
                             }
+                            let tokens = TokenTally::turn(&out.turn);
+                            credit.record(&store_arc, norm.model.id, tokens);
                             tasks_arc.complete_task(
                                 &task_id_bg,
                                 Some(out.account_id),

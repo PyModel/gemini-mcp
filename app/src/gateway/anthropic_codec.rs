@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use crate::gateway::error::GatewayFault;
 use crate::gateway::http::json_response;
 use crate::gateway::security::single_header_str;
-use crate::gateway::state::random_hex;
+use crate::gateway::state::{TokenTally, random_hex};
 use crate::gateway::streaming_format::SseSender;
 use crate::openai::contract::{NormalizedChatRequest, normalize_chat_request_with_policy};
 use crate::openai::models::{ExternalTier, MODEL_SPECS, resolve_anthropic_model_alias};
@@ -44,6 +44,13 @@ pub(crate) struct CompiledAnthropicRequest {
     pub response_model: String,
     pub include_thinking: bool,
     pub input_tokens: u64,
+}
+
+impl CompiledAnthropicRequest {
+    /// Tokens `turn` used: the estimated input and its generated output, at least 1 token.
+    pub(crate) fn tokens(&self, turn: &TurnResult) -> TokenTally {
+        TokenTally::reported(self.input_tokens, turn)
+    }
 }
 
 /// Formats a `GatewayFault` into the native Anthropic JSON error envelope (`G-07`).

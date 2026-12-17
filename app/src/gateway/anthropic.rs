@@ -18,6 +18,7 @@ use crate::gateway::anthropic_codec::{
     close_anthropic_block, emit_anthropic_text, emit_anthropic_thinking, extract_anthropic_api_key,
     format_anthropic_sse, to_anthropic_tool_id, translate_anthropic_request,
 };
+use crate::gateway::api_auth::UsageCredit;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::http::{GatewayApp, json_response, read_json_object};
 use crate::gateway::model_mapping::MappedTarget;
@@ -102,6 +103,7 @@ impl GatewayApp {
         }
         let api_key = extract_anthropic_api_key(headers)?;
         let grant = self.authenticate_raw_credential(&api_key, peer_ip, path)?;
+        let credit = grant.usage_credit();
         let pool = grant.pool(&self.pool);
         let (settings, caps) = {
             let store = self.store.lock()?;
@@ -179,6 +181,8 @@ impl GatewayApp {
                             u64::try_from(out.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
                         );
                     }
+                    let tokens = compiled.tokens(&out.turn);
+                    credit.record(&self.store, compiled.normalized.model.id, tokens);
                     let payload = build_anthropic_message_json(
                         &msg_id,
                         &compiled.response_model,
@@ -226,7 +230,7 @@ impl GatewayApp {
             }
         }
 
-        self.start_anthropic_stream(compiled, &pool, msg_id, started, slot)
+        self.start_anthropic_stream(compiled, &pool, msg_id, started, slot, credit)
             .await
     }
 
@@ -237,6 +241,7 @@ impl GatewayApp {
         msg_id: String,
         started: Instant,
         active_guard: OwnedActiveGuard,
+        credit: UsageCredit,
     ) -> Result<Response, GatewayFault> {
         let prep = prepare_chat_turn(
             &self.store,
@@ -895,6 +900,11 @@ impl GatewayApp {
                     return;
                 }
             };
+            credit.record(
+                &store_mu,
+                compiled.normalized.model.id,
+                compiled.tokens(&turn),
+            );
 
             let tail = compute_unsent_suffix(&turn.content, &emitted_text);
             if !tail.is_empty()

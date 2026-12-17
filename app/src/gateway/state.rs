@@ -23,6 +23,7 @@ use crate::wire::oauth::OAuthProfile;
 
 mod fs_guard;
 mod key_policy;
+mod key_usage;
 mod keys;
 mod model_mappings;
 
@@ -30,6 +31,7 @@ pub use key_policy::{
     ClearableField, DAY_MS, KeyCreateRequest, KeyLimits, KeyPatch, MAX_DURATION_DAYS,
     MAX_KEY_BATCH, canonical_key_model, parse_key_create, parse_key_patch,
 };
+pub use key_usage::{TokenPrice, TokenPrices, TokenTally};
 pub use keys::{ApiKeyRecord, KeyGrant, KeyState};
 pub use model_mappings::{
     MAX_MODEL_MAPPINGS, MappedModel, ModelMapping, map_model, validate_model_alias,
@@ -323,6 +325,8 @@ pub struct StateStore {
     pub downgrade_backoff_retries_default: Option<u64>,
     pub default_thinking_level_default: Option<DefaultThinkingLevel>,
     pub extended_thinking_default: Option<bool>,
+    /// `GATEWAY_TOKEN_PRICES`, used to estimate key costs in the key list.
+    pub runtime_token_prices: TokenPrices,
     lock_file: Option<File>,
     #[cfg(unix)]
     pid_identity: Option<FileIdentity>,
@@ -399,6 +403,7 @@ impl StateStore {
             downgrade_backoff_retries_default: None,
             default_thinking_level_default: None,
             extended_thinking_default: None,
+            runtime_token_prices: TokenPrices::default(),
             lock_file: None,
             #[cfg(unix)]
             pid_identity: None,

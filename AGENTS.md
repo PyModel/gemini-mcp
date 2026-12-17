@@ -77,6 +77,7 @@ The live end-to-end test runs the CLI and the HTTP gateway on loopback with mock
 - `app/tests/thinking_regressions.rs`: the `@think=` model suffix, `defaultThinkingLevel` and `extendedThinkingEnabled`, asserted on the encoded native thinking level across Chat, Responses, Anthropic, Vertex and MCP.
 - `app/tests/path_alias_regressions.rs`: `/openai/v1`, `/claude/v1` and `/gemini/v1beta` prefix aliases, `GET /v1/models/{id}` and the Anthropic-format `/claude/v1/models`.
 - `app/tests/key_limit_regressions.rs` and `app/tests/key_scope_regressions.rs`: per-key limits. The first covers derived states, counting, activation, persistence and the key Admin API. The second covers allowed models, filtered model lists, bound accounts and MCP task ownership. Both use the recording upstream and admin harness in `app/tests/key_support/mod.rs`.
+- `app/tests/key_usage_regressions.rs`: per-key token usage on every text protocol (streamed and whole), `GATEWAY_TOKEN_PRICES` costs, null cost for unpriced models, persistence and `reset-usage`. Uses `key_support`.
 - `app/tests/model_mapping_regressions.rs`: model aliases on every protocol, asserted on the native mode and thinking level the upstream receives; alias validation, per-key alias visibility and persistence. Uses `key_support`.
 - `app/tests/property_regressions.rs`: `proptest` properties. Parsers of untrusted bytes or model text never panic, and encoders round-trip.
 - `openai-usage-rs/tests/js_properties.rs`: `proptest` properties of the JavaScript shim, and the check that both `js.rs` copies are identical.

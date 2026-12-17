@@ -11,8 +11,9 @@ use gemini_gateway::gateway::native_tool_diag::{
 };
 use gemini_gateway::gateway::security::parse_host_header;
 use gemini_gateway::gateway::state::{
-    ClearableField, KeyLimits, MAX_DURATION_DAYS, MAX_KEY_BATCH, ModelMapping, canonical_key_model,
-    map_model, parse_key_create, parse_key_patch, validate_model_alias, validate_model_target,
+    ClearableField, KeyLimits, MAX_DURATION_DAYS, MAX_KEY_BATCH, ModelMapping, TokenPrices,
+    canonical_key_model, map_model, parse_key_create, parse_key_patch, validate_model_alias,
+    validate_model_target,
 };
 use gemini_gateway::openai::contract::ToolChoice;
 use gemini_gateway::openai::media_validate::{
@@ -313,6 +314,32 @@ proptest! {
             if let Some(mapped) = map_model(&table, &request) {
                 prop_assert!(canonical_key_model(&mapped.model).is_some(), "{mapped:?}");
                 prop_assert!(map_model(&table, &mapped.model).is_none(), "no chaining");
+            }
+        }
+    }
+
+    #[test]
+    fn token_price_parser_never_panics_and_keeps_only_valid_prices(
+        entries in prop::collection::vec(
+            prop_oneof![
+                (model_name(), r"-?[0-9]{0,4}(\.[0-9]{0,3})?|inf|NaN|1e400", "[0-9.e+-]{0,8}")
+                    .prop_map(|(m, i, o)| format!("{m}={i}/{o}")),
+                ".{0,24}",
+            ],
+            0..6,
+        ),
+    ) {
+        let raw = entries.join(",");
+        let (prices, ignored) = TokenPrices::parse(&raw);
+        let count = if raw.trim().is_empty() { 0 } else { raw.split(',').count() };
+        prop_assert!(ignored.iter().all(|&i| i < count));
+        prop_assert!(ignored.windows(2).all(|w| w[0] < w[1]));
+        for entry in &entries {
+            let Some((model, _)) = entry.split_once('=') else { continue };
+            if let Some(price) = prices.get(model.trim()) {
+                prop_assert!(price.input.is_finite() && price.input >= 0.0, "{raw}");
+                prop_assert!(price.output.is_finite() && price.output >= 0.0, "{raw}");
+                prop_assert!(canonical_key_model(model.trim()).is_some());
             }
         }
     }

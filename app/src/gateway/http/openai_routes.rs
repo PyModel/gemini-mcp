@@ -16,6 +16,7 @@ use crate::gateway::api_auth::ApiGrant;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::model_mapping::MappedTarget;
 use crate::gateway::provider::execute_chat_turn;
+use crate::gateway::state::TokenTally;
 use crate::gateway::streaming::start_streaming_chat_or_responses;
 use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample, now_iso};
 use crate::openai::contract::{
@@ -128,6 +129,7 @@ impl GatewayApp {
                 normalized,
                 forced_account_id,
                 slot,
+                grant.usage_credit(),
             )
             .await
             {
@@ -199,6 +201,10 @@ impl GatewayApp {
                 u64::try_from(outcome.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
             );
         }
+        let tokens = TokenTally::turn(&outcome.turn);
+        grant
+            .usage_credit()
+            .record(&self.store, normalized.model.id, tokens);
         drop(slot);
 
         let tl = outcome.turn.thinking_level.to_string();

@@ -3,8 +3,9 @@
 //!
 //! Admitted requests update `requestCount` and `lastUsedAt` in memory and mark them for the
 //! debounced flush ([`StateStore::flush_key_usage`]); lazy activation is saved immediately.
+//! Successful generations add their tokens the same way ([`StateStore::record_key_tokens`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ use serde_json::{Value, json};
 use super::key_policy::{
     ClearableField, DAY_MS, KeyCreateRequest, KeyLimits, KeyPatch, expiry_conflict,
 };
+use super::key_usage::{TokenPrices, TokenTally, add_usage, usage_json};
 use super::{StateStore, ct_eq, mask_key, now_ms, random_base64url, random_hex, sha256_hex};
 use crate::gateway::error::GatewayFault;
 
@@ -75,6 +77,10 @@ pub struct ApiKeyRecord {
     /// Accounts this key's requests may route to; `None` allows the whole pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_account_ids: Option<Vec<String>>,
+    /// Estimated tokens of successful generations by canonical model ID; cleared with
+    /// `requestCount`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub token_usage: BTreeMap<String, TokenTally>,
 }
 
 impl fmt::Debug for ApiKeyRecord {
@@ -95,6 +101,7 @@ impl fmt::Debug for ApiKeyRecord {
             .field("request_count", &self.request_count)
             .field("allowed_models", &self.allowed_models)
             .field("bound_account_ids", &self.bound_account_ids)
+            .field("token_usage", &self.token_usage)
             .finish()
     }
 }
@@ -168,6 +175,7 @@ impl ApiKeyRecord {
             request_count: 0,
             allowed_models: limits.allowed_models.clone(),
             bound_account_ids: limits.bound_account_ids.clone(),
+            token_usage: BTreeMap::new(),
         };
         (rec, secret)
     }
@@ -211,8 +219,8 @@ impl ApiKeyRecord {
             && self.bound_account_ids.is_none()
     }
 
-    fn list_entry(&self, now: u64) -> Value {
-        json!({
+    fn list_entry(&self, now: u64, prices: &TokenPrices) -> Value {
+        let mut entry = json!({
             "id": self.id,
             "label": self.label,
             "createdAt": self.created_at,
@@ -230,7 +238,13 @@ impl ApiKeyRecord {
             "requestCount": self.request_count,
             "allowedModels": self.allowed_models,
             "boundAccountIds": self.bound_account_ids,
-        })
+        });
+        if let (Some(out), Value::Object(usage)) =
+            (entry.as_object_mut(), usage_json(&self.token_usage, prices))
+        {
+            out.extend(usage);
+        }
+        entry
     }
 
     fn apply_patch(&mut self, patch: &KeyPatch) -> Result<(), GatewayFault> {
@@ -468,7 +482,7 @@ impl StateStore {
             .keys
             .iter()
             .filter(|k| k.revoked_at.is_none())
-            .map(|k| k.list_entry(now))
+            .map(|k| k.list_entry(now, &self.runtime_token_prices))
             .collect()
     }
 
@@ -524,7 +538,7 @@ impl StateStore {
             *rec = prev;
             return Err(err);
         }
-        Ok(rec.list_entry(now_ms()))
+        Ok(rec.list_entry(now_ms(), &self.runtime_token_prices))
     }
 
     /// Applies an Admin API patch to key `id`.
@@ -538,7 +552,7 @@ impl StateStore {
         self.edit_key(id, |rec| rec.apply_patch(patch))
     }
 
-    /// Zeroes `requestCount` of key `id`.
+    /// Zeroes `requestCount` and the token usage of key `id`.
     ///
     /// # Errors
     ///
@@ -546,8 +560,26 @@ impl StateStore {
     pub fn reset_key_usage(&mut self, id: &str) -> Result<Value, GatewayFault> {
         self.edit_key(id, |rec| {
             rec.request_count = 0;
+            rec.token_usage.clear();
             Ok(())
         })
+    }
+
+    /// Adds a successful generation's tokens on `model` to the active key `id`, for the
+    /// debounced flush. A key revoked meanwhile is skipped.
+    pub fn record_key_tokens(&mut self, id: &str, model: &str, tokens: TokenTally) {
+        if tokens.is_zero() {
+            return;
+        }
+        if let Some(rec) = self
+            .data
+            .keys
+            .iter_mut()
+            .find(|k| k.id == id && k.revoked_at.is_none())
+        {
+            add_usage(&mut rec.token_usage, model, tokens);
+            self.key_usage_dirty = true;
+        }
     }
 
     pub fn revoke_key(&mut self, id: &str) -> Result<(), GatewayFault> {

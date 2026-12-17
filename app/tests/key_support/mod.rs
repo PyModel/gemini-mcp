@@ -146,6 +146,16 @@ pub async fn harness(tag: &str, accounts: Vec<Value>, hold: Option<Arc<Barrier>>
 
 /// Builds the gateway on `tmp`, loading any `state/state.json` the test seeded there.
 pub async fn harness_in(tmp: TempDir, accounts: Vec<Value>, hold: Option<Arc<Barrier>>) -> Harness {
+    harness_with_env(tmp, accounts, hold, EnvSnapshot::default()).await
+}
+
+/// [`harness_in`] with the gateway environment `env`, such as `GATEWAY_TOKEN_PRICES`.
+pub async fn harness_with_env(
+    tmp: TempDir,
+    accounts: Vec<Value>,
+    hold: Option<Arc<Barrier>>,
+    env: EnvSnapshot,
+) -> Harness {
     let (addr, upstream) = spawn_upstream(hold).await;
     let (gw, _edge_key) = make_gw(
         tmp.path(),
@@ -153,7 +163,7 @@ pub async fn harness_in(tmp: TempDir, accounts: Vec<Value>, hold: Option<Arc<Bar
         PoolPolicy::default(),
         &json!({}),
         accounts,
-        EnvSnapshot::default(),
+        env,
     );
     let mut h = Harness {
         gw,

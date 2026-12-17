@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use crate::gateway::accounts::AccountManager;
+use crate::gateway::api_auth::UsageCredit;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::pool::AccountPool;
@@ -29,7 +30,7 @@ use crate::gateway::provider::{
     record_account_turn_success, remaining_budget, resolve_post_text_idle_timeout,
     should_failover_fault,
 };
-use crate::gateway::state::{StateStore, random_hex};
+use crate::gateway::state::{StateStore, TokenTally, random_hex};
 pub(crate) use crate::gateway::streaming_format::OwnedActiveGuard;
 use crate::gateway::streaming_format::{
     AbortTelemetryGuard, ChannelByteStream, SseSender, build_buffered_sse_response,
@@ -77,6 +78,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
     normalized: NormalizedChatRequest,
     forced_account_id: Option<&str>,
     active_guard: OwnedActiveGuard,
+    credit: UsageCredit,
 ) -> Result<Response, TurnExecutionError> {
     let started = Instant::now();
     let usage_mode = if raw_body
@@ -128,6 +130,8 @@ pub(crate) async fn start_streaming_chat_or_responses(
                 u64::try_from(out.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
             );
         }
+        let tokens = TokenTally::turn(&out.turn);
+        credit.record(&store_mu, normalized.model.id, tokens);
         return build_buffered_sse_response(
             &route,
             normalized.model.mode_category,
@@ -897,6 +901,10 @@ pub(crate) async fn start_streaming_chat_or_responses(
                 total_retries,
             ),
             Err(_) => eprintln!("stream.telemetry_unavailable"),
+        }
+        if let Ok(turn) = &result {
+            let tokens = TokenTally::turn(turn);
+            credit.record(&store_mu, normalized.model.id, tokens);
         }
 
         let mut turn = match result {

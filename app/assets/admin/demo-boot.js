@@ -108,9 +108,9 @@ function makeDemo() {
     audit: [{ id: 'audit_demo_4', at: ago(340), action: 'account.disabled', target: 'acct_reconnect' }, { id: 'audit_demo_3', at: ago(1250), action: 'key.created', target: 'Development client' }, { id: 'audit_demo_2', at: ago(5400), action: 'settings.updated', target: 'runtime' }, { id: 'audit_demo_1', at: ago(7200), action: 'admin.login', target: 'admin-session' }],
     models, modelTelemetry: summarizeDemoModelTelemetry(accounts, models), settings, keyCount: 3,
     keys: [
-      { id: 'key_demo_client', label: 'Development client', secret: 'DEMO_ONLY_CLIENT_KEY_9f2b', preview: 'DEMO_O••••••9f2b', copyable: true, createdAt: ago(1250), lastUsedAt: ago(12), revokedAt: null, requestCount: 1840, requestLimit: 5000 },
+      { id: 'key_demo_client', label: 'Development client', secret: 'DEMO_ONLY_CLIENT_KEY_9f2b', preview: 'DEMO_O••••••9f2b', copyable: true, createdAt: ago(1250), lastUsedAt: ago(12), revokedAt: null, requestCount: 1840, requestLimit: 5000, tokenUsage: { 'gemini-flash-lite': { input: 40200, output: 9800 }, 'gemini-neon': { input: 182400, output: 64100 } } },
       { id: 'key_demo_automation', label: 'Local automation', secret: 'DEMO_ONLY_AUTOMATION_KEY_4c8a', preview: 'DEMO_O••••••4c8a', copyable: true, createdAt: ago(86400), lastUsedAt: null, revokedAt: null, durationDays: 30, allowedModels: ['gemini-neon', 'gemini-flash-lite'], boundAccountIds: ['acct_primary'] },
-      { id: 'key_demo_ci', label: 'CI runner', secret: 'DEMO_ONLY_CI_KEY_2d6e', preview: 'DEMO_O••••••2d6e', copyable: true, createdAt: ago(604800), lastUsedAt: ago(3600), revokedAt: null, requestCount: 500, requestLimit: 500, expiresAt: now + 14 * 86400000 },
+      { id: 'key_demo_ci', label: 'CI runner', secret: 'DEMO_ONLY_CI_KEY_2d6e', preview: 'DEMO_O••••••2d6e', copyable: true, createdAt: ago(604800), lastUsedAt: ago(3600), revokedAt: null, requestCount: 500, requestLimit: 500, expiresAt: now + 14 * 86400000, tokenUsage: { 'gemini-carbon': { input: 52000, output: 9100 } } },
       { id: 'key_demo_retired', label: 'Retired test client', preview: null, copyable: false, createdAt: ago(172800), lastUsedAt: ago(86400), revokedAt: ago(7200) },
     ],
     modelMappings: [{ alias: 'gpt-4o', target: 'gemini-neon' }, { alias: 'my-coder', target: 'gemini-carbon@think=high' }],
@@ -164,13 +164,21 @@ function setDemoScenario(value) {
   Object.keys(demo).forEach(key => delete demo[key]); Object.assign(demo, fixture);
   S.keys = null; S.modelMappings = null; S.settings = null; S.draft = null; S.diagnostics = null; S.settingsError = ''; S.settingsSaved = false; S.output = ''; S.testError = ''; refresh();
 }
+/* Synthetic demo prices in USD per million tokens, not official rates. gemini-carbon has none, so its cost is null. */
+const DEMO_TOKEN_PRICES = { 'gemini-neon': [1, 4], 'gemini-flash-lite': [0.1, 0.4] };
+function demoTokenFields(usage = {}) {
+  const rows = Object.entries(usage).filter(([, t]) => t.input || t.output);
+  const priced = rows.every(([m]) => DEMO_TOKEN_PRICES[m]);
+  const cost = rows.reduce((sum, [m, t]) => sum + (priced ? t.input * DEMO_TOKEN_PRICES[m][0] + t.output * DEMO_TOKEN_PRICES[m][1] : 0), 0) / 1e6;
+  return { tokenUsage: usage, inputTokens: rows.reduce((n, [, t]) => n + t.input, 0), outputTokens: rows.reduce((n, [, t]) => n + t.output, 0), estimatedCostUsd: priced ? Math.round(cost * 1e6) / 1e6 : null };
+}
 /* Mirrors the gateway's key list entry: state order is disabled, expired, quota_exceeded, pending, valid. */
 function demoKeyEntry({ secret: _secret, ...k }, now = Date.now()) {
   const finiteOr = value => (Number.isFinite(value) ? value : null);
   const effectiveExpiresAt = finiteOr(k.expiresAt) ?? (Number.isFinite(k.durationDays) && Number.isFinite(k.activatedAt) ? k.activatedAt + k.durationDays * 86400000 : null);
   const requestCount = k.requestCount || 0, enabled = k.enabled !== false;
   const state = !enabled ? 'disabled' : effectiveExpiresAt !== null && now >= effectiveExpiresAt ? 'expired' : Number.isFinite(k.requestLimit) && requestCount >= k.requestLimit ? 'quota_exceeded' : Number.isFinite(k.durationDays) && !Number.isFinite(k.activatedAt) ? 'pending' : 'valid';
-  return { ...k, enabled, state, requestCount, effectiveExpiresAt, expiresAt: finiteOr(k.expiresAt), durationDays: finiteOr(k.durationDays), activatedAt: finiteOr(k.activatedAt), requestLimit: finiteOr(k.requestLimit), allowedModels: k.allowedModels ?? null, boundAccountIds: k.boundAccountIds ?? null };
+  return { ...k, enabled, state, requestCount, effectiveExpiresAt, expiresAt: finiteOr(k.expiresAt), durationDays: finiteOr(k.durationDays), activatedAt: finiteOr(k.activatedAt), requestLimit: finiteOr(k.requestLimit), allowedModels: k.allowedModels ?? null, boundAccountIds: k.boundAccountIds ?? null, ...demoTokenFields(k.tokenUsage) };
 }
 function demoActiveKey(rawId) {
   const id = decodeURIComponent(rawId), key = demo.keys.find(k => k.id === id && !k.revokedAt);
@@ -242,7 +250,7 @@ async function demoApi(path, method, data) {
     return count === undefined ? issued[0] : { keys: issued };
   }
   const keyUsageReset = /^\/keys\/([^/]+)\/reset-usage$/.exec(path);
-  if (keyUsageReset && method === 'POST') { const key = demoActiveKey(keyUsageReset[1]); key.requestCount = 0; audit('key.usage_reset', key.label); return clone(demoKeyEntry(key)); }
+  if (keyUsageReset && method === 'POST') { const key = demoActiveKey(keyUsageReset[1]); key.requestCount = 0; key.tokenUsage = {}; audit('key.usage_reset', key.label); return clone(demoKeyEntry(key)); }
   const keyPatch = /^\/keys\/([^/]+)$/.exec(path);
   if (keyPatch && method === 'PATCH') {
     const key = demoActiveKey(keyPatch[1]), { clear = [], ...set } = data;

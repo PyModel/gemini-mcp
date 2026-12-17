@@ -57,10 +57,22 @@ async function toggleRevealKey(k) {
 }
 function keyStateBadge(k) { const [text, tone] = KEY_STATES[k.state] || [k.state || t('unknown'), '']; return badge(text, tone, true, { 'data-key-state': k.state || '' }); }
 const requestCountText = n => `${num(n)} ${n === 1 ? 'request' : 'requests'}`;
+const usdEstimate = v => `≈ $${v > 0 && v < 0.01 ? v.toPrecision(2) : v.toFixed(2)}`;
+const keyTokenTotal = k => (finite(k.inputTokens) ? k.inputTokens : 0) + (finite(k.outputTokens) ? k.outputTokens : 0);
+/* Token counts are gateway estimates and the cost uses operator prices (GATEWAY_TOKEN_PRICES): an estimate, never a bill. */
+function keyTokenLines(k) {
+  if (!keyTokenTotal(k)) return [];
+  const perModel = k.tokenUsage && typeof k.tokenUsage === 'object' ? Object.entries(k.tokenUsage) : [];
+  const cost = finite(k.estimatedCostUsd) ? `${usdEstimate(k.estimatedCostUsd)} estimated` : 'No cost estimate: a model has no price';
+  return el('div', { class: 'key-token-usage', 'data-key-tokens': k.id, title: 'Estimated token counts, priced with GATEWAY_TOKEN_PRICES. Not a bill.' },
+    el('span', { class: 'subline' }, `≈ ${num(k.inputTokens || 0)} in · ${num(k.outputTokens || 0)} out tokens`),
+    perModel.map(([model, t]) => el('span', { class: 'subline' }, `${model}: ${num(t?.input || 0)} in · ${num(t?.output || 0)} out`)),
+    el('span', { class: 'subline' }, cost));
+}
 function keyStatusCell(k) {
   const count = finite(k.requestCount) ? k.requestCount : 0;
   const usage = finite(k.requestLimit) ? `${num(count)} / ${num(k.requestLimit)} requests` : `${requestCountText(count)} · no limit`;
-  return el('div', { class: 'key-meta-cell' }, keyStateBadge(k), el('span', { class: 'subline', 'data-key-usage': k.id }, usage));
+  return el('div', { class: 'key-meta-cell' }, keyStateBadge(k), el('span', { class: 'subline', 'data-key-usage': k.id }, usage), keyTokenLines(k));
 }
 function keyExpiryText(k) {
   if (finite(k.durationDays) && !finite(k.activatedAt)) return `Expires ${num(k.durationDays)} days after first use`;
@@ -83,7 +95,7 @@ function keysPage() {
       el('div', { class: 'endpoint-strip-copy' }, el('span', { class: 'eyebrow' }, 'MCP STREAMABLE HTTP ENDPOINT'), el('div', { class: 'endpoint-url-row' }, mono(mcpUrl), btn([icon('copy'), 'Copy MCP URL'], () => copy(mcpUrl), { id: 'copy-keys-mcp', class: 'compact' }), badge(mcpOn ? 'Enabled' : 'Disabled', mcpOn ? 'teal' : 'amber', false, { id: 'keys-mcp-status' })))),
     el('div', { class: 'endpoint-strip-aside' }, el('span', { class: 'help' }, 'Use the same API key for /v1/* and /mcp.'), link('models', 'Client setup', { class: 'button compact quiet' }))));
   return [endpointStrip,
-    panel('Gateway API keys', 'Limits apply to every API and MCP route. Revoking a key stops access immediately and removes it from this list.', keys === null ? (S.loading ? el('div', { class: 'loading' }, t('loading')) : empty('Keys not loaded', 'Refresh to retry. No credentials are assumed.')) : keys.length ? table([t('label'), 'API key', 'Status', 'Limits', 'Last used', 'Actions'], keys.map(k => {
+    panel('Gateway API keys', 'Limits apply to every API and MCP route. Revoking a key stops access immediately and removes it from this list.', keys === null ? (S.loading ? el('div', { class: 'loading' }, t('loading')) : empty('Keys not loaded', 'Refresh to retry. No credentials are assumed.')) : keys.length ? table([t('label'), 'API key', 'Status and usage', 'Limits', 'Last used', 'Actions'], keys.map(k => {
       const shown = revealedKeys.get(k.id);
       const secretCell = k.copyable === false
         ? el('div', { class: 'key-secret-cell' }, badge('Legacy hashed key'), el('span', { class: 'subline' }, 'Create a new key to enable copying'))
@@ -91,7 +103,7 @@ function keysPage() {
       const actionCell = el('div', { class: 'row key-actions' },
         btn([icon('copy'), 'Copy key'], () => copyApiKey(k), { class: 'compact', 'data-action': 'copy-key', 'data-id': k.id, disabled: k.copyable === false, title: k.copyable === false ? 'Legacy key stored as hash only; create a new key to copy.' : 'Copy full API key to clipboard' }),
         btn('Edit limits', () => editKey(k), { class: 'compact', 'data-action': 'edit-key', 'data-id': k.id, 'aria-label': `Edit limits for ${k.label || k.id}` }),
-        btn('Reset usage', () => resetKeyUsage(k), { class: 'compact', 'data-action': 'reset-key-usage', 'data-id': k.id, disabled: !(k.requestCount > 0), 'aria-label': `Reset usage for ${k.label || k.id}` }),
+        btn('Reset usage', () => resetKeyUsage(k), { class: 'compact', 'data-action': 'reset-key-usage', 'data-id': k.id, disabled: !(k.requestCount > 0 || keyTokenTotal(k) > 0), 'aria-label': `Reset usage for ${k.label || k.id}` }),
         btn('Revoke', () => revokeKey(k), { class: 'compact danger', 'data-action': 'revoke-key', 'data-id': k.id }));
       const labelCell = el('div', { class: 'key-label-cell' }, el('strong', {}, k.label || '—'), el('span', { class: 'subline' }, `Created ${date(k.createdAt)}`));
       return [labelCell, secretCell, keyStatusCell(k), keyLimitsCell(k), date(k.lastUsedAt), actionCell];
@@ -184,7 +196,7 @@ function editKey(k) {
   }, 'Save changes');
 }
 function resetKeyUsage(k) {
-  confirmDialog('Reset usage for this API key?', 'The request count returns to 0, so a key at its request limit works again. Expiry and the other limits do not change.', `${k.label} · ${requestCountText(k.requestCount ?? 0)}`, async () => { await api(`/keys/${encodeURIComponent(k.id)}/reset-usage`, { method: 'POST', data: {} }); await mutationDone('API key usage reset.'); }, 'Reset usage');
+  confirmDialog('Reset usage for this API key?', 'The request count and token usage return to 0, so a key at its request limit works again. Expiry and the other limits do not change.', `${k.label} · ${requestCountText(k.requestCount ?? 0)} · ≈ ${num(keyTokenTotal(k))} tokens`, async () => { await api(`/keys/${encodeURIComponent(k.id)}/reset-usage`, { method: 'POST', data: {} }); await mutationDone('API key usage reset.'); }, 'Reset usage');
 }
 function revokeKey(key) {
   confirmDialog('Revoke this API key?', 'Clients using this key will lose access. This cannot be undone. Create a replacement first if uninterrupted access is needed.', key.preview ? `${key.label} · ${key.preview}` : key.label, async () => { revealedKeys.delete(key.id); await api(`/keys/${encodeURIComponent(key.id)}`, { method: 'DELETE' }); await mutationDone('API key revoked.'); }, 'Revoke key', true);

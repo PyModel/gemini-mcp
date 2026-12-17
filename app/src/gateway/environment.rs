@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::gateway::error::GatewayFault;
-use crate::gateway::state::StateStore;
+use crate::gateway::state::{StateStore, TokenPrices};
 use crate::openai::thinking::DefaultThinkingLevel;
 
 const MAX_ENV_FILE_BYTES: u64 = 64 * 1024;
@@ -330,7 +330,8 @@ pub fn parse_default_thinking_level_env(
     }
 }
 
-/// Loads the `GATEWAY_*` defaults for settings that `state.json` does not set itself.
+/// Loads the `GATEWAY_*` defaults for settings that `state.json` does not set itself, and the
+/// `GATEWAY_TOKEN_PRICES` table, whose bad entries are logged and ignored.
 pub fn apply_settings_env_defaults(
     store: &mut StateStore,
     env: &EnvSnapshot,
@@ -356,6 +357,7 @@ pub fn apply_settings_env_defaults(
         env.get("GATEWAY_EXTENDED_THINKING").as_deref(),
         "INVALID_EXTENDED_THINKING",
     )?;
+    store.runtime_token_prices = TokenPrices::from_env(env);
     Ok(())
 }
 

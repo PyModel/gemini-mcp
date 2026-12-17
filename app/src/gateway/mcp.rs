@@ -529,6 +529,7 @@ impl crate::gateway::http::GatewayApp {
         use crate::gateway::music_gen::execute_music_generation_with_limit;
         use crate::gateway::native_tool_diag::format_mcp_citations_markdown;
         use crate::gateway::provider::{execute_chat_turn, execute_image_generation};
+        use crate::gateway::state::TokenTally;
         use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample, now_iso};
         use crate::gateway::video_gen::execute_video_generation;
 
@@ -646,6 +647,10 @@ impl crate::gateway::http::GatewayApp {
                             ),
                             Err(err) => return McpToolOutcome::InternalFault(err.into()),
                         }
+                        let tokens = TokenTally::turn(&out.turn);
+                        grant
+                            .usage_credit()
+                            .record(&self.store, norm.model.id, tokens);
                         let base_text = if out.turn.content.is_empty() {
                             "(empty response)".to_string()
                         } else {

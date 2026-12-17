@@ -203,3 +203,26 @@ fn thinking_settings_default_from_env_until_state_sets_them() {
     }
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn startup_env_defaults_load_token_prices() {
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join(format!("gemini-gateway-prices-{}", random_hex(8)));
+    let mut store = StateStore::open(&dir, None, OpenMode::CreateIfMissing).unwrap();
+    assert_eq!(store.runtime_token_prices, TokenPrices::default());
+    let env = crate::gateway::environment::EnvSnapshot::from_pairs([(
+        "GATEWAY_TOKEN_PRICES",
+        "gemini-neon=1.25/10,bogus",
+    )]);
+    crate::gateway::environment::apply_settings_env_defaults(&mut store, &env).unwrap();
+    assert_eq!(
+        store.runtime_token_prices.get("gemini-neon"),
+        Some(TokenPrice {
+            input: 1.25,
+            output: 10.0
+        })
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}

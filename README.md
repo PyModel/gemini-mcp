@@ -541,6 +541,12 @@ Counts are written to `state.json` every 5 seconds and at shutdown. Scoped `gskt
 
 MCP async tasks (`gemini_task_start`) belong to the key or scoped token that started them. `gemini_task_status` and `gemini_task_cancel` from any other credential get `TASK_NOT_FOUND`, the same as an unknown task ID. Tasks stored before this change stay visible to every caller.
 
+### Token usage and estimated cost
+
+Each key counts the input and output tokens of every successful text generation, per model: Chat Completions, Responses, Anthropic messages, the Vertex routes and MCP text tools, streamed or not. The counts are the gateway's own estimates (about 3.5 bytes per token), not Google's billing. Output includes reasoning and tool-call arguments. `GET /admin/api/keys` returns `tokenUsage` (per model), `inputTokens`, `outputTokens` and `estimatedCostUsd`. `reset-usage` clears tokens with the request count.
+
+The gateway ships no prices. Set `GATEWAY_TOKEN_PRICES` to USD per million input and output tokens, for example `GATEWAY_TOKEN_PRICES=gemini-neon=1.25/10,gemini-hydrogen=0.3/2.5`. Model names match after canonicalization. The gateway ignores malformed, unknown, negative and repeated entries and logs only their zero-based index at startup. `estimatedCostUsd` is `null` when any model with usage has no price. The cost is an estimate (shown as "≈" in **API keys**) and never affects admission.
+
 ### Model mapping
 
 Map a model name that clients already send to a model this gateway serves, for example `gpt-4o` to `gemini-neon` or `my-coder` to `gemini-carbon@think=high`. Use **Models → Model mapping**, or `GET /admin/api/model-mappings`, `PUT /admin/api/model-mappings/{alias}` with `{"target": "..."}` and `DELETE /admin/api/model-mappings/{alias}` (percent-encode the alias).

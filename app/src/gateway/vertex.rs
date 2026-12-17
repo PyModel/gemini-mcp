@@ -13,6 +13,7 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::gateway::api_auth::UsageCredit;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::http::{GatewayApp, json_response, read_json_object};
 use crate::gateway::pool::AccountPool;
@@ -97,6 +98,7 @@ impl GatewayApp {
         }
         let raw_key = extract_vertex_api_key(headers, query)?;
         let grant = self.authenticate_raw_credential(&raw_key, peer_ip, path)?;
+        let credit = grant.usage_credit();
 
         if path == "/v1beta/models" {
             if method != Method::GET {
@@ -151,7 +153,7 @@ impl GatewayApp {
 
         if is_stream && alt_sse {
             return self
-                .start_vertex_sse_stream(compiled, &pool, path.to_string(), started, slot)
+                .start_vertex_sse_stream(compiled, &pool, path.to_string(), started, slot, credit)
                 .await;
         }
 
@@ -195,6 +197,8 @@ impl GatewayApp {
                         u64::try_from(out.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
                     );
                 }
+                let tokens = compiled.tokens(&out.turn);
+                credit.record(&self.store, compiled.normalized.model.id, tokens);
                 let single = build_vertex_generate_json(
                     &compiled.response_model,
                     &out.turn,
@@ -227,6 +231,7 @@ impl GatewayApp {
         telemetry_path: String,
         started: Instant,
         active_guard: OwnedActiveGuard,
+        credit: UsageCredit,
     ) -> Result<Response, GatewayFault> {
         let prep = prepare_chat_turn(
             &self.store,
@@ -840,6 +845,11 @@ impl GatewayApp {
                     return;
                 }
             };
+            credit.record(
+                &store_mu,
+                compiled.normalized.model.id,
+                compiled.tokens(&turn),
+            );
 
             let mut final_parts: Vec<Value> = Vec::new();
             let tail = compute_unsent_suffix(&turn.content, &emitted_text);
