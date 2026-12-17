@@ -95,7 +95,7 @@ function keysPage() {
       el('div', { class: 'endpoint-strip-copy' }, el('span', { class: 'eyebrow' }, 'MCP STREAMABLE HTTP ENDPOINT'), el('div', { class: 'endpoint-url-row' }, mono(mcpUrl), btn([icon('copy'), 'Copy MCP URL'], () => copy(mcpUrl), { id: 'copy-keys-mcp', class: 'compact' }), badge(mcpOn ? 'Enabled' : 'Disabled', mcpOn ? 'teal' : 'amber', false, { id: 'keys-mcp-status' })))),
     el('div', { class: 'endpoint-strip-aside' }, el('span', { class: 'help' }, 'Use the same API key for /v1/* and /mcp.'), link('models', 'Client setup', { class: 'button compact quiet' }))));
   return [endpointStrip,
-    panel('Gateway API keys', 'Limits apply to every API and MCP route. Revoking a key stops access immediately and removes it from this list.', keys === null ? (S.loading ? el('div', { class: 'loading' }, t('loading')) : empty('Keys not loaded', 'Refresh to retry. No credentials are assumed.')) : keys.length ? table([t('label'), 'API key', 'Status and usage', 'Limits', 'Last used', 'Actions'], keys.map(k => {
+    panel('Gateway API keys', 'Limits apply to every API and MCP route. Revoking a key stops access immediately and removes it from this list.', keys === null ? (S.loading ? el('div', { class: 'loading' }, t('loading')) : empty('Keys not loaded', 'Refresh to retry. No credentials are assumed.')) : keys.length ? el('div', { class: 'keys-table' }, table([t('label'), 'API key', 'Status and usage', 'Limits', 'Last used', 'Actions'], keys.map(k => {
       const shown = revealedKeys.get(k.id);
       const secretCell = k.copyable === false
         ? el('div', { class: 'key-secret-cell' }, badge('Legacy hashed key'), el('span', { class: 'subline' }, 'Create a new key to enable copying'))
@@ -107,7 +107,7 @@ function keysPage() {
         btn('Revoke', () => revokeKey(k), { class: 'compact danger', 'data-action': 'revoke-key', 'data-id': k.id }));
       const labelCell = el('div', { class: 'key-label-cell' }, el('strong', {}, k.label || '—'), el('span', { class: 'subline' }, `Created ${date(k.createdAt)}`));
       return [labelCell, secretCell, keyStatusCell(k), keyLimitsCell(k), date(k.lastUsedAt), actionCell];
-    }), t('keys')) : empty('No active API keys', 'Create a separate key for each client so you can copy or revoke it independently.'))];
+    }), t('keys'))) : empty('No active API keys', 'Create a separate key for each client so you can copy or revoke it independently.'))];
 }
 function keyLocalInput(ms) { return finite(ms) ? new Date(ms - new Date(ms).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : ''; }
 function keyChecklist(name, legend, help, options, selected) {
