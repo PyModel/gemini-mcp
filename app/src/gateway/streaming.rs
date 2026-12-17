@@ -17,8 +17,10 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use crate::gateway::accounts::AccountManager;
+use crate::gateway::api_auth::UsageCredit;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
+use crate::gateway::generate_timeouts::ProgressDeadline;
 use crate::gateway::pool::AccountPool;
 use crate::gateway::provider::{
     CANDIDATE_FINISH_IDLE_TIMEOUT, OpenedCandidateStream, StreamOpenContext,
@@ -29,7 +31,7 @@ use crate::gateway::provider::{
     record_account_turn_success, remaining_budget, resolve_post_text_idle_timeout,
     should_failover_fault,
 };
-use crate::gateway::state::{StateStore, random_hex};
+use crate::gateway::state::{StateStore, TokenTally, random_hex};
 pub(crate) use crate::gateway::streaming_format::OwnedActiveGuard;
 use crate::gateway::streaming_format::{
     AbortTelemetryGuard, ChannelByteStream, SseSender, build_buffered_sse_response,
@@ -44,6 +46,7 @@ use crate::openai::response::{
 };
 use crate::openai::stop_filter::StopSequenceFilter;
 use crate::openai::text_filter::StreamingTextFilter;
+use crate::openai::thinking::ReasoningOutput;
 use crate::openai::tool_nonce::{
     ToolDriftCheck, ToolDriftReason, build_midstream_tool_splice_prompt,
     build_tool_drift_retry_prompt, detect_tool_drift_reason, extract_nonce_tool_calls,
@@ -76,6 +79,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
     normalized: NormalizedChatRequest,
     forced_account_id: Option<&str>,
     active_guard: OwnedActiveGuard,
+    credit: UsageCredit,
 ) -> Result<Response, TurnExecutionError> {
     let started = Instant::now();
     let usage_mode = if raw_body
@@ -127,6 +131,8 @@ pub(crate) async fn start_streaming_chat_or_responses(
                 u64::try_from(out.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
             );
         }
+        let tokens = TokenTally::turn(&out.turn);
+        credit.record(&store_mu, normalized.model.id, tokens);
         return build_buffered_sse_response(
             &route,
             normalized.model.mode_category,
@@ -244,9 +250,12 @@ pub(crate) async fn start_streaming_chat_or_responses(
     let env_bg = env.clone();
     let prompt_chars = prep.prompt_chars;
     let downgrade_backoff_retries = prep.downgrade_backoff_retries;
+    let generic_replies = prep.generic_replies;
+    let mut progress = ProgressDeadline::new(prep.progress_budget);
 
     tokio::spawn(async move {
         let _active_slot = active_guard;
+        let mut deadline = deadline;
         let mut model_flight = ModelInFlightGuard::enter(
             Arc::clone(&telemetry_mu),
             normalized.model.id,
@@ -286,7 +295,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
             let role_evt = format_chat_chunk(
                 &chat_id,
                 created,
-                normalized.model.id,
+                normalized.echo_model(),
                 requested_effort.as_deref(),
                 None,
                 None,
@@ -308,7 +317,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
                     "status": "in_progress",
                     "error": Value::Null,
                     "incomplete_details": Value::Null,
-                    "model": normalized.model.id,
+                    "model": normalized.echo_model(),
                     "output": [],
                     "usage": Value::Null,
                     "parallel_tool_calls": normalized.parallel_tool_calls,
@@ -409,13 +418,15 @@ pub(crate) async fn start_streaming_chat_or_responses(
                                         }
                                         if is_chat
                                             && !splice_mode
+                                            && normalized.reasoning_output
+                                                == ReasoningOutput::Return
                                             && let Some(td) = joined.strip_prefix(&attempt_thought)
                                             && !td.is_empty()
                                         {
                                             let evt = format_chat_chunk(
                                                 &chat_id,
                                                 created,
-                                                normalized.model.id,
+                                                normalized.echo_model(),
                                                 requested_effort.as_deref(),
                                                 None,
                                                 None,
@@ -469,9 +480,11 @@ pub(crate) async fn start_streaming_chat_or_responses(
                                                     ),
                                                 };
                                                 // G-02: pre-commit hold when client tools are active prevents leaking short drift refusals.
-                                                let ready_to_commit = tool_nonce.is_none()
+                                                let ready_to_commit = (tool_nonce.is_none()
                                                     || !emitted_text.is_empty()
-                                                    || tool_end >= PRE_COMMIT_TOOL_BUFFER_BYTES;
+                                                    || tool_end >= PRE_COMMIT_TOOL_BUFFER_BYTES)
+                                                    && !generic_replies
+                                                        .holds(&emitted_text, &final_text);
                                                 if ready_to_commit
                                                     && tool_end > raw_emitted.len()
                                                     && let Some(raw_prefix) =
@@ -498,7 +511,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
                                                                         &chat_id,
                                                                         &msg_item_id,
                                                                         created,
-                                                                        normalized.model.id,
+                                                                        normalized.echo_model(),
                                                                         requested_effort.as_deref(),
                                                                         include_usage,
                                                                         &mut resp_seq,
@@ -534,6 +547,13 @@ pub(crate) async fn start_streaming_chat_or_responses(
                                 }
                             }
                         }
+                        let thought_len = latest_thought.len();
+                        progress.observe(
+                            final_text.len(),
+                            thought_len,
+                            &mut deadline,
+                            &mut h2_stream,
+                        );
                         if stream_err.is_some() || completed || saw_code_exec || stop_matched {
                             break;
                         }
@@ -621,9 +641,10 @@ pub(crate) async fn start_streaming_chat_or_responses(
                 stream_err = Some(e);
             }
 
-            // A-009: empty completion-only stream is still an empty upstream response.
-            if stream_err.is_none() && final_text.is_empty() && !saw_code_exec {
-                stream_err = Some(GatewayFault::new("EMPTY_NATIVE_RESPONSE", 502));
+            // A-009: an empty or canned generic answer is an upstream failure, not content.
+            if stream_err.is_none() && !saw_code_exec {
+                let telem = Some(telemetry_mu.as_ref());
+                stream_err = generic_replies.finished_text_fault(&final_text, telem);
             }
 
             // G-02: streaming tool-drift recovery (early silent retry OR mid-stream tool splice).
@@ -895,6 +916,10 @@ pub(crate) async fn start_streaming_chat_or_responses(
             ),
             Err(_) => eprintln!("stream.telemetry_unavailable"),
         }
+        if let Ok(turn) = &result {
+            let tokens = TokenTally::turn(turn);
+            credit.record(&store_mu, normalized.model.id, tokens);
+        }
 
         let mut turn = match result {
             Ok(turn) => turn,
@@ -904,7 +929,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
                     is_chat,
                     &resp_id,
                     created,
-                    normalized.model.id,
+                    normalized.echo_model(),
                     normalized.parallel_tool_calls,
                     &err,
                     &mut resp_seq,
@@ -936,7 +961,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
             &sse,
             &chat_id,
             created,
-            normalized.model.id,
+            normalized.echo_model(),
             requested_effort.as_deref(),
             native_search.as_ref(),
             native_youtube.as_ref(),

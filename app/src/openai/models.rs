@@ -160,22 +160,33 @@ pub fn lookup_native_model(raw: &str) -> Option<ModelSpec> {
     resolve_native_model_alias(raw).map(|r| r.spec)
 }
 
+/// Creation time (Unix seconds) every model catalog format reports for the native models.
+pub const MODEL_CREATED_UNIX: u64 = 0;
+
+/// Returns the catalog entry whose ID matches `id` exactly; aliases are not resolved.
 #[must_use]
-pub fn models_list_json() -> Value {
-    let data: Vec<Value> = MODEL_SPECS
-        .iter()
-        .map(|spec| {
-            let mut m = Map::new();
-            m.insert("id".into(), Value::String(spec.id.into()));
-            m.insert("object".into(), Value::String("model".into()));
-            m.insert("created".into(), Value::from(0));
-            m.insert("owned_by".into(), Value::String("google".into()));
-            if spec.advertise_context_window {
-                m.insert("context_window".into(), Value::from(spec.context_window));
-            }
-            Value::Object(m)
-        })
-        .collect();
+pub fn listed_model(id: &str) -> Option<&'static ModelSpec> {
+    MODEL_SPECS.iter().find(|spec| spec.id == id)
+}
+
+/// Builds one `OpenAI` model object as listed by `GET /v1/models`.
+#[must_use]
+pub fn openai_model_json(spec: &ModelSpec) -> Value {
+    let mut m = Map::new();
+    m.insert("id".into(), Value::String(spec.id.into()));
+    m.insert("object".into(), Value::String("model".into()));
+    m.insert("created".into(), Value::from(MODEL_CREATED_UNIX));
+    m.insert("owned_by".into(), Value::String("google".into()));
+    if spec.advertise_context_window {
+        m.insert("context_window".into(), Value::from(spec.context_window));
+    }
+    Value::Object(m)
+}
+
+/// Builds the `GET /v1/models` list of `specs`.
+#[must_use]
+pub fn models_list_json(specs: &[&ModelSpec]) -> Value {
+    let data: Vec<Value> = specs.iter().copied().map(openai_model_json).collect();
     json!({
         "object": "list",
         "data": data,

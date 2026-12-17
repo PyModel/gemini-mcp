@@ -18,9 +18,27 @@ use subtle::ConstantTimeEq;
 
 use crate::gateway::environment::check_no_symlink_ancestors;
 use crate::gateway::error::GatewayFault;
+use crate::gateway::generate_timeouts::GenerateTimeouts;
+use crate::gateway::generic_replies::GenericReplies;
+use crate::openai::thinking::{DefaultThinkingLevel, ExtendedThinking, ThinkingPolicy};
 use crate::wire::oauth::OAuthProfile;
 
 mod fs_guard;
+mod key_policy;
+mod key_usage;
+mod keys;
+mod model_mappings;
+
+pub use key_policy::{
+    ClearableField, DAY_MS, KeyCreateRequest, KeyLimits, KeyPatch, MAX_DURATION_DAYS,
+    MAX_KEY_BATCH, canonical_key_model, parse_key_create, parse_key_patch,
+};
+pub use key_usage::{TokenPrice, TokenPrices, TokenTally};
+pub use keys::{ApiKeyRecord, KeyGrant, KeyState};
+pub use model_mappings::{
+    MAX_MODEL_MAPPINGS, MappedModel, ModelMapping, map_model, validate_model_alias,
+    validate_model_target,
+};
 
 #[cfg(unix)]
 use fs_guard::{FileIdentity, file_identity, meta_identity};
@@ -53,33 +71,6 @@ impl fmt::Debug for AdminPasswordRecord {
         f.debug_struct("AdminPasswordRecord")
             .field("salt", &"[redacted]")
             .field("hash", &"[redacted]")
-            .finish()
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiKeyRecord {
-    pub id: String,
-    pub label: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key: Option<String>,
-    pub hash: String,
-    pub created_at: u64,
-    pub last_used_at: Option<u64>,
-    pub revoked_at: Option<u64>,
-}
-
-impl fmt::Debug for ApiKeyRecord {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ApiKeyRecord")
-            .field("id", &self.id)
-            .field("label", &self.label)
-            .field("key", &self.key.as_ref().map(|_| "[redacted]"))
-            .field("hash", &"[redacted]")
-            .field("created_at", &self.created_at)
-            .field("last_used_at", &self.last_used_at)
-            .field("revoked_at", &self.revoked_at)
             .finish()
     }
 }
@@ -125,6 +116,10 @@ pub struct GatewaySettings {
     pub session_ttl_ms: u64,
     #[serde(default = "default_max_sessions")]
     pub max_sessions: u64,
+    #[serde(default)]
+    pub default_thinking_level: DefaultThinkingLevel,
+    #[serde(default = "default_true")]
+    pub extended_thinking_enabled: bool,
 }
 
 fn default_host() -> String {
@@ -178,6 +173,23 @@ impl Default for GatewaySettings {
             downgrade_backoff_retries: 0,
             session_ttl_ms: default_session_ttl_ms(),
             max_sessions: default_max_sessions(),
+            default_thinking_level: DefaultThinkingLevel::Auto,
+            extended_thinking_enabled: true,
+        }
+    }
+}
+
+impl GatewaySettings {
+    /// Operator thinking policy applied to every chat turn.
+    #[must_use]
+    pub fn thinking_policy(&self) -> ThinkingPolicy {
+        ThinkingPolicy {
+            default_level: self.default_thinking_level,
+            extended_thinking: if self.extended_thinking_enabled {
+                ExtendedThinking::Enabled
+            } else {
+                ExtendedThinking::Disabled
+            },
         }
     }
 }
@@ -190,6 +202,12 @@ pub struct StateData {
     pub accounts: Vec<Value>,
     pub keys: Vec<ApiKeyRecord>,
     pub profile: Option<Value>,
+    #[serde(
+        default,
+        rename = "modelMappings",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub model_mappings: Vec<ModelMapping>,
 }
 
 impl Default for StateData {
@@ -217,6 +235,7 @@ impl Default for StateData {
             accounts: Vec::new(),
             keys: Vec::new(),
             profile: None,
+            model_mappings: Vec::new(),
         }
     }
 }
@@ -306,10 +325,20 @@ pub struct StateStore {
     pub queue_wait_ms_default: Option<u64>,
     pub queue_max_pending_default: Option<u64>,
     pub downgrade_backoff_retries_default: Option<u64>,
+    pub default_thinking_level_default: Option<DefaultThinkingLevel>,
+    pub extended_thinking_default: Option<bool>,
+    /// `GATEWAY_TOKEN_PRICES`, used to estimate key costs in the key list.
+    pub runtime_token_prices: TokenPrices,
+    /// `GATEWAY_GENERATE_TIMEOUTS`, per-family overrides of `timeoutMs` for text turns.
+    pub runtime_generate_timeouts: GenerateTimeouts,
+    /// Built-in canned replies plus `GATEWAY_FAILURE_REPLIES`.
+    pub runtime_generic_replies: GenericReplies,
     lock_file: Option<File>,
     #[cfg(unix)]
     pid_identity: Option<FileIdentity>,
     closed: bool,
+    /// Admitted key usage not yet written; see [`StateStore::flush_key_usage`].
+    key_usage_dirty: bool,
 }
 
 impl fmt::Debug for StateStore {
@@ -378,10 +407,16 @@ impl StateStore {
             queue_wait_ms_default: None,
             queue_max_pending_default: None,
             downgrade_backoff_retries_default: None,
+            default_thinking_level_default: None,
+            extended_thinking_default: None,
+            runtime_token_prices: TokenPrices::default(),
+            runtime_generate_timeouts: GenerateTimeouts::default(),
+            runtime_generic_replies: GenericReplies::default(),
             lock_file: None,
             #[cfg(unix)]
             pid_identity: None,
             closed: false,
+            key_usage_dirty: false,
         };
         store.data.admin = store.runtime_admin.clone();
         match fs::symlink_metadata(&store.file) {
@@ -496,6 +531,16 @@ impl StateStore {
             {
                 parsed.downgrade_backoff_retries = d;
             }
+            if !obj.contains_key("defaultThinkingLevel")
+                && let Some(d) = self.default_thinking_level_default
+            {
+                parsed.default_thinking_level = d;
+            }
+            if !obj.contains_key("extendedThinkingEnabled")
+                && let Some(d) = self.extended_thinking_default
+            {
+                parsed.extended_thinking_enabled = d;
+            }
         }
         parsed
     }
@@ -560,132 +605,6 @@ impl StateStore {
             return false;
         };
         scrypt_hex(value, &rt.salt).is_ok_and(|h| ct_eq(&h, &rt.hash))
-    }
-
-    pub fn authenticate(&mut self, key: &str) -> Option<String> {
-        if key.is_empty() || key.len() > 256 {
-            return None;
-        }
-        let hash = sha256_hex(key);
-        for rec in &mut self.data.keys {
-            if rec.revoked_at.is_none() && ct_eq(&hash, &rec.hash) {
-                rec.last_used_at = Some(now_ms());
-                return Some(rec.id.clone());
-            }
-        }
-        None
-    }
-
-    pub fn create_key(&mut self, label: &str) -> Result<Value, GatewayFault> {
-        let trimmed = label.trim();
-        if trimmed.is_empty() || label.len() > 80 {
-            return Err(GatewayFault::bad_request("INVALID_KEY_LABEL"));
-        }
-        let active_count = self
-            .data
-            .keys
-            .iter()
-            .filter(|k| k.revoked_at.is_none())
-            .count();
-        if active_count >= 256 {
-            return Err(GatewayFault::new("KEY_LIMIT", 409));
-        }
-        let prev_keys = self.data.keys.clone();
-        // Keep revoked history bounded so revoking keys frees capacity (`A-014`).
-        while self.data.keys.len() >= 256 {
-            let Some(oldest_revoked) = self
-                .data
-                .keys
-                .iter()
-                .enumerate()
-                .filter(|(_, k)| k.revoked_at.is_some())
-                .min_by_key(|(_, k)| k.revoked_at.unwrap_or(0))
-                .map(|(idx, _)| idx)
-            else {
-                break;
-            };
-            self.data.keys.remove(oldest_revoked);
-        }
-        let secret = format!("gsk_{}", random_base64url(32));
-        let id = format!("key_{}", random_hex(10));
-        let preview = mask_key(Some(&secret));
-        let rec = ApiKeyRecord {
-            id: id.clone(),
-            label: trimmed.to_string(),
-            key: Some(secret.clone()),
-            hash: sha256_hex(&secret),
-            created_at: now_ms(),
-            last_used_at: None,
-            revoked_at: None,
-        };
-        self.data.keys.push(rec);
-        if let Err(err) = self.save() {
-            self.data.keys = prev_keys;
-            return Err(err);
-        }
-        Ok(json!({
-            "id": id,
-            "label": trimmed,
-            "key": secret,
-            "preview": preview,
-            "copyable": true,
-        }))
-    }
-
-    #[must_use]
-    pub fn list_keys(&self) -> Vec<Value> {
-        self.data
-            .keys
-            .iter()
-            .filter(|k| k.revoked_at.is_none())
-            .map(|k| {
-                let copyable = k.key.as_deref().is_some_and(|s| !s.is_empty());
-                json!({
-                    "id": k.id,
-                    "label": k.label,
-                    "createdAt": k.created_at,
-                    "lastUsedAt": k.last_used_at,
-                    "revokedAt": k.revoked_at,
-                    "copyable": copyable,
-                    "preview": mask_key(k.key.as_deref()),
-                })
-            })
-            .collect()
-    }
-
-    pub fn reveal_key(&self, id: &str) -> Result<Value, GatewayFault> {
-        let rec = self
-            .data
-            .keys
-            .iter()
-            .find(|k| k.id == id && k.revoked_at.is_none())
-            .ok_or_else(|| GatewayFault::new("KEY_NOT_FOUND", 404))?;
-        let secret = rec
-            .key
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| GatewayFault::new("KEY_SECRET_UNAVAILABLE", 409))?;
-        Ok(json!({ "id": rec.id, "label": rec.label, "key": secret }))
-    }
-
-    pub fn revoke_key(&mut self, id: &str) -> Result<(), GatewayFault> {
-        let (idx, rec) = self
-            .data
-            .keys
-            .iter_mut()
-            .enumerate()
-            .find(|(_, k)| k.id == id)
-            .ok_or_else(|| GatewayFault::new("KEY_NOT_FOUND", 404))?;
-        let prev = rec.clone();
-        rec.revoked_at.get_or_insert_with(now_ms);
-        rec.key = None;
-        if let Err(err) = self.save() {
-            if let Some(rec) = self.data.keys.get_mut(idx) {
-                *rec = prev;
-            }
-            return Err(err);
-        }
-        Ok(())
     }
 
     pub fn save(&self) -> Result<(), GatewayFault> {
@@ -840,6 +759,8 @@ pub fn validate_settings_value(input: &Value, scope: SettingsScope) -> Result<()
         "downgradeBackoffRetries",
         "sessionTtlMs",
         "maxSessions",
+        "defaultThinkingLevel",
+        "extendedThinkingEnabled",
     ];
     const PARTIAL: &[&str] = &[
         "timeoutMs",
@@ -856,6 +777,8 @@ pub fn validate_settings_value(input: &Value, scope: SettingsScope) -> Result<()
         "maxSessions",
         "maxPromptBytes",
         "maxRequestImages",
+        "defaultThinkingLevel",
+        "extendedThinkingEnabled",
     ];
     let Some(obj) = input.as_object() else {
         return Err(GatewayFault::bad_request("INVALID_SETTINGS"));
@@ -879,8 +802,17 @@ pub fn validate_settings_value(input: &Value, scope: SettingsScope) -> Result<()
                 Some(true) => return Err(GatewayFault::bad_request("UNSUPPORTED_CONTINUATION")),
                 None => return Err(GatewayFault::bad_request("INVALID_SETTINGS")),
             },
-            "allowRemoteImages" | "mcpEnabled" | "nativeYoutubeEnabled" | "prefixCacheEnabled" => {
+            "allowRemoteImages"
+            | "mcpEnabled"
+            | "nativeYoutubeEnabled"
+            | "prefixCacheEnabled"
+            | "extendedThinkingEnabled" => {
                 if !v.is_boolean() {
+                    return Err(GatewayFault::bad_request("INVALID_SETTINGS"));
+                }
+            }
+            "defaultThinkingLevel" => {
+                if v.as_str().and_then(DefaultThinkingLevel::parse).is_none() {
                     return Err(GatewayFault::bad_request("INVALID_SETTINGS"));
                 }
             }

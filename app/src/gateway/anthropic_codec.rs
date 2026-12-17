@@ -9,12 +9,13 @@ use serde_json::{Map, Value, json};
 use crate::gateway::error::GatewayFault;
 use crate::gateway::http::json_response;
 use crate::gateway::security::single_header_str;
-use crate::gateway::state::random_hex;
-use crate::gateway::streaming_format::SseSender;
-use crate::openai::contract::{NormalizedChatRequest, normalize_chat_request};
+use crate::gateway::state::{TokenTally, random_hex};
+use crate::gateway::streaming_format::{SseSender, compute_unsent_suffix};
+use crate::openai::contract::{NormalizedChatRequest, normalize_chat_request_with_policy};
 use crate::openai::models::{ExternalTier, MODEL_SPECS, resolve_anthropic_model_alias};
 use crate::openai::response::TurnResult;
 use crate::openai::stop_filter::parse_stop_sequences;
+use crate::openai::thinking::{ReasoningOutput, ThinkingPolicy, split_think_suffix};
 
 pub(crate) const ANTHROPIC_THINKING_SIGNATURE: &str = "gmc-sig-v1";
 
@@ -43,6 +44,13 @@ pub(crate) struct CompiledAnthropicRequest {
     pub response_model: String,
     pub include_thinking: bool,
     pub input_tokens: u64,
+}
+
+impl CompiledAnthropicRequest {
+    /// Tokens `turn` used: the estimated input and its generated output, at least 1 token.
+    pub(crate) fn tokens(&self, turn: &TurnResult) -> TokenTally {
+        TokenTally::reported(self.input_tokens, turn)
+    }
 }
 
 /// Formats a `GatewayFault` into the native Anthropic JSON error envelope (`G-07`).
@@ -104,6 +112,7 @@ pub(crate) fn extract_anthropic_api_key(headers: &HeaderMap) -> Result<String, G
 pub(crate) fn translate_anthropic_request(
     body: &Value,
     caps: PoolTierCaps,
+    policy: ThinkingPolicy,
 ) -> Result<CompiledAnthropicRequest, GatewayFault> {
     let Some(obj) = body.as_object() else {
         return Err(GatewayFault::bad_request("INVALID_JSON"));
@@ -113,6 +122,7 @@ pub(crate) fn translate_anthropic_request(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| GatewayFault::bad_request("MODEL_REQUIRED").with_param("model"))?;
+    let (raw_model, think_suffix) = split_think_suffix(raw_model)?;
     let mut resolved = resolve_anthropic_model_alias(raw_model)
         .ok_or_else(|| GatewayFault::bad_request("UNSUPPORTED_MODEL").with_param("model"))?;
     // Adaptive flagship degradation: if a Claude client requests Opus/Sonnet and the pool lacks
@@ -146,10 +156,10 @@ pub(crate) fn translate_anthropic_request(
         _ => return Err(GatewayFault::bad_request("INVALID_STREAM")),
     };
 
-    let (thinking_level, include_thinking) = parse_anthropic_thinking(
-        obj.get("thinking"),
-        resolved.default_thinking_level.unwrap_or(2),
-    )?;
+    let (body_level, include_thinking) = parse_anthropic_thinking(obj.get("thinking"))?;
+    let thinking_level =
+        policy.resolve_level(think_suffix, body_level, resolved.default_thinking_level, 2);
+    let include_thinking = include_thinking && policy.reasoning_output() == ReasoningOutput::Return;
     let stop_sequences = parse_stop_sequences(obj.get("stop_sequences"))?;
 
     let mut openai_messages: Vec<Value> = Vec::new();
@@ -235,7 +245,7 @@ pub(crate) fn translate_anthropic_request(
         );
     }
     let chat_body = Value::Object(chat_map);
-    let normalized = normalize_chat_request(&chat_body)?;
+    let normalized = normalize_chat_request_with_policy(&chat_body, policy)?;
 
     let msgs_for_count = crate::openai::tool_protocol::build_turn_messages(&chat_body);
     let prompt_chars = crate::openai::tool_protocol::flatten_messages(&msgs_for_count, None)
@@ -264,28 +274,24 @@ pub(crate) fn translate_anthropic_request(
     })
 }
 
-fn parse_anthropic_thinking(
-    raw: Option<&Value>,
-    default_level: u8,
-) -> Result<(u8, bool), GatewayFault> {
-    let Some(val) = raw else {
-        return Ok((default_level, false));
+/// Returns the level an Anthropic `thinking` block requests (`None` when absent) and whether
+/// the client asked for thinking blocks.
+fn parse_anthropic_thinking(raw: Option<&Value>) -> Result<(Option<u8>, bool), GatewayFault> {
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok((None, false));
     };
-    if val.is_null() {
-        return Ok((default_level, false));
-    }
     let Some(obj) = val.as_object() else {
         return Err(GatewayFault::bad_request("INVALID_THINKING_LEVEL"));
     };
     match obj.get("type").and_then(Value::as_str) {
-        Some("disabled") => Ok((0, false)),
-        Some("adaptive") => Ok((2, true)),
+        Some("disabled") => Ok((Some(0), false)),
+        Some("adaptive") => Ok((Some(2), true)),
         Some("enabled") => {
             let level = match obj.get("budget_tokens").and_then(Value::as_u64) {
                 Some(b) if b < 4096 => 1,
                 _ => 2,
             };
-            Ok((level, true))
+            Ok((Some(level), true))
         }
         _ => Err(GatewayFault::bad_request("INVALID_THINKING_LEVEL")),
     }
@@ -595,6 +601,88 @@ pub(crate) fn build_anthropic_message_json(
             "output_tokens": output_tokens,
         }
     })
+}
+
+/// Ends a streamed message: the answer text not yet sent, each tool call as a `tool_use`
+/// block, then `message_delta` with the stop reason and `message_stop`.
+pub(crate) async fn finish_anthropic_stream(
+    sse: &SseSender,
+    active_block: &mut Option<ActiveBlock>,
+    next_block_idx: &mut usize,
+    emitted_text: &str,
+    turn: &TurnResult,
+) {
+    let tail = compute_unsent_suffix(&turn.content, emitted_text);
+    if !tail.is_empty() && !emit_anthropic_text(sse, active_block, next_block_idx, tail).await {
+        return;
+    }
+    if !close_anthropic_block(sse, active_block).await {
+        return;
+    }
+    for call in &turn.calls {
+        let idx = *next_block_idx;
+        *next_block_idx += 1;
+        let cid = to_anthropic_tool_id(call.get("id").and_then(Value::as_str).unwrap_or(""));
+        let name = call
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let args_str = call
+            .pointer("/function/arguments")
+            .and_then(Value::as_str)
+            .unwrap_or("{}");
+        let start_b = format_anthropic_sse(
+            "content_block_start",
+            &json!({
+                "type": "content_block_start",
+                "index": idx,
+                "content_block": { "type": "tool_use", "id": cid, "name": name, "input": {} }
+            }),
+        );
+        let delta_b = format_anthropic_sse(
+            "content_block_delta",
+            &json!({
+                "type": "content_block_delta",
+                "index": idx,
+                "delta": { "type": "input_json_delta", "partial_json": args_str }
+            }),
+        );
+        let stop_b = format_anthropic_sse(
+            "content_block_stop",
+            &json!({ "type": "content_block_stop", "index": idx }),
+        );
+        if !sse.send(Bytes::from(start_b)).await
+            || !sse.send(Bytes::from(delta_b)).await
+            || !sse.send(Bytes::from(stop_b)).await
+        {
+            return;
+        }
+    }
+
+    let (stop_reason, stop_seq) = if !turn.calls.is_empty() {
+        ("tool_use", Value::Null)
+    } else if let Some(ref seq) = turn.matched_stop_sequence {
+        ("stop_sequence", Value::String(seq.clone()))
+    } else {
+        ("end_turn", Value::Null)
+    };
+    let output_tokens = turn
+        .usage
+        .as_ref()
+        .and_then(|u| u.get("completion_tokens").and_then(Value::as_u64))
+        .unwrap_or(1)
+        .max(1);
+    let md = format_anthropic_sse(
+        "message_delta",
+        &json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": stop_reason, "stop_sequence": stop_seq },
+            "usage": { "output_tokens": output_tokens }
+        }),
+    );
+    let ms_ev = format_anthropic_sse("message_stop", &json!({ "type": "message_stop" }));
+    let _ = sse.send(Bytes::from(md)).await;
+    let _ = sse.send(Bytes::from(ms_ev)).await;
 }
 
 pub(crate) async fn close_anthropic_block(

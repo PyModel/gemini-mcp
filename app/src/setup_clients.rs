@@ -172,32 +172,20 @@ fn resolve_or_create_key(opts: &SetupOptions) -> Result<String, GatewayFault> {
         opts.admin_pw.as_deref(),
         OpenMode::CreateIfMissing,
     )?;
-    if let Some(existing) = store
-        .data
-        .keys
-        .iter()
-        .find(|k| k.revoked_at.is_none() && k.key.as_deref().is_some_and(|s| !s.is_empty()))
-        .and_then(|k| k.key.clone())
-    {
+    if let Some(existing) = store.first_unrestricted_key_secret() {
         return Ok(existing);
     }
     if let Err(err) = store.lock() {
         if err.code == "STATE_IN_USE" {
             return Err(GatewayFault::new("STATE_IN_USE", 503).with_public_message(
-                "Gateway is running and has no API key yet. Create a key in /admin/ (or click Auto-setup Pi & OpenCode there), or pass --key gsk_...",
+                "Gateway is running and has no unrestricted API key yet. Create a key in /admin/ (or click Auto-setup Pi & OpenCode there), or pass --key gsk_...",
             ));
         }
         return Err(err);
     }
     store.reload()?;
     // Re-check after acquiring the exclusive lock in case another process created a key (`A-013`).
-    if let Some(existing) = store
-        .data
-        .keys
-        .iter()
-        .find(|k| k.revoked_at.is_none() && k.key.as_deref().is_some_and(|s| !s.is_empty()))
-        .and_then(|k| k.key.clone())
-    {
+    if let Some(existing) = store.first_unrestricted_key_secret() {
         store.unlock();
         return Ok(existing);
     }

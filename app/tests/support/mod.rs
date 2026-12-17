@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gemini_gateway::gateway::environment::EnvSnapshot;
+use gemini_gateway::gateway::environment::{EnvSnapshot, apply_settings_env_defaults};
 use gemini_gateway::gateway::http::GatewayApp;
 use gemini_gateway::gateway::pool::{AccountPool, PoolPolicy};
 use gemini_gateway::gateway::provider::UpstreamEndpoints;
@@ -94,6 +94,7 @@ pub fn make_gw(
             scopes: default_oauth_scopes(),
         })
     });
+    apply_settings_env_defaults(&mut store, &env).unwrap();
     store.save().unwrap();
     let mut gw = GatewayApp::with_upstream(
         store,

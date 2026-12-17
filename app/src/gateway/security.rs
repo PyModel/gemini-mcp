@@ -7,7 +7,7 @@ use axum::http::HeaderMap;
 use url::Url;
 
 use crate::gateway::error::GatewayFault;
-use crate::gateway::state::{StateStore, ct_eq, now_ms, random_base64url};
+use crate::gateway::state::{ct_eq, now_ms, random_base64url};
 
 const SESSION_TTL_MS: u64 = 8 * 3_600_000;
 
@@ -222,15 +222,6 @@ pub fn check_origin(
         return Err(GatewayFault::new("ORIGIN_REJECTED", 403));
     }
     Ok(())
-}
-
-pub fn api_owner(headers: &HeaderMap, store: &mut StateStore) -> Result<String, GatewayFault> {
-    let auth = single_header_str(headers, "authorization", "INVALID_API_KEY", 401)?
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .ok_or_else(|| GatewayFault::new("INVALID_API_KEY", 401))?;
-    store
-        .authenticate(auth)
-        .ok_or_else(|| GatewayFault::new("INVALID_API_KEY", 401))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

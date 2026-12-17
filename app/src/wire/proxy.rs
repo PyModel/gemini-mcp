@@ -136,7 +136,7 @@ fn split_no_proxy_entry(entry: &str) -> Option<(&str, Option<u16>)> {
     Some((entry, None))
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(s.len());
     let mut rest = s.as_bytes();
     while let Some((&byte, tail)) = rest.split_first() {
