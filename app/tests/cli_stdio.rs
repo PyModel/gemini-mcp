@@ -138,14 +138,21 @@ async fn cancellation_is_scoped_to_the_typed_id_and_notifications_are_silent() {
 
 #[test]
 fn version_on_closed_stdout_reports_a_cli_fault() {
-    let (reader, writer) = std::io::pipe().unwrap();
-    drop(reader);
-    let output = Command::new(env!("CARGO_BIN_EXE_gemini-gateway"))
-        .arg("--version")
-        .env_clear()
-        .stdout(writer)
-        .output()
-        .unwrap();
+    let child = {
+        let _guard = SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        Command::new(env!("CARGO_BIN_EXE_gemini-gateway"))
+            .arg("--version")
+            .env_clear()
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(diagnostic["error"]["code"], "CLI_STDOUT_FAILED");
