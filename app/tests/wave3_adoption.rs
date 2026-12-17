@@ -906,3 +906,79 @@ async fn concurrent_daemon_start_race_is_idempotent_and_preserves_log() {
         String::from_utf8_lossy(&stop_err)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn losing_daemon_start_waits_for_a_slow_booting_winner() {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let tmp = TempDir::new("daemon-slow-winner");
+    let data_dir = tmp.path().join("data");
+    let bin = env!("CARGO_BIN_EXE_gemini-gateway");
+    let init = Command::new(bin)
+        .arg("init")
+        .env("GATEWAY_DATA_DIR", &data_dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "init failed: {init:?}");
+
+    // This process plays the racing winner: it holds the runtime lock and serves /health,
+    // but publishes gateway.pid only after the launcher's own child has lost the lock.
+    let mut winner = StateStore::open(&data_dir, None, OpenMode::OpenExisting).unwrap();
+    winner.lock().unwrap();
+    let health = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = health.local_addr().unwrap().port();
+    let app = axum::Router::new().route(
+        "/health",
+        axum::routing::get(|| async { axum::Json(json!({ "status": "ok" })) }),
+    );
+    tokio::spawn(async move { axum::serve(health, app).await });
+
+    let launcher_dir = data_dir.clone();
+    let launcher = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["start", "--daemon", "--auto-port"])
+            .env("GATEWAY_DATA_DIR", &launcher_dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    });
+
+    let log_path = data_dir.join("gateway.log");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !fs::read_to_string(&log_path).is_ok_and(|log| log.contains("STATE_IN_USE")) {
+        assert!(
+            Instant::now() < deadline,
+            "launcher child never lost the lock"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Model a winner that boots slower than the launcher notices its own child exiting.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let url = format!("http://127.0.0.1:{port}");
+    write_pid_record(
+        &data_dir,
+        &DaemonPidRecord {
+            pid: std::process::id(),
+            host: "127.0.0.1".into(),
+            port,
+            url: url.clone(),
+            log_file: log_path.display().to_string(),
+        },
+    )
+    .unwrap();
+
+    let output = launcher.await.unwrap();
+    assert!(
+        output.status.success(),
+        "losing launcher must report the winner: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["alreadyRunning"], json!(true));
+    assert_eq!(report["pid"], json!(std::process::id()));
+    assert_eq!(report["url"], json!(url));
+    winner.unlock();
+}

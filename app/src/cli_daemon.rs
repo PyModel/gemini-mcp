@@ -29,6 +29,12 @@ pub struct DaemonPidRecord {
     pub log_file: String,
 }
 
+/// How long `start --daemon` waits for a daemon, its own or a racing launcher's, to answer `/health`.
+const DAEMON_START_BUDGET: Duration = Duration::from_secs(4);
+/// How long `start --daemon` waits for a booting lock holder before it spawns its own child.
+const DAEMON_PRESPAWN_WAIT: Duration = Duration::from_secs(2);
+const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Options parsed for `gemini-gateway start`.
 #[derive(Debug, Clone, Default)]
 pub struct StartOptions {
@@ -315,6 +321,28 @@ async fn emit_already_running_if_healthy(
     Ok(None)
 }
 
+/// Waits until `deadline` for a daemon started by another process to answer `/health`.
+/// Returns `None` as soon as no process holds the runtime lock, or when the deadline passes.
+async fn await_racing_daemon(
+    data_dir: &Path,
+    env: &EnvSnapshot,
+    deadline: tokio::time::Instant,
+) -> Result<Option<CliOutcome>, GatewayFault> {
+    loop {
+        match emit_already_running_if_healthy(data_dir, env).await {
+            Ok(Some(outcome)) => return Ok(Some(outcome)),
+            Ok(None) => {}
+            // The lock holder has not yet replaced a stale `gateway.pid`: it is still booting.
+            Err(err) if err.code == "STATE_IN_USE" => {}
+            Err(err) => return Err(err),
+        }
+        if !StateStore::runtime_locked(data_dir)? || tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+    }
+}
+
 pub async fn run_daemon_start(
     opts: &StartOptions,
     env: &EnvSnapshot,
@@ -339,14 +367,9 @@ pub async fn run_daemon_start(
     } else if StateStore::runtime_locked(data_dir)? {
         // Another concurrent `start --daemon` holds the runtime lock and is finishing boot;
         // wait briefly for its PID record and /health instead of spawning a doomed duplicate.
-        for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if let Some(outcome) = emit_already_running_if_healthy(data_dir, env).await? {
-                return Ok(outcome);
-            }
-            if !StateStore::runtime_locked(data_dir)? {
-                break;
-            }
+        let deadline = tokio::time::Instant::now() + DAEMON_PRESPAWN_WAIT;
+        if let Some(outcome) = await_racing_daemon(data_dir, env, deadline).await? {
+            return Ok(outcome);
         }
     }
 
@@ -388,16 +411,20 @@ pub async fn run_daemon_start(
         .map_err(|_| GatewayFault::new("DAEMON_SPAWN_FAILED", 500))?;
     let pid = child.id();
 
-    // Poll up to 4s for the child to write gateway.pid and respond on /health, failing fast
-    // if the spawned child exits early (unless a racing `start --daemon` winner became healthy).
-    for _ in 0..40 {
+    // Wait for the child to write gateway.pid and answer /health. A child that exits early
+    // usually lost the runtime lock to a racing `start --daemon`: report that winner once it is
+    // healthy, and fail fast when no other process holds the lock.
+    let deadline = tokio::time::Instant::now() + DAEMON_START_BUDGET;
+    loop {
         if child.try_wait().ok().flatten().is_some() {
-            if let Some(outcome) = emit_already_running_if_healthy(data_dir, env).await? {
-                return Ok(outcome);
-            }
-            return Err(GatewayFault::new("DAEMON_START_FAILED", 500));
+            return await_racing_daemon(data_dir, env, deadline)
+                .await?
+                .ok_or_else(|| GatewayFault::new("DAEMON_START_FAILED", 500));
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(GatewayFault::new("DAEMON_START_TIMEOUT", 504));
+        }
+        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
         if let Ok(Some(rec)) = read_pid_record(data_dir)
             && rec.pid == pid
             && probe_daemon_health(&rec.url, env).await
@@ -413,13 +440,6 @@ pub async fn run_daemon_start(
             return Ok(CliOutcome::ExitOk);
         }
     }
-    if child.try_wait().ok().flatten().is_some() {
-        if let Some(outcome) = emit_already_running_if_healthy(data_dir, env).await? {
-            return Ok(outcome);
-        }
-        return Err(GatewayFault::new("DAEMON_START_FAILED", 500));
-    }
-    Err(GatewayFault::new("DAEMON_START_TIMEOUT", 504))
 }
 
 pub async fn run_daemon_stop(data_dir: &Path) -> Result<CliOutcome, GatewayFault> {
