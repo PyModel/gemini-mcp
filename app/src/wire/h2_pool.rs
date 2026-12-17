@@ -1,5 +1,6 @@
-//! Bounded multiplexed HTTP/2 client connection pool with active-stream PING keepalives,
-//! idle connection expiry, stale-handle eviction, and full-duplex background request-body upload.
+//! Bounded multiplexed HTTP/2 client connection pool with singleflight dial coalescing,
+//! atomic active-stream/idle-expiry locking, active-stream PING keepalives, stale-handle
+//! eviction, and full-duplex background request-body upload with timeout fault propagation.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -8,13 +9,20 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+use tokio_rustls::TlsConnector;
 use url::Url;
 
 use crate::gateway::error::GatewayFault;
 use crate::wire::proxy::ProxyConfig;
-use crate::wire::transport::{H2Keepalive, H2Stream, map_h2_error, remaining};
+use crate::wire::transport::{
+    H2Keepalive, H2Stream, build_h2_tls_config, establish_connect_tunnel, map_h2_error, remaining,
+};
 
 const MAX_POOLED_CONNS: usize = 32;
 const IDLE_CONN_TTL: Duration = Duration::from_secs(60);
@@ -41,6 +49,39 @@ impl Drop for AbortOnDrop {
         if let Some(h) = self.0.take() {
             h.abort();
         }
+    }
+}
+
+/// Shared state between [`H2Stream`] and a background full-duplex `finish_h2_upload` task so
+/// dynamic deadline extensions (`ProgressDeadline`) apply to the upload and upload deadline
+/// expiry wakes `H2Stream::next_chunk` immediately instead of stalling until turn timeout.
+pub(super) struct UploadWatch {
+    deadline: Arc<Mutex<Instant>>,
+    fault: Arc<Mutex<Option<GatewayFault>>>,
+    rx: watch::Receiver<bool>,
+}
+
+impl UploadWatch {
+    pub(super) fn set_deadline(&self, new_deadline: Instant) {
+        if let Ok(mut dl) = self.deadline.lock() {
+            *dl = new_deadline;
+        }
+    }
+
+    pub(super) fn take_fault(&self) -> Option<GatewayFault> {
+        self.fault.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub(super) async fn wait_failed(&mut self) -> Option<GatewayFault> {
+        if let Some(f) = self.take_fault() {
+            return Some(f);
+        }
+        while self.rx.changed().await.is_ok() {
+            if let Some(f) = self.take_fault() {
+                return Some(f);
+            }
+        }
+        self.take_fault()
     }
 }
 
@@ -124,7 +165,7 @@ pub(super) struct PooledH2Handle {
 }
 
 impl PooledH2Handle {
-    pub(super) fn acquire_stream_guard(&self) -> ActiveStreamGuard {
+    fn acquire_stream_guard(&self) -> ActiveStreamGuard {
         ActiveStreamGuard::acquire(&self.active_streams, &self.last_activity_ms, self.opened_at)
     }
 
@@ -146,53 +187,158 @@ pub(super) enum PooledOpenError {
     Terminal(GatewayFault),
 }
 
-static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
-
-fn pool_map() -> &'static Mutex<HashMap<H2PoolKey, PooledH2Handle>> {
-    static POOL: OnceLock<Mutex<HashMap<H2PoolKey, PooledH2Handle>>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+/// Result of attempting to acquire a pooled connection or join an in-flight dial.
+pub(super) enum PoolAcquire {
+    /// Live pooled handle with an already-acquired `ActiveStreamGuard` (immune to idle expiry).
+    Ready(PooledH2Handle, ActiveStreamGuard),
+    /// Another task is currently dialing this key; wait on this channel then re-acquire.
+    WaitForDial(watch::Receiver<bool>),
+    /// Caller owns the singleflight dial slot for this key.
+    Dial(DialInflightGuard),
 }
 
-pub(super) fn get_pooled_handle(key: &H2PoolKey) -> Option<PooledH2Handle> {
-    let mut map = pool_map().lock().ok()?;
-    let alive = map.get(key).is_some_and(PooledH2Handle::is_alive);
-    if !alive {
-        map.remove(key);
-        return None;
+/// RAII singleflight dial guard guaranteeing waiters are always woken even on error or cancel.
+pub(super) struct DialInflightGuard {
+    key: H2PoolKey,
+    tx: Option<watch::Sender<bool>>,
+}
+
+impl Drop for DialInflightGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            if let Ok(mut state) = pool_state().lock() {
+                state.in_flight_dials.remove(&self.key);
+            }
+            let _ = tx.send(true);
+        }
     }
-    map.get(key).cloned()
+}
+
+#[derive(Default)]
+struct PoolState {
+    conns: HashMap<H2PoolKey, PooledH2Handle>,
+    in_flight_dials: HashMap<H2PoolKey, watch::Receiver<bool>>,
+}
+
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+fn pool_state() -> &'static Mutex<PoolState> {
+    static POOL: OnceLock<Mutex<PoolState>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(PoolState::default()))
+}
+
+/// Atomically acquires a live handle + `ActiveStreamGuard` under the pool lock, joins an in-flight
+/// dial for `key`, or claims the singleflight dial slot.
+pub(super) fn acquire_or_join_dial(key: &H2PoolKey) -> Option<PoolAcquire> {
+    let mut state = pool_state().lock().ok()?;
+    if let Some(handle) = state.conns.get(key) {
+        if handle.is_alive() {
+            let guard = handle.acquire_stream_guard();
+            return Some(PoolAcquire::Ready(handle.clone(), guard));
+        }
+        state.conns.remove(key);
+    }
+    if let Some(rx) = state.in_flight_dials.get(key) {
+        return Some(PoolAcquire::WaitForDial(rx.clone()));
+    }
+    let (tx, rx) = watch::channel(false);
+    state.in_flight_dials.insert(key.clone(), rx);
+    Some(PoolAcquire::Dial(DialInflightGuard {
+        key: key.clone(),
+        tx: Some(tx),
+    }))
 }
 
 pub(super) fn evict_pooled_handle(key: &H2PoolKey, handle_id: u64) {
-    if let Ok(mut map) = pool_map().lock()
-        && map.get(key).is_some_and(|h| h.id == handle_id)
+    if let Ok(mut state) = pool_state().lock()
+        && state.conns.get(key).is_some_and(|h| h.id == handle_id)
     {
-        map.remove(key);
+        state.conns.remove(key);
     }
 }
 
-pub(super) fn insert_pooled_handle(key: H2PoolKey, handle: PooledH2Handle) {
-    let Ok(mut map) = pool_map().lock() else {
-        return;
-    };
-    map.retain(|_, h| h.is_alive());
-    if map.len() >= MAX_POOLED_CONNS && !map.contains_key(&key) {
-        let evict_key = map
-            .iter()
-            .filter(|(_, h)| h.active_streams.load(Ordering::Acquire) == 0)
-            .max_by_key(|(_, h)| h.last_activity_elapsed())
-            .map(|(k, _)| k.clone())
-            .or_else(|| map.keys().next().cloned());
-        if let Some(k) = evict_key {
-            map.remove(&k);
+/// Publishes a newly dialed handle into the pool, atomically acquires the leader's
+/// `ActiveStreamGuard`, removes the singleflight dial marker, and wakes all waiting peers.
+pub(super) fn finish_dial_and_acquire(
+    mut dial_guard: DialInflightGuard,
+    handle: PooledH2Handle,
+) -> ActiveStreamGuard {
+    let active_guard = handle.acquire_stream_guard();
+    if let Ok(mut state) = pool_state().lock() {
+        state.conns.retain(|_, h| h.is_alive());
+        if state.conns.len() >= MAX_POOLED_CONNS && !state.conns.contains_key(&dial_guard.key) {
+            let evict_key = state
+                .conns
+                .iter()
+                .filter(|(_, h)| h.active_streams.load(Ordering::Acquire) == 0)
+                .max_by_key(|(_, h)| h.last_activity_elapsed())
+                .map(|(k, _)| k.clone())
+                .or_else(|| state.conns.keys().next().cloned());
+            if let Some(k) = evict_key {
+                state.conns.remove(&k);
+            }
         }
+        state.conns.insert(dial_guard.key.clone(), handle);
+        state.in_flight_dials.remove(&dial_guard.key);
     }
-    map.insert(key, handle);
+    if let Some(tx) = dial_guard.tx.take() {
+        let _ = tx.send(true);
+    }
+    active_guard
+}
+
+pub(super) async fn dial_pooled_h2(
+    key: H2PoolKey,
+    scheme: &str,
+    bare_host: &str,
+    port: u16,
+    proxy: Option<&ProxyConfig>,
+    deadline: Instant,
+    keepalive: H2Keepalive,
+) -> Result<PooledH2Handle, GatewayFault> {
+    if scheme == "http" {
+        let tcp = tokio::time::timeout(remaining(deadline)?, TcpStream::connect((bare_host, port)))
+            .await
+            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
+            .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+        let _ = tcp.set_nodelay(true);
+        return handshake_pooled_h2(key, tcp, deadline, keepalive).await;
+    }
+
+    let tls_cfg = build_h2_tls_config()?;
+    let server_name = ServerName::try_from(bare_host.to_string())
+        .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+    let connector = TlsConnector::from(tls_cfg);
+
+    if let Some(proxy_cfg) = proxy {
+        let upgraded = establish_connect_tunnel(proxy_cfg, bare_host, port, deadline).await?;
+        let tls = tokio::time::timeout(
+            remaining(deadline)?,
+            connector.connect(server_name, TokioIo::new(upgraded)),
+        )
+        .await
+        .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
+        .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+        handshake_pooled_h2(key, tls, deadline, keepalive).await
+    } else {
+        let tcp = tokio::time::timeout(remaining(deadline)?, TcpStream::connect((bare_host, port)))
+            .await
+            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
+            .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+        let _ = tcp.set_nodelay(true);
+        let tls = tokio::time::timeout(remaining(deadline)?, connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
+            .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+        handshake_pooled_h2(key, tls, deadline, keepalive).await
+    }
 }
 
 /// Performs an HTTP/2 client handshake and spawns a pooled connection driver that runs
-/// PING/PONG stall detection while streams are active and closes cleanly after `IDLE_CONN_TTL`.
+/// PING/PONG stall detection while streams are active and atomically expires idle connections
+/// under the pool lock so no caller can observe an idle-closing handle.
 pub(super) async fn handshake_pooled_h2<S>(
+    key: H2PoolKey,
     stream: S,
     deadline: Instant,
     keepalive: H2Keepalive,
@@ -211,6 +357,7 @@ where
             .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
             .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
 
+    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let opened_at = Instant::now();
     let last_inbound_ms = Arc::new(AtomicU64::new(0));
     let active_streams = Arc::new(AtomicUsize::new(0));
@@ -229,6 +376,7 @@ where
                 std::future::pending::<()>().await;
                 return;
             };
+            let ttl_ms = u64::try_from(IDLE_CONN_TTL.as_millis()).unwrap_or(u64::MAX);
             loop {
                 tokio::time::sleep(keepalive.ping_interval).await;
                 if ka_active.load(Ordering::Acquire) > 0 {
@@ -244,10 +392,23 @@ where
                 } else {
                     let now = u64::try_from(opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
                     let last = ka_activity.load(Ordering::Relaxed);
-                    let idle_ms = now.saturating_sub(last);
-                    let ttl_ms = u64::try_from(IDLE_CONN_TTL.as_millis()).unwrap_or(u64::MAX);
-                    if idle_ms >= ttl_ms {
-                        break;
+                    if now.saturating_sub(last) >= ttl_ms
+                        && let Ok(mut state) = pool_state().lock()
+                    {
+                        // Re-check under the pool lock so a concurrent `acquire_or_join_dial`
+                        // cannot receive a handle that is about to be idle-dropped.
+                        let recheck_now =
+                            u64::try_from(opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let recheck_last = ka_activity.load(Ordering::Relaxed);
+                        if ka_active.load(Ordering::Acquire) == 0
+                            && recheck_now.saturating_sub(recheck_last) >= ttl_ms
+                        {
+                            ka_closed.store(true, Ordering::Release);
+                            if state.conns.get(&key).is_some_and(|h| h.id == conn_id) {
+                                state.conns.remove(&key);
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -259,10 +420,11 @@ where
             () = monitor => {}
         }
         ka_closed.store(true, Ordering::Release);
+        evict_pooled_handle(&key, conn_id);
     });
 
     Ok(PooledH2Handle {
-        id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
+        id: conn_id,
         send_req,
         opened_at,
         last_inbound_ms,
@@ -272,8 +434,13 @@ where
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pooled stream opener with pre-acquired active guard"
+)]
 pub(super) async fn open_stream_on_pooled(
     handle: &PooledH2Handle,
+    active_guard: ActiveStreamGuard,
     method: Method,
     target: &Url,
     headers: HeaderMap,
@@ -285,7 +452,7 @@ pub(super) async fn open_stream_on_pooled(
     let mut ready_send = match tokio::time::timeout(wait, handle.send_req.clone().ready()).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
-            if allow_stale_retry {
+            if allow_stale_retry && !e.is_reset() {
                 return Err(PooledOpenError::Stale);
             }
             return Err(PooledOpenError::Terminal(map_h2_error(&e)));
@@ -297,7 +464,6 @@ pub(super) async fn open_stream_on_pooled(
             )));
         }
     };
-    let active_guard = handle.acquire_stream_guard();
     send_h2_on_sender(
         &mut ready_send,
         method,
@@ -309,6 +475,7 @@ pub(super) async fn open_stream_on_pooled(
         Arc::clone(&handle.last_inbound_ms),
         None,
         Some(active_guard),
+        Some(&handle.closed),
         allow_stale_retry,
     )
     .await
@@ -329,6 +496,7 @@ pub(super) async fn send_h2_on_sender(
     last_inbound_ms: Arc<AtomicU64>,
     conn_guard: Option<AbortOnDrop>,
     active_stream: Option<ActiveStreamGuard>,
+    conn_closed: Option<&AtomicBool>,
     allow_stale_retry: bool,
 ) -> Result<H2Stream, PooledOpenError> {
     let mut req_builder = Request::builder().method(method).uri(target.as_str());
@@ -368,6 +536,7 @@ pub(super) async fn send_h2_on_sender(
                 cap_res = tokio::time::timeout(wait, std::future::poll_fn(|cx| send_stream.poll_capacity(cx))) => {
                     match cap_res {
                         Err(_) => {
+                            send_stream.send_reset(h2::Reason::CANCEL);
                             return Err(PooledOpenError::Terminal(GatewayFault::new(
                                 "NATIVE_TURN_TIMEOUT",
                                 504,
@@ -403,7 +572,8 @@ pub(super) async fn send_h2_on_sender(
             .map_err(|_| PooledOpenError::Terminal(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504)))?
     }
     .map_err(|e| {
-        if allow_stale_retry && (e.is_go_away() || e.is_io()) && !e.is_reset() {
+        let dead_conn = conn_closed.is_some_and(|c| c.load(Ordering::Acquire));
+        if allow_stale_retry && !e.is_reset() && (e.is_go_away() || e.is_io() || dead_conn) {
             PooledOpenError::Stale
         } else {
             PooledOpenError::Terminal(map_h2_error(&e))
@@ -412,16 +582,29 @@ pub(super) async fn send_h2_on_sender(
 
     let status = response.status();
     let resp_headers = response.headers().clone();
-    let upload_guard =
+    let (upload_guard, upload_watch) =
         if upload_offset < payload.len() && !is_early_terminal_rejection(status, &resp_headers) {
-            Some(AbortOnDrop::new(tokio::spawn(finish_h2_upload(
+            let shared_deadline = Arc::new(Mutex::new(deadline));
+            let shared_fault = Arc::new(Mutex::new(None));
+            let (tx, rx) = watch::channel(false);
+            let task = tokio::spawn(finish_h2_upload(
                 send_stream,
                 payload,
                 upload_offset,
-                deadline,
-            ))))
+                Arc::clone(&shared_deadline),
+                Arc::clone(&shared_fault),
+                tx,
+            ));
+            (
+                Some(AbortOnDrop::new(task)),
+                Some(UploadWatch {
+                    deadline: shared_deadline,
+                    fault: shared_fault,
+                    rx,
+                }),
+            )
         } else {
-            None
+            (None, None)
         };
     let body = response.into_body();
     Ok(H2Stream::from_parts(
@@ -434,6 +617,7 @@ pub(super) async fn send_h2_on_sender(
         conn_guard,
         active_stream,
         upload_guard,
+        upload_watch,
     ))
 }
 
@@ -456,12 +640,22 @@ async fn finish_h2_upload(
     mut send_stream: h2::SendStream<Bytes>,
     payload: Bytes,
     mut offset: usize,
-    deadline: Instant,
+    shared_deadline: Arc<Mutex<Instant>>,
+    shared_fault: Arc<Mutex<Option<GatewayFault>>>,
+    notify_tx: watch::Sender<bool>,
 ) {
     while offset < payload.len() {
         let need = payload.len() - offset;
         send_stream.reserve_capacity(need);
-        let Ok(wait) = remaining(deadline) else {
+        let cur_deadline = shared_deadline
+            .lock()
+            .map_or_else(|_| Instant::now(), |g| *g);
+        let Ok(wait) = remaining(cur_deadline) else {
+            if let Ok(mut f) = shared_fault.lock() {
+                *f = Some(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504));
+            }
+            let _ = notify_tx.send(true);
+            send_stream.send_reset(h2::Reason::CANCEL);
             return;
         };
         match tokio::time::timeout(
@@ -481,7 +675,193 @@ async fn finish_h2_upload(
                 }
                 offset += take;
             }
-            _ => return,
+            Err(_) => {
+                // Re-check dynamic deadline in case ProgressDeadline extended it while waiting.
+                let latest = shared_deadline
+                    .lock()
+                    .map_or_else(|_| Instant::now(), |g| *g);
+                if remaining(latest).is_ok() {
+                    continue;
+                }
+                if let Ok(mut f) = shared_fault.lock() {
+                    *f = Some(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504));
+                }
+                let _ = notify_tx.send(true);
+                send_stream.send_reset(h2::Reason::CANCEL);
+                return;
+            }
+            Ok(None | Some(Err(_))) => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use bytes::Bytes;
+    use http::{HeaderMap, Response};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    use crate::gateway::environment::EnvSnapshot;
+    use crate::wire::transport::{H2Keepalive, open_h2_stream};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn singleflight_h2_dial_coalesces_concurrent_cold_requests_and_recovers_stale_close() {
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let conn_no = accepts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    // Brief delay ensures all 8 cold callers truly race on the dial lock.
+                    if conn_no == 1 {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                    }
+                    let Ok(mut conn) = h2::server::handshake(tcp).await else {
+                        return;
+                    };
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        let drop_conn = req.uri().path() == "/kill-conn";
+                        if drop_conn {
+                            // Abruptly close the connection before sending HEADERS to simulate
+                            // an idle/stale pooled connection dying mid-reuse.
+                            return;
+                        }
+                        tokio::spawn(async move {
+                            let mut body = req.into_body();
+                            while let Some(Ok(c)) = body.data().await {
+                                let _ = body.flow_control().release_capacity(c.len());
+                            }
+                            let resp = Response::builder().status(200).body(()).unwrap();
+                            if let Ok(mut send) = respond.send_response(resp, false) {
+                                let _ = send.send_data(Bytes::from_static(b"ok"), true);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+
+        let url = Url::parse(&format!("http://{addr}/ping")).unwrap();
+        let env = EnvSnapshot::default();
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            let u = url.clone();
+            let e = env.clone();
+            joins.push(tokio::spawn(async move {
+                let mut stream = open_h2_stream(
+                    &u,
+                    HeaderMap::new(),
+                    Bytes::from_static(b"hi"),
+                    Duration::from_secs(5),
+                    H2Keepalive::default(),
+                    &e,
+                )
+                .await
+                .unwrap();
+                assert_eq!(stream.status.as_u16(), 200);
+                let _ = stream
+                    .next_chunk(Some(Duration::from_secs(2)))
+                    .await
+                    .unwrap();
+            }));
+        }
+        for j in joins {
+            j.await.unwrap();
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "8 concurrent cold H2 requests must coalesce onto 1 TCP+H2 handshake"
+        );
+
+        // Next request triggers abrupt peer close on the pooled connection, then transparently
+        // redials once and succeeds on a fresh connection.
+        let kill_url = Url::parse(&format!("http://{addr}/kill-conn")).unwrap();
+        let _ = open_h2_stream(
+            &kill_url,
+            HeaderMap::new(),
+            Bytes::new(),
+            Duration::from_secs(3),
+            H2Keepalive::default(),
+            &env,
+        )
+        .await;
+        let mut recovered = open_h2_stream(
+            &url,
+            HeaderMap::new(),
+            Bytes::from_static(b"after-close"),
+            Duration::from_secs(5),
+            H2Keepalive::default(),
+            &env,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.status.as_u16(), 200);
+        let _ = recovered
+            .next_chunk(Some(Duration::from_secs(2)))
+            .await
+            .unwrap();
+        assert!(accepts.load(Ordering::SeqCst) >= 2);
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_background_upload_propagates_timeout_fault_to_next_chunk() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut conn) = h2::server::handshake(tcp).await else {
+                return;
+            };
+            while let Some(Ok((_req, mut respond))) = conn.accept().await {
+                tokio::spawn(async move {
+                    // Send early 200 OK headers and NEVER read/release request body window so the
+                    // >64 KiB background upload stalls until its deadline expires.
+                    let resp = Response::builder().status(200).body(()).unwrap();
+                    let _send = respond.send_response(resp, false);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+
+        let url = Url::parse(&format!("http://{addr}/stalled-upload")).unwrap();
+        let env = EnvSnapshot::default();
+        let big_payload = Bytes::from(vec![b'a'; 256 * 1024]);
+        let mut stream = open_h2_stream(
+            &url,
+            HeaderMap::new(),
+            big_payload,
+            Duration::from_millis(350),
+            H2Keepalive::default(),
+            &env,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stream.status.as_u16(), 200);
+        let t0 = Instant::now();
+        let err = stream
+            .next_chunk(Some(Duration::from_secs(5)))
+            .await
+            .expect_err("stalled background upload must surface NATIVE_TURN_TIMEOUT");
+        assert_eq!(err.code, "NATIVE_TURN_TIMEOUT");
+        assert_eq!(err.http_status(), 504);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "must fail promptly on upload timeout instead of waiting idle: {:?}",
+            t0.elapsed()
+        );
+        srv.abort();
     }
 }
