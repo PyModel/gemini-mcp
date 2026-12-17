@@ -74,6 +74,8 @@ The live end-to-end test runs the CLI and the HTTP gateway on loopback with mock
 - `app/tests/audit_regressions.rs` and `app/tests/hardening_regressions.rs`: regressions for audit findings, named by finding ID (`A-001` and later).
 - `app/tests/wave1_adoption.rs` to `wave4_adoption.rs` and `wave4_edge_cases.rs`: the `G-01` to `G-18` gateway features (nonce tool calls, drift recovery, ROBIN thoughts, multimodal upload, Vertex and Anthropic routes, MCP sessions, scoped tokens, `Fail2Ban`).
 - `app/tests/gateway_hardening_regressions.rs`, `app/tests/media_regressions.rs`, `app/tests/protocol_regressions.rs`, `app/tests/transport_regressions.rs`, and `app/tests/wire_and_filter_regressions.rs`: HTTP hardening, native media generation, multimodal and MCP `2025-11-25` contracts, proxy/Terms RPC diagnostics, and pinned ROBIN wire payload vectors.
+- `app/tests/thinking_regressions.rs`: the `@think=` model suffix, `defaultThinkingLevel` and `extendedThinkingEnabled`, asserted on the encoded native thinking level across Chat, Responses, Anthropic, Vertex and MCP.
+- `app/tests/path_alias_regressions.rs`: `/openai/v1`, `/claude/v1` and `/gemini/v1beta` prefix aliases, `GET /v1/models/{id}` and the Anthropic-format `/claude/v1/models`.
 - `app/tests/property_regressions.rs`: `proptest` properties. Parsers of untrusted bytes or model text never panic, and encoders round-trip.
 - `openai-usage-rs/tests/js_properties.rs`: `proptest` properties of the JavaScript shim, and the check that both `js.rs` copies are identical.
 

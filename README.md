@@ -522,7 +522,9 @@ Two Admin settings control thinking for all clients. `defaultThinkingLevel` (`au
 | `POST /v1/videos/generations` | Veo MP4 video and animated GIF generation |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic Messages API (`x-api-key`, SSE, `tool_use`, thinking deltas, image/PDF blocks) |
 | `GET /v1beta/models`, `POST /v1beta/models/*:generateContent` | Gemini / Vertex AI REST and `:streamGenerateContent?alt=sse` (`x-goog-api-key`) |
-| `GET /v1/models` | Advertised model list |
+| `GET /v1/models`, `GET /v1/models/{id}` | Advertised model list, or one listed model (exact ID; `404 model_not_found` otherwise) |
+| `GET /claude/v1/models`, `GET /claude/v1/models/{id}` | The same models in Anthropic list format (`x-api-key` or Bearer) |
+| `/openai/v1/*`, `/claude/v1/*`, `/gemini/v1beta/*` | Prefix aliases for `/v1/*` and `/v1beta/*`, for clients that need a provider base URL. Same handlers, checks and query string |
 | `POST /mcp`, `GET /mcp`, `DELETE /mcp` | Streamable HTTP MCP (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`): `ask_gemini`, `gemini_search`, `gemini_youtube`, `gemini_generate_image`, `gemini_generate_music`, `gemini_generate_video`, `gemini_quota`, `gemini_task_start` / `status` / `cancel` |
 | `GET /sse`, `POST /messages` | Legacy MCP SSE transport |
 | `GET /health`, `GET /ready` | Liveness and pool readiness probes |

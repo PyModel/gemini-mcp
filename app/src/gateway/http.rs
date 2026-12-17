@@ -42,7 +42,6 @@ use crate::gateway::tokens::ScopedTokenManager;
 use crate::openai::contract::{
     normalize_chat_request_with_policy, normalize_responses_request_with_policy,
 };
-use crate::openai::models::models_list_json;
 use crate::openai::response::{build_chat_completion_json, build_responses_json};
 
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -50,11 +49,13 @@ pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 mod admin_assets;
 mod helpers;
 mod media_routes;
+mod model_routes;
 #[cfg(test)]
 mod tests;
 
 use admin_assets::static_admin_asset;
 pub use admin_assets::{ADMIN_CSS_FILES, ADMIN_JS_FILES};
+pub use helpers::{ApiPathAlias, resolve_api_alias};
 use helpers::{bytes_response, has_bad_uri_encoding};
 pub(super) use helpers::{empty_response, json_response, only_keys, read_json_object};
 
@@ -597,7 +598,7 @@ impl GatewayApp {
             allowed_origins.insert(expected.origin().ascii_serialization());
         }
 
-        let path = full_url.path();
+        let (path, alias) = resolve_api_alias(full_url.path());
         if path != "/health" && path != "/ready" {
             self.last_activity_ms
                 .store(crate::gateway::state::now_ms(), Ordering::Release);
@@ -700,6 +701,13 @@ impl GatewayApp {
             return Ok(self
                 .handle_vertex_api(method, path, full_url.query(), headers, body, peer_ip)
                 .await);
+        }
+
+        if alias == ApiPathAlias::Claude
+            && let Some(route) = model_routes::model_route(path)
+        {
+            let query = full_url.query();
+            return Ok(self.handle_claude_models(method, path, route, query, headers, peer_ip));
         }
 
         if path.starts_with("/v1/") {
@@ -942,8 +950,10 @@ impl GatewayApp {
         if query.is_some() {
             return Err(GatewayFault::bad_request("UNSUPPORTED_QUERY_PARAMETER"));
         }
-        if method == Method::GET && path == "/v1/models" {
-            return Ok(json_response(200, &models_list_json(), &[]));
+        if method == Method::GET
+            && let Some(route) = model_routes::model_route(path)
+        {
+            return Ok(model_routes::openai_models_response(route));
         }
         if !scope.allows_write() {
             return Err(GatewayFault::new("TOKEN_SCOPE_INSUFFICIENT", 403));

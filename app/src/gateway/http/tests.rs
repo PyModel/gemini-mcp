@@ -55,3 +55,42 @@ fn rejects_malformed_percent_encoding_and_control_bytes() {
         assert!(!has_bad_uri_encoding(ok), "{ok:?}");
     }
 }
+
+#[test]
+fn api_alias_prefixes_map_to_their_bare_routes() {
+    for (raw, bare, alias) in [
+        (
+            "/openai/v1/chat/completions",
+            "/v1/chat/completions",
+            ApiPathAlias::OpenAi,
+        ),
+        (
+            "/openai/v1/models/gemini-neon",
+            "/v1/models/gemini-neon",
+            ApiPathAlias::OpenAi,
+        ),
+        ("/claude/v1/messages", "/v1/messages", ApiPathAlias::Claude),
+        ("/claude/v1/models", "/v1/models", ApiPathAlias::Claude),
+        (
+            "/gemini/v1beta/models",
+            "/v1beta/models",
+            ApiPathAlias::Gemini,
+        ),
+        ("/openai/v1", "/v1", ApiPathAlias::OpenAi),
+    ] {
+        assert_eq!(resolve_api_alias(raw), (bare, alias), "{raw}");
+    }
+    for raw in [
+        "/v1/models",
+        "/openai/v1beta/models",
+        "/openai/v1x/models",
+        "/gemini/v1/models",
+        "/claude/v1beta/models",
+        "/claudex/v1/models",
+        "/openai",
+        "/admin/api/overview",
+        "/openai/openai/v1/models",
+    ] {
+        assert_eq!(resolve_api_alias(raw), (raw, ApiPathAlias::Bare), "{raw}");
+    }
+}

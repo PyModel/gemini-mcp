@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use gemini_gateway::gateway::environment::parse_dotenv;
+use gemini_gateway::gateway::http::{ApiPathAlias, resolve_api_alias};
 use gemini_gateway::gateway::native_tool_diag::{
     NativeToolMode, NativeToolTurnTracker, is_safe_web_url, is_thought_summary_status,
 };
@@ -169,6 +170,23 @@ proptest! {
             prop_assert!(raw.starts_with(base));
             prop_assert!(suffix.is_some() || base == raw);
             prop_assert!(suffix.is_none_or(|s| s.level <= 2));
+        }
+    }
+
+    #[test]
+    fn api_alias_rewrite_only_strips_a_known_prefix(
+        prefix in prop_oneof![Just(""), Just("/openai"), Just("/claude"), Just("/gemini")],
+        version in prop_oneof![Just("/v1"), Just("/v1beta"), Just("")],
+        rest in "[/a-z0-9.%-]{0,24}",
+    ) {
+        let raw = format!("{prefix}{version}{rest}");
+        let (path, alias) = resolve_api_alias(&raw);
+        prop_assert!(raw.ends_with(path));
+        if alias == ApiPathAlias::Bare {
+            prop_assert_eq!(path, raw.as_str());
+        } else {
+            prop_assert!(path == "/v1" || path == "/v1beta" || path.starts_with("/v1/") || path.starts_with("/v1beta/"));
+            prop_assert_eq!(raw.len() - path.len(), prefix.len());
         }
     }
 

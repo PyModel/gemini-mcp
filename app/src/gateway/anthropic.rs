@@ -69,13 +69,20 @@ impl GatewayApp {
             .await
         {
             Ok(resp) => resp,
-            Err(fault) => {
-                let retry = (fault.code == "IP_TEMPORARILY_BANNED")
-                    .then(|| self.shield.check_ban_secs(peer_ip))
-                    .flatten();
-                anthropic_error_response(&fault, retry)
-            }
+            Err(fault) => self.anthropic_fault_response(&fault, peer_ip),
         }
+    }
+
+    /// Renders a fault as an Anthropic error, with `retry-after` for a banned peer.
+    pub(crate) fn anthropic_fault_response(
+        &self,
+        fault: &GatewayFault,
+        peer_ip: Option<IpAddr>,
+    ) -> Response {
+        let retry = (fault.code == "IP_TEMPORARILY_BANNED")
+            .then(|| self.shield.check_ban_secs(peer_ip))
+            .flatten();
+        anthropic_error_response(fault, retry)
     }
 
     async fn handle_anthropic_inner(
