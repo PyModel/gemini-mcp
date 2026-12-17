@@ -63,7 +63,71 @@ pub fn build_tool_instruction(
     .join("\n")
 }
 
-/// Flattens normalized Chat messages into `system_text` and `[Conversation]\n...` `user_text`.
+/// Fast UTF-16 code-unit count avoiding per-char decoding on pure ASCII prompts.
+#[must_use]
+pub fn utf16_len(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.encode_utf16().count()
+    }
+}
+
+/// Estimates the flattened prompt UTF-16 code-unit count directly from normalized chat messages
+/// without allocating a full flattened multi-MiB copy (used by Anthropic/Vertex codecs).
+#[must_use]
+pub fn estimate_chat_prompt_utf16_chars(chat_body: &Value) -> usize {
+    let Some(messages) = chat_body.get("messages").and_then(Value::as_array) else {
+        return 0;
+    };
+    let mut total = "[Conversation]\n".len();
+    let mut media_idx = 0usize;
+    for msg in messages {
+        let Some(mo) = msg.as_object() else {
+            continue;
+        };
+        let role = mo.get("role").and_then(Value::as_str).unwrap_or("");
+        total = total.saturating_add(match role {
+            "system" | "developer" => 2,
+            "user" => "[User]\n".len() + 2,
+            "assistant" => "[Assistant]\n".len() + 2,
+            "tool" => CALLER_RESULT_MARKER.len() + 36,
+            _ => 0,
+        });
+        match mo.get("content") {
+            Some(Value::String(s)) => total = total.saturating_add(utf16_len(s)),
+            Some(Value::Array(_)) => {
+                let extracted = extract_text_content_indexed(mo.get("content"), &mut media_idx);
+                total = total.saturating_add(utf16_len(&extracted));
+            }
+            _ => {}
+        }
+        if role == "assistant"
+            && let Some(calls) = mo.get("tool_calls").and_then(Value::as_array)
+        {
+            for call in calls {
+                if let Some(name) = call
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    total = total.saturating_add(utf16_len(name));
+                }
+                if let Some(args) = call
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(Value::as_str)
+                {
+                    total = total.saturating_add(utf16_len(args));
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Flattens normalized Chat messages into `system_text` and `[Conversation]\n...` `user_text`
+/// directly into pre-sized buffers to minimize multi-MiB copies on long prompts.
 pub fn flatten_messages(
     messages: &[Value],
     tool_instruction: Option<&str>,
@@ -71,24 +135,64 @@ pub fn flatten_messages(
     if messages.is_empty() {
         return Err(GatewayFault::bad_request("MESSAGES_REQUIRED"));
     }
-    let mut systems = Vec::new();
-    let mut transcript = Vec::new();
+    let mut est_sys = tool_instruction.map_or(0, |s| s.len() + 2);
+    let mut est_user = "[Conversation]\n".len();
+    for msg in messages {
+        let Some(mo) = msg.as_object() else {
+            continue;
+        };
+        let role = mo.get("role").and_then(Value::as_str).unwrap_or("");
+        let clen = mo
+            .get("content")
+            .and_then(Value::as_str)
+            .map_or(64, str::len);
+        if matches!(role, "system" | "developer") {
+            est_sys = est_sys.saturating_add(clen + 2);
+        } else {
+            est_user = est_user.saturating_add(clen + 24);
+        }
+    }
+    let mut system_text = String::with_capacity(est_sys.min(MAX_PROMPT_CHARS + 1024));
+    let mut user_text = String::with_capacity(est_user.min(MAX_PROMPT_CHARS + 1024));
+    user_text.push_str("[Conversation]\n");
+    let mut has_transcript = false;
     let mut media_idx = 0usize;
     for msg in messages {
         let Some(mo) = msg.as_object() else {
             return Err(GatewayFault::bad_request("INVALID_JSON"));
         };
         let role = mo.get("role").and_then(Value::as_str).unwrap_or("");
-        let content = extract_text_content_indexed(mo.get("content"), &mut media_idx);
+        let direct_str = mo.get("content").and_then(Value::as_str);
+        let owned_content;
+        let content: &str = if let Some(s) = direct_str {
+            s
+        } else {
+            owned_content = extract_text_content_indexed(mo.get("content"), &mut media_idx);
+            &owned_content
+        };
         match role {
             "system" | "developer" => {
                 if !content.is_empty() {
-                    systems.push(content);
+                    if !system_text.is_empty() {
+                        system_text.push_str("\n\n");
+                    }
+                    system_text.push_str(content);
                 }
             }
-            "user" => transcript.push(format!("[User]\n{content}")),
+            "user" => {
+                if has_transcript {
+                    user_text.push_str("\n\n");
+                }
+                user_text.push_str("[User]\n");
+                user_text.push_str(content);
+                has_transcript = true;
+            }
             "assistant" => {
-                let mut block = format!("[Assistant]\n{content}");
+                if has_transcript {
+                    user_text.push_str("\n\n");
+                }
+                user_text.push_str("[Assistant]\n");
+                user_text.push_str(content);
                 if let Some(calls) = mo.get("tool_calls").and_then(Value::as_array)
                     && !calls.is_empty()
                 {
@@ -110,29 +214,41 @@ pub fn flatten_messages(
                     }
                     let serialized =
                         serde_json::to_string(&summaries).unwrap_or_else(|_| "[]".into());
-                    block.push_str(
+                    user_text.push_str(
                         "\n[Prior markdown tool_call fence requests; not execution proof]\n",
                     );
-                    block.push_str(&serialized);
+                    user_text.push_str(&serialized);
                 }
-                transcript.push(block);
+                has_transcript = true;
             }
             "tool" => {
+                if has_transcript {
+                    user_text.push_str("\n\n");
+                }
                 let call_id = mo.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
                 let row = json!({ "tool_call_id": call_id, "content": content });
-                transcript.push(format!("{CALLER_RESULT_MARKER}\n{row}"));
+                user_text.push_str(CALLER_RESULT_MARKER);
+                user_text.push('\n');
+                if let Ok(row_str) = serde_json::to_string(&row) {
+                    user_text.push_str(&row_str);
+                }
+                has_transcript = true;
             }
             _ => return Err(GatewayFault::bad_request("UNSUPPORTED_ROLE")),
         }
+        if system_text.len().saturating_add(user_text.len()) > MAX_PROMPT_CHARS {
+            return Err(GatewayFault::new("PROMPT_TOO_LARGE", 413));
+        }
     }
-    if transcript.is_empty() {
+    if !has_transcript {
         return Err(GatewayFault::bad_request("NON_SYSTEM_MESSAGE_REQUIRED"));
     }
     if let Some(instr) = tool_instruction.filter(|s| !s.is_empty()) {
-        systems.push(instr.to_string());
+        if !system_text.is_empty() {
+            system_text.push_str("\n\n");
+        }
+        system_text.push_str(instr);
     }
-    let system_text = systems.join("\n\n");
-    let user_text = format!("[Conversation]\n{}", transcript.join("\n\n"));
     if system_text.len() + user_text.len() > MAX_PROMPT_CHARS {
         return Err(GatewayFault::new("PROMPT_TOO_LARGE", 413));
     }
