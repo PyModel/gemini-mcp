@@ -13,6 +13,7 @@ use url::Url;
 use crate::gateway::accounts::AccountManager;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
+use crate::gateway::generic_replies::GenericReplies;
 pub use crate::gateway::image_gen::{
     GeneratedImage, MAX_GENERATED_IMAGE_BYTES, execute_image_generation,
     validate_generated_image_url,
@@ -45,6 +46,7 @@ use crate::openai::contract::{
 use crate::openai::response::TurnResult;
 use crate::openai::stop_filter::StopSequenceFilter;
 use crate::openai::text_filter::strip_grounding_span_markers;
+use crate::openai::thinking::ReasoningOutput;
 use crate::openai::tool_nonce::{
     ToolDriftCheck, ToolDriftReason, build_tool_drift_retry_prompt,
     build_tool_instruction_with_nonce, detect_tool_drift_reason, extract_nonce_tool_calls,
@@ -127,7 +129,11 @@ pub(crate) struct PreparedTurn {
     pub request_id: String,
     pub candidates: Vec<CandidateAccount>,
     pub profile: Option<OAuthProfile>,
+    /// Total turn budget: the family override from `GATEWAY_GENERATE_TIMEOUTS`, else `timeoutMs`.
     pub timeout: Duration,
+    /// The family override, which streams apply per content progress instead of in total.
+    pub progress_budget: Option<Duration>,
+    pub generic_replies: GenericReplies,
     pub downgrade_backoff_retries: u64,
     pub max_accounts: usize,
     pub wire_bytes: Bytes,
@@ -150,7 +156,7 @@ pub(crate) fn prepare_chat_turn(
     forced_account_id: Option<&str>,
 ) -> Result<PreparedTurn, TurnExecutionError> {
     let request_id = format!("req_{}", random_hex(12));
-    let (candidates, profile, settings) = {
+    let (candidates, profile, settings, progress_budget, generic_replies) = {
         let store = store_mu
             .lock()
             .map_err(|err| TurnExecutionError::new(err.into(), request_id.clone(), 0))?;
@@ -162,7 +168,9 @@ pub(crate) fn prepare_chat_turn(
             forced_account_id,
         );
         let prof = AccountManager::profile_from_store(&store).ok();
-        (list, prof, settings)
+        let budget = store.runtime_generate_timeouts.get(normalized.model.id);
+        let replies = store.runtime_generic_replies.clone();
+        (list, prof, settings, budget, replies)
     };
     // `0` represents the 256 protocol ceiling per Admin Settings & state.rs (`A-033`).
     let max_images = if settings.max_request_images == 0 {
@@ -321,7 +329,9 @@ pub(crate) fn prepare_chat_turn(
         request_id,
         candidates,
         profile,
-        timeout: Duration::from_millis(settings.timeout_ms),
+        timeout: progress_budget.unwrap_or(Duration::from_millis(settings.timeout_ms)),
+        progress_budget,
+        generic_replies,
         downgrade_backoff_retries: settings.downgrade_backoff_retries,
         max_accounts,
         wire_bytes,
@@ -648,9 +658,11 @@ pub async fn execute_chat_turn(
                 stream_err = Some(e);
             }
 
-            // A-009: completion-only frame with empty text is still an empty upstream response.
-            if stream_err.is_none() && final_text.is_empty() && !saw_code_exec {
-                stream_err = Some(GatewayFault::new("EMPTY_NATIVE_RESPONSE", 502));
+            // A-009: an empty or canned generic answer is an upstream failure, not content.
+            if stream_err.is_none() && !saw_code_exec {
+                stream_err = prep
+                    .generic_replies
+                    .finished_text_fault(&final_text, telemetry_mu);
             }
 
             // Best-effort DeleteConversation cleanup for non-temporary native_youtube turns on both
@@ -938,7 +950,7 @@ pub(crate) fn finalize_turn_result(
     Ok(TurnResult {
         id: format!("chatcmpl-{}", random_hex(12)),
         created,
-        model: normalized.model.id.to_string(),
+        model: normalized.echo_model().to_string(),
         content: extracted.visible_text,
         calls: extracted.tool_calls,
         annotations: Vec::new(),
@@ -949,6 +961,7 @@ pub(crate) fn finalize_turn_result(
         thinking_level: normalized.thinking_level,
         requested_reasoning_effort: normalized.requested_reasoning_effort.clone(),
         reasoning_content: reasoning_content
+            .filter(|_| normalized.reasoning_output == ReasoningOutput::Return)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),

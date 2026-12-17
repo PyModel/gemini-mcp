@@ -21,8 +21,11 @@ use serde_json::Value;
 use url::Url;
 
 use crate::gateway::accounts::AccountManager;
+use crate::gateway::api_auth::UsageCredit;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
+use crate::gateway::generate_timeouts::ProgressDeadline;
+use crate::gateway::generic_replies::GenericReplies;
 use crate::gateway::media_upload::ExtractedMediaItem;
 use crate::gateway::pool::AccountPool;
 use crate::gateway::provider::{
@@ -71,6 +74,9 @@ pub(crate) struct StreamEngineContext {
     pub env: EnvSnapshot,
     pub started: Instant,
     pub deadline: Instant,
+    pub progress_budget: Option<Duration>,
+    pub generic_replies: GenericReplies,
+    pub credit: UsageCredit,
     pub post_text_idle: Duration,
     pub keepalive_interval: Duration,
     pub sse: SseSender,
@@ -107,6 +113,9 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             env: env_bg,
             started,
             deadline,
+            progress_budget,
+            generic_replies,
+            credit,
             post_text_idle,
             keepalive_interval,
             sse,
@@ -156,6 +165,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             recorded: false,
         };
 
+        let (mut deadline, mut progress) = (deadline, ProgressDeadline::new(progress_budget));
         let keepalive_frame = protocol.keepalive_frame();
         if !protocol.emit_prelude(&sse).await {
             return;
@@ -304,9 +314,11 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                                     ),
                                                 };
                                                 // G-02: pre-commit hold when client tools are active prevents leaking short drift refusals.
-                                                let ready_to_commit = tool_nonce.is_none()
+                                                let ready_to_commit = (tool_nonce.is_none()
                                                     || !emitted_text.is_empty()
-                                                    || tool_end >= PRE_COMMIT_TOOL_BUFFER_BYTES;
+                                                    || tool_end >= PRE_COMMIT_TOOL_BUFFER_BYTES)
+                                                    && !generic_replies
+                                                        .holds(&emitted_text, &final_text);
                                                 if ready_to_commit
                                                     && tool_end > raw_emitted.len()
                                                     && let Some(raw_prefix) =
@@ -360,6 +372,12 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                 }
                             }
                         }
+                        progress.observe(
+                            final_text.len(),
+                            thought_acc.as_str().len(),
+                            &mut deadline,
+                            &mut h2_stream,
+                        );
                         if stream_err.is_some() || completed || saw_code_exec || stop_matched {
                             break;
                         }
@@ -449,9 +467,10 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                 stream_err = Some(e);
             }
 
-            // A-009: empty completion-only stream is still an empty upstream response.
-            if stream_err.is_none() && final_text.is_empty() && !saw_code_exec {
-                stream_err = Some(GatewayFault::new("EMPTY_NATIVE_RESPONSE", 502));
+            // A-009: an empty or canned generic answer is an upstream failure, not content.
+            if stream_err.is_none() && !saw_code_exec {
+                stream_err =
+                    generic_replies.finished_text_fault(&final_text, Some(telemetry_mu.as_ref()));
             }
 
             // G-02: streaming tool-drift recovery (early silent retry OR mid-stream tool splice).
@@ -721,6 +740,11 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                 total_retries,
             ),
             Err(_) => eprintln!("stream.telemetry_unavailable"),
+        }
+
+        if let Ok(ref turn) = result {
+            let tokens = protocol.tokens(turn);
+            credit.record(&store_mu, normalized.model.id, tokens);
         }
 
         match result {

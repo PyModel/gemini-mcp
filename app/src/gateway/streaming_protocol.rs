@@ -5,14 +5,16 @@ use bytes::Bytes;
 use serde_json::{Map, Value, json};
 
 use crate::gateway::anthropic_codec::{
-    ActiveBlock, close_anthropic_block, emit_anthropic_text, emit_anthropic_thinking,
-    format_anthropic_sse, to_anthropic_tool_id,
+    ActiveBlock, emit_anthropic_text, emit_anthropic_thinking, finish_anthropic_stream,
+    format_anthropic_sse,
 };
 use crate::gateway::error::GatewayFault;
+use crate::gateway::state::TokenTally;
 use crate::gateway::streaming_format::{
     SseSender, compute_unsent_suffix, emit_chat_terminal_sse, emit_text_delta,
     format_chat_reasoning_chunk, format_chat_role_chunk, format_stream_error_event,
 };
+use crate::gateway::vertex_codec::vertex_error_json;
 use crate::openai::response::{TurnResult, format_responses_event, format_responses_terminal_sse};
 
 pub(crate) const SSE_KEEPALIVE_FRAME: &[u8] = b": keepalive\n\n";
@@ -23,17 +25,18 @@ pub(crate) enum StreamProtocol {
     OpenAiChat {
         chat_id: String,
         created: u64,
-        model_id: &'static str,
+        model_id: String,
         requested_effort: Option<String>,
         native_search: Option<Value>,
         native_youtube: Option<Value>,
         include_usage: bool,
+        include_reasoning: bool,
     },
     OpenAiResponses {
         resp_id: String,
         msg_item_id: String,
         created: u64,
-        model_id: &'static str,
+        model_id: String,
         parallel_tool_calls: bool,
         resp_seq: u64,
         resp_msg_opened: bool,
@@ -76,7 +79,9 @@ impl StreamProtocol {
 
     pub(crate) const fn emits_thoughts(&self) -> bool {
         match self {
-            Self::OpenAiChat { .. } => true,
+            Self::OpenAiChat {
+                include_reasoning, ..
+            } => *include_reasoning,
             Self::OpenAiResponses { .. } => false,
             Self::Anthropic {
                 include_thinking, ..
@@ -84,6 +89,15 @@ impl StreamProtocol {
             Self::Vertex {
                 include_thoughts, ..
             } => *include_thoughts,
+        }
+    }
+
+    pub(crate) fn tokens(&self, turn: &TurnResult) -> TokenTally {
+        match self {
+            Self::OpenAiChat { .. } | Self::OpenAiResponses { .. } => TokenTally::turn(turn),
+            Self::Anthropic { input_tokens, .. } | Self::Vertex { input_tokens, .. } => {
+                TokenTally::reported(*input_tokens, turn)
+            }
         }
     }
 
@@ -331,13 +345,7 @@ impl StreamProtocol {
                 sse.send(Bytes::from(ev)).await;
             }
             Self::Vertex { .. } => {
-                let err_json = json!({
-                    "error": {
-                        "code": err.http_status(),
-                        "message": err.to_string(),
-                        "status": "INTERNAL"
-                    }
-                });
+                let err_json = vertex_error_json(err);
                 sse.send(Bytes::from(format!("data: {err_json}\n\n"))).await;
             }
         }
@@ -359,6 +367,7 @@ impl StreamProtocol {
                 native_search,
                 native_youtube,
                 include_usage,
+                ..
             } => {
                 emit_chat_terminal_sse(
                     sse,
@@ -402,80 +411,8 @@ impl StreamProtocol {
                 next_block_idx,
                 ..
             } => {
-                let tail = compute_unsent_suffix(&turn.content, emitted_text);
-                if !tail.is_empty()
-                    && !emit_anthropic_text(sse, active_block, next_block_idx, tail).await
-                {
-                    return;
-                }
-                if !close_anthropic_block(sse, active_block).await {
-                    return;
-                }
-                for call in &turn.calls {
-                    let idx = *next_block_idx;
-                    *next_block_idx += 1;
-                    let cid =
-                        to_anthropic_tool_id(call.get("id").and_then(Value::as_str).unwrap_or(""));
-                    let name = call
-                        .pointer("/function/name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let args_str = call
-                        .pointer("/function/arguments")
-                        .and_then(Value::as_str)
-                        .unwrap_or("{}");
-                    let start_b = format_anthropic_sse(
-                        "content_block_start",
-                        &json!({
-                            "type": "content_block_start",
-                            "index": idx,
-                            "content_block": { "type": "tool_use", "id": cid, "name": name, "input": {} }
-                        }),
-                    );
-                    let delta_b = format_anthropic_sse(
-                        "content_block_delta",
-                        &json!({
-                            "type": "content_block_delta",
-                            "index": idx,
-                            "delta": { "type": "input_json_delta", "partial_json": args_str }
-                        }),
-                    );
-                    let stop_b = format_anthropic_sse(
-                        "content_block_stop",
-                        &json!({ "type": "content_block_stop", "index": idx }),
-                    );
-                    if !sse.send(Bytes::from(start_b)).await
-                        || !sse.send(Bytes::from(delta_b)).await
-                        || !sse.send(Bytes::from(stop_b)).await
-                    {
-                        return;
-                    }
-                }
-                let (stop_reason, stop_seq) = if !turn.calls.is_empty() {
-                    ("tool_use", Value::Null)
-                } else if let Some(ref seq) = turn.matched_stop_sequence {
-                    ("stop_sequence", Value::String(seq.clone()))
-                } else {
-                    ("end_turn", Value::Null)
-                };
-                let output_tokens = turn
-                    .usage
-                    .as_ref()
-                    .and_then(|u| u.get("completion_tokens").and_then(Value::as_u64))
-                    .unwrap_or(1)
-                    .max(1);
-                let md = format_anthropic_sse(
-                    "message_delta",
-                    &json!({
-                        "type": "message_delta",
-                        "delta": { "stop_reason": stop_reason, "stop_sequence": stop_seq },
-                        "usage": { "output_tokens": output_tokens }
-                    }),
-                );
-                let ms_ev =
-                    format_anthropic_sse("message_stop", &json!({ "type": "message_stop" }));
-                let _ = sse.send(Bytes::from(md)).await;
-                let _ = sse.send(Bytes::from(ms_ev)).await;
+                finish_anthropic_stream(sse, active_block, next_block_idx, emitted_text, &turn)
+                    .await;
             }
             Self::Vertex {
                 response_model,

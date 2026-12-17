@@ -320,7 +320,7 @@ fn classify_error_category(code: &str) -> &'static str {
         "precondition"
     } else if up.contains("TIMEOUT") || up.contains("UNAVAILABLE") || up.contains("CONNECTION") {
         "transient"
-    } else if up.contains("EMPTY") {
+    } else if up.contains("EMPTY") || up.contains("GENERIC") {
         "soft_error"
     } else if up.contains("INVALID") || up.contains("PROTOCOL") || up.contains("STREAM") {
         "protocol"
@@ -351,6 +351,9 @@ pub struct TelemetryStore {
     by_model: BTreeMap<String, ModelCounter>,
     by_account: BTreeMap<String, AccountStats>,
     audit_seq: u64,
+    /// Canned upstream replies treated as failures, by class. Counters, not samples, so an
+    /// outage cannot evict other telemetry.
+    generic_replies: BTreeMap<&'static str, u64>,
 }
 
 impl TelemetryStore {
@@ -465,6 +468,18 @@ impl TelemetryStore {
         while self.failovers.len() > MAX_FAILOVER_SAMPLES {
             self.failovers.pop_back();
         }
+    }
+
+    /// Counts one canned upstream reply of `class` (`failure` or `refusal`).
+    pub fn record_generic_reply(&mut self, class: &'static str) {
+        let count = self.generic_replies.entry(class).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    /// Canned upstream reply counts by class, such as `{"failure": 2}`.
+    #[must_use]
+    pub fn generic_replies_json(&self) -> Value {
+        json!(self.generic_replies)
     }
 
     pub fn record_audit(&mut self, action: &str, target: &str) {

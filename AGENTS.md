@@ -74,6 +74,12 @@ The live end-to-end test runs the CLI and the HTTP gateway on loopback with mock
 - `app/tests/audit_regressions.rs` and `app/tests/hardening_regressions.rs`: regressions for audit findings, named by finding ID (`A-001` and later).
 - `app/tests/wave1_adoption.rs` to `wave4_adoption.rs` and `wave4_edge_cases.rs`: the `G-01` to `G-18` gateway features (nonce tool calls, drift recovery, ROBIN thoughts, multimodal upload, Vertex and Anthropic routes, MCP sessions, scoped tokens, `Fail2Ban`).
 - `app/tests/gateway_hardening_regressions.rs`, `app/tests/media_regressions.rs`, `app/tests/protocol_regressions.rs`, `app/tests/transport_regressions.rs`, and `app/tests/wire_and_filter_regressions.rs`: HTTP hardening, native media generation, multimodal and MCP `2025-11-25` contracts, proxy/Terms RPC diagnostics, and pinned ROBIN wire payload vectors.
+- `app/tests/thinking_regressions.rs`: the `@think=` model suffix, `defaultThinkingLevel` and `extendedThinkingEnabled`, asserted on the encoded native thinking level across Chat, Responses, Anthropic, Vertex and MCP.
+- `app/tests/path_alias_regressions.rs`: `/openai/v1`, `/claude/v1` and `/gemini/v1beta` prefix aliases, `GET /v1/models/{id}` and the Anthropic-format `/claude/v1/models`.
+- `app/tests/key_limit_regressions.rs` and `app/tests/key_scope_regressions.rs`: per-key limits. The first covers derived states, counting, activation, persistence and the key Admin API. The second covers allowed models, filtered model lists, bound accounts and MCP task ownership. Both use the recording upstream and admin harness in `app/tests/key_support/mod.rs`.
+- `app/tests/key_usage_regressions.rs`: per-key token usage on every text protocol (streamed and whole), `GATEWAY_TOKEN_PRICES` costs, null cost for unpriced models, persistence and `reset-usage`. Uses `key_support`.
+- `app/tests/model_mapping_regressions.rs`: model aliases on every protocol, asserted on the native mode and thinking level the upstream receives; alias validation, per-key alias visibility and persistence. Uses `key_support`.
+- `app/tests/upstream_failure_regressions.rs`: canned failure and refusal replies (`UPSTREAM_GENERIC_FAILURE`, `GATEWAY_FAILURE_REPLIES`) across Chat, Responses, Anthropic, Vertex and MCP, streamed hold and release, failover; `GATEWAY_GENERATE_TIMEOUTS` total and per-progress budgets with heartbeat frames. Uses its own scripted mock upstream.
 - `app/tests/property_regressions.rs`: `proptest` properties. Parsers of untrusted bytes or model text never panic, and encoders round-trip.
 - `openai-usage-rs/tests/js_properties.rs`: `proptest` properties of the JavaScript shim, and the check that both `js.rs` copies are identical.
 
@@ -109,10 +115,13 @@ The integration files are close to the 1,000-line cap. When one would go over, s
 - `gateway/http.rs`, `gateway/http/`: the Axum router, request parsing, security headers, embedded admin assets.
 - `gateway/mcp.rs`, `gateway/mcp_tasks.rs`: the `/mcp` JSON-RPC dispatcher and the persisted async task engine.
 - `gateway/provider.rs`, `gateway/streaming.rs`, `gateway/image_gen.rs`: upstream turns, SSE streaming, image generation.
+- `gateway/generic_replies.rs`, `gateway/generate_timeouts.rs`: canned upstream replies treated as failures (with the stream hold), and per-family turn budgets with the stream progress deadline. The four text loops (`provider.rs`, `streaming.rs`, `anthropic.rs`, `vertex.rs`) call them; keep them in step.
 - `gateway/pool.rs`: multi-account routing, cooldowns and failover.
 - `gateway/accounts.rs`, `gateway/accounts_loopback.rs`, `gateway/account_meta.rs`: OAuth login flows, the loopback callback, account metadata.
-- `gateway/state.rs`: `state.json` persistence, API keys, `scrypt`. Writes roll back in memory when the save fails.
-- `gateway/security.rs`: admin session, CSRF, Host and Origin checks, bearer keys.
+- `gateway/state.rs`: `state.json` persistence, `scrypt`. Writes roll back in memory when the save fails. `state/keys.rs` holds API key records and their counted admission; `state/key_policy.rs` parses per-key limits; `state/model_mappings.rs` validates and stores model aliases.
+- `gateway/api_auth.rs`: bearer key and scoped token checks for business routes. Each yields an `ApiGrant` that carries the key's model allowlist and bound accounts.
+- `gateway/model_mapping.rs`: applies a model alias once per request, before model resolution, and serves `/admin/api/model-mappings`.
+- `gateway/security.rs`: admin session, CSRF, Host and Origin checks.
 - `gateway/admin_api.rs`, `gateway/telemetry.rs`, `gateway/environment.rs`, `gateway/error.rs`: admin routes, bounded telemetry, `.env` and `GATEWAY_*` parsing, `GatewayFault`.
 - `openai/`: request normalization (`contract.rs`), model catalog, response builders, tool protocols (`tool_protocol.rs`, `tool_nonce.rs`), structured output.
 - `wire/`: the native Gemini protocol. Protobuf and ROBIN codecs, OAuth PKCE, proxy resolution with the SSRF filter, the `h2` and `hyper` transports.

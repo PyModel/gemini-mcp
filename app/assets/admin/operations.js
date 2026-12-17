@@ -173,7 +173,7 @@ function modelsPage() {
     el('p', { class: 'help', id: 'client-copy-state', role: 'status' }, S.configCopied ? 'Copied in this view, not verified as connected. Run a normal request, then inspect Requests.' : 'Examples are not executed here. No model request is sent automatically.'))));
   const catalogue = panel('Advertised models', 'Reported IDs, not a live access or quota check.', options.length ? options.map(([m]) => el('div', { class: 'model-row' }, el('h3', {}, m), btn([icon('copy'), 'Copy ID'], () => copy(m), { id: `copy-model-${m}`, class: 'quiet' }))) : empty());
   const capabilities = fold('capabilities-details', 'Supported API, prompt tools & limits', body(el('div', { class: 'form-stack' }, notice('Tool calling uses the disclosed prompt protocol, not native structured function calling. The caller executes tools; this console does not.'), el('p', {}, 'Chat Completions and Responses support an explicit text, structured-output, and function subset. Ordinary SSE streams incrementally after a 2,048-byte prefix hold, while structured-output and native_search turns buffer until terminal validation. Replay the complete linked history; opaque continuation is unsupported.'), el('p', {}, 'Token usage reports gateway heuristic estimates (estimated: true), never official Google billing counters. Native search (native_search: true) is a separate explicit opt-in, not OpenAI web_search. Unsupported options fail explicitly.'))), S.capabilitiesOpen, { class: 'panel section-fold' });
-  return [clients, fold('model-catalogue', 'Model IDs', catalogue, false, { class: 'panel section-fold' }), capabilities];
+  return [clients, modelMappingsPanel(), fold('model-catalogue', 'Model IDs', catalogue, false, { class: 'panel section-fold' }), capabilities];
 }
 function playgroundPage() {
   const options = modelOptions();
@@ -195,83 +195,8 @@ function playgroundPage() {
       S.output && el('pre', { id: 'playground-output', tabindex: '0', 'aria-label': 'Test response' }, S.output),
       !S.testBusy && (S.output || S.testError) && el('div', { class: 'actions' }, S.output && btn([icon('copy'), 'Copy response'], () => copy(S.output), { id: 'copy-test-response' }), btn('Clear result', () => { S.output = ''; S.testError = ''; S.testResult = null; updateContent(); }, { id: 'clear-test-result' }), link('requests', 'Request history'))))))];
 }
-async function fetchKeySecret(k) {
-  if (revealedKeys.has(k.id)) return revealedKeys.get(k.id);
-  const result = await api(`/keys/${encodeURIComponent(k.id)}/reveal`, { method: 'POST', data: {} });
-  if (typeof result.key !== 'string' || !result.key) throw { code: 'INVALID_RESPONSE' };
-  return result.key;
-}
-async function copyApiKey(k) {
-  if (!S.authenticated) return;
-  const epoch = S.epoch, routeEpoch = S.routeEpoch, startRoute = S.route;
-  const stale = () => epoch !== S.epoch || routeEpoch !== S.routeEpoch || !S.authenticated || S.route !== startRoute || (Array.isArray(S.keys) && !S.keys.some(item => item.id === k.id && !item.revokedAt));
-  try {
-    if (!revealedKeys.has(k.id) && typeof ClipboardItem === 'function' && navigator.clipboard?.write) {
-      let fetched = '';
-      try {
-        const itemPromise = fetchKeySecret(k).then(v => {
-          if (stale()) throw { code: 'UNAUTHORIZED' };
-          fetched = v;
-          return new Blob([v], { type: 'text/plain' });
-        });
-        itemPromise.catch(() => {});
-        await navigator.clipboard.write([new ClipboardItem({
-          'text/plain': itemPromise,
-        })]);
-        if (!stale()) toast('API key copied to clipboard.');
-        return;
-      } catch (err) {
-        if (stale()) return;
-        if (err && typeof err.code === 'string' && !fetched) { toast(safeError(err)); return; }
-      }
-    }
-    if (stale()) return;
-    const secret = await fetchKeySecret(k);
-    if (stale()) return;
-    let copied = false;
-    try { await navigator.clipboard.writeText(secret); copied = true; } catch { copied = false; }
-    if (stale()) return;
-    if (copied) { toast('API key copied to clipboard.'); return; }
-    toast(t('copyFailed'));
-    const node = el('pre', { tabindex: '0', class: 'key-fallback-secret' }, secret);
-    openDialog('Copy API key', t('copyFailed'), el('div', { class: 'form-stack' }, el('strong', {}, k.label || '—'), node), null);
-    D.cleanup = () => { node.textContent = ''; };
-  } catch (error) { if (!stale()) toast(safeError(error)); }
-}
-async function toggleRevealKey(k) {
-  if (revealedKeys.has(k.id)) { revealedKeys.delete(k.id); updateContent(); return; }
-  if (!S.authenticated) return;
-  const epoch = S.epoch, routeEpoch = S.routeEpoch, startRoute = S.route;
-  const stale = () => epoch !== S.epoch || routeEpoch !== S.routeEpoch || !S.authenticated || S.route !== startRoute || startRoute !== 'keys' || (Array.isArray(S.keys) && !S.keys.some(item => item.id === k.id && !item.revokedAt));
-  try {
-    const secret = await fetchKeySecret(k);
-    if (stale()) return;
-    revealedKeys.set(k.id, secret); updateContent();
-  } catch (error) { if (!stale()) toast(safeError(error)); }
-}
-function keysPage() {
-  const keys = S.keys === null ? null : S.keys.filter(k => !k.revokedAt);
-  const base = gatewayBaseUrl();
-  const mcpUrl = gatewayMcpUrl();
-  const mcpOn = mcpEndpointEnabled();
-  const endpointStrip = el('section', { class: 'panel endpoint-strip' }, el('div', { class: 'endpoint-strip-main' },
-    el('div', { class: 'endpoint-strip-group' },
-      el('div', { class: 'endpoint-strip-copy' }, el('span', { class: 'eyebrow' }, 'OPENAI-COMPATIBLE ENDPOINT'), el('div', { class: 'endpoint-url-row' }, mono(base), btn([icon('copy'), 'Copy Base URL'], () => copy(base), { id: 'copy-keys-base', class: 'compact' }))),
-      el('div', { class: 'endpoint-strip-copy' }, el('span', { class: 'eyebrow' }, 'MCP STREAMABLE HTTP ENDPOINT'), el('div', { class: 'endpoint-url-row' }, mono(mcpUrl), btn([icon('copy'), 'Copy MCP URL'], () => copy(mcpUrl), { id: 'copy-keys-mcp', class: 'compact' }), badge(mcpOn ? 'Enabled' : 'Disabled', mcpOn ? 'teal' : 'amber', false, { id: 'keys-mcp-status' })))),
-    el('div', { class: 'endpoint-strip-aside' }, el('span', { class: 'help' }, 'Use the same API key for /v1/* and /mcp.'), link('models', 'Client setup', { class: 'button compact quiet' }))));
-  return [endpointStrip,
-    panel('Gateway API keys', 'Revoking a key stops access immediately and removes it from this list.', keys === null ? (S.loading ? el('div', { class: 'loading' }, t('loading')) : empty('Keys not loaded', 'Refresh to retry. No credentials are assumed.')) : keys.length ? table([t('label'), 'API key', 'Created', 'Last used', 'Actions'], keys.map(k => {
-      const shown = revealedKeys.get(k.id);
-      const secretCell = k.copyable === false
-        ? el('div', { class: 'key-secret-cell' }, badge('Legacy hashed key'), el('span', { class: 'subline' }, 'Create a new key to enable copying'))
-        : el('div', { class: 'key-secret-cell' }, el('code', { class: `mono key-preview${shown ? ' is-revealed' : ''}`, 'data-key-preview': k.id }, shown || k.preview || 'gsk_••••••••••••'), btn([icon(shown ? 'eyeOff' : 'eye'), shown ? 'Hide' : 'Show'], () => toggleRevealKey(k), { class: 'compact quiet', 'data-action': 'reveal-key', 'data-id': k.id, 'aria-pressed': String(Boolean(shown)), 'aria-label': `${shown ? 'Hide' : 'Show'} ${k.label || ''}`.trim() }));
-      const actionCell = el('div', { class: 'row key-actions' },
-        btn([icon('copy'), 'Copy key'], () => copyApiKey(k), { class: 'compact', 'data-action': 'copy-key', 'data-id': k.id, disabled: k.copyable === false, title: k.copyable === false ? 'Legacy key stored as hash only; create a new key to copy.' : 'Copy full API key to clipboard' }),
-        btn('Revoke', () => revokeKey(k), { class: 'compact danger', 'data-action': 'revoke-key', 'data-id': k.id }));
-      return [k.label || '—', secretCell, date(k.createdAt), date(k.lastUsedAt), actionCell];
-    }), t('keys')) : empty('No active API keys', 'Create a separate key for each client so you can copy or revoke it independently.'))];
-}
-const editableSettings = ['timeoutMs', 'maxConcurrent', 'maxRequestImages', 'queueWaitMs', 'queueMaxPending', 'downgradeBackoffRetries', 'prefixCacheEnabled', 'continuation', 'allowRemoteImages', 'mcpEnabled', 'nativeYoutubeEnabled', 'sessionTtlMs', 'maxSessions'];
+const editableSettings = ['timeoutMs', 'maxConcurrent', 'maxRequestImages', 'queueWaitMs', 'queueMaxPending', 'downgradeBackoffRetries', 'prefixCacheEnabled', 'continuation', 'allowRemoteImages', 'mcpEnabled', 'nativeYoutubeEnabled', 'defaultThinkingLevel', 'extendedThinkingEnabled', 'sessionTtlMs', 'maxSessions'];
+const thinkingLevelOptions = [['auto', 'Auto (model default)'], ['off', 'Off (level 0)'], ['low', 'Low (level 1)'], ['medium', 'Medium (level 2)'], ['high', 'High (level 2)']];
 function readableMilliseconds(value) {
   if (!Number.isInteger(value) || value < 0) return 'Enter whole milliseconds.';
   if (value === 0) return 'Off';
@@ -305,6 +230,8 @@ function settingsPage() {
       key.endsWith('Ms') && el('span', { class: 'help setting-conversion', id: `conversion-${key}` }, readableMilliseconds(draft[key])),
       help && el('span', { class: 'help' }, help));
   };
+  const thinkingSelect = select('setting-defaultThinkingLevel', thinkingLevelOptions, draft.defaultThinkingLevel ?? 'auto', value => changed('defaultThinkingLevel', value));
+  thinkingSelect.disabled = S.settingsBusy; thinkingSelect.setAttribute('aria-describedby', 'default-thinking-help');
   const form = el('form', { id: 'settings-form', class: 'form-stack', onSubmit: event => { event.preventDefault(); saveSettings(); } },
     el('fieldset', {}, el('legend', {}, 'Request limits'), el('div', { class: 'form-grid' }, field('timeoutMs', { min: 1000, max: 600000 }), field('maxConcurrent', { max: 64 }), field('maxRequestImages', { min: '0', max: '256', help: 'The default limit is 24 images. Requests above the limit return HTTP 413. Set 0 to allow up to 256.' }))),
     el('fieldset', {}, el('legend', {}, 'Queue and retries'), el('div', { class: 'form-grid' },
@@ -315,6 +242,8 @@ function settingsPage() {
     el('fieldset', {}, el('legend', {}, 'Remote image URLs'), el('label', { class: 'check-label' }, el('input', { id: 'setting-allowRemoteImages', name: 'allowRemoteImages', type: 'checkbox', role: 'switch', checked: draft.allowRemoteImages === true, disabled: S.settingsBusy, 'aria-describedby': 'remote-images-help', onChange: event => changed('allowRemoteImages', event.target.checked) }), 'Allow remote image URLs'), el('p', { class: 'help', id: 'remote-images-help' }, 'Off by default. When enabled, remote HTTPS image URLs are fetched with DNS SSRF validation and uploaded via OAuth Scotty.')),
     el('fieldset', {}, el('legend', {}, 'MCP endpoint (POST /mcp)'), el('label', { class: 'check-label' }, el('input', { id: 'setting-mcpEnabled', name: 'mcpEnabled', type: 'checkbox', role: 'switch', checked: draft.mcpEnabled !== false, disabled: S.settingsBusy, 'aria-describedby': 'mcp-enabled-help', onChange: event => changed('mcpEnabled', event.target.checked) }), 'Enable MCP Streamable HTTP endpoint'), el('p', { class: 'help', id: 'mcp-enabled-help' }, 'On by default. Exposes ask_gemini, gemini_search, gemini_generate_image, gemini_generate_music, gemini_generate_video, and gemini_quota at POST /mcp using the same Bearer API keys, Origin allowlist, and multi-account pool. Save to apply to new requests.')),
     el('fieldset', {}, el('legend', {}, 'Native YouTube analysis (native_youtube)'), el('label', { class: 'check-label' }, el('input', { id: 'setting-nativeYoutubeEnabled', name: 'nativeYoutubeEnabled', type: 'checkbox', role: 'switch', checked: draft.nativeYoutubeEnabled === true, disabled: S.settingsBusy, 'aria-describedby': 'native-youtube-help native-youtube-risk', onChange: event => changed('nativeYoutubeEnabled', event.target.checked) }), 'Enable Native YouTube video analysis'), el('p', { class: 'help', id: 'native-youtube-help' }, 'Enables native_youtube on /v1/* and gemini_youtube on POST /mcp for new requests. Regular chats and native_search still use temporary chats.'), notice('Google enables all native tools for each native_youtube turn. Limit access to trusted callers or use a dedicated Google account.', 'amber', { id: 'native-youtube-risk' })),
+    el('fieldset', {}, el('legend', {}, 'Thinking'), el('label', {}, 'Default thinking level', thinkingSelect), el('p', { class: 'help', id: 'default-thinking-help' }, 'Applies only to requests without a thinking control: reasoning_effort, reasoning.effort, thinking_level, Anthropic thinking, Vertex thinkingConfig, an effort model suffix such as -low, or @think=<level>. Auto keeps the model default.'),
+      el('label', { class: 'check-label' }, el('input', { id: 'setting-extendedThinkingEnabled', name: 'extendedThinkingEnabled', type: 'checkbox', role: 'switch', checked: draft.extendedThinkingEnabled !== false, disabled: S.settingsBusy, 'aria-describedby': 'extended-thinking-help', onChange: event => changed('extendedThinkingEnabled', event.target.checked) }), 'Enable extended thinking'), el('p', { class: 'help', id: 'extended-thinking-help' }, 'On by default. When off, every chat turn runs at thinking level 0 and returns no reasoning or thinking text, whatever the request asks for.')),
     el('fieldset', {}, el('legend', {}, 'Prefix cache (unavailable in current build)'), el('label', { class: 'check-label' }, el('input', { id: 'setting-prefixCacheEnabled', name: 'prefixCacheEnabled', type: 'checkbox', role: 'switch', checked: draft.prefixCacheEnabled === true, disabled: true, 'aria-describedby': 'prefix-cache-help', onChange: event => changed('prefixCacheEnabled', event.target.checked) }), 'Enable stateless prefix-cache continuation'), el('p', { class: 'help', id: 'prefix-cache-help' }, 'This build sends the full context with each turn.')),
     el('div', { class: 'capability-fact', id: 'setting-continuation' }, el('strong', {}, 'Opaque continuation: unsupported'), el('p', { class: 'help' }, 'Clients must replay the conversation history. The gateway does not summarize it.')),
     el('p', { class: 'help', id: 'draft-state', role: 'status' }, settingsDirty() ? 'Your draft stays here when you change pages.' : 'No unsaved changes.'),
@@ -324,7 +253,7 @@ function settingsPage() {
     el('p', { class: 'help', id: 'diagnostics-snapshot' }, S.diagnosticsAt ? 'Read at: ' + date(S.diagnosticsAt) : 'Not loaded. No background diagnostic request.'),
     el('div', { class: 'actions' }, btn(S.diagnostics ? 'Refresh diagnostics' : 'Load diagnostics', loadDiagnostics, { id: 'load-diagnostics', disabled: Boolean(S.diagnosticsBusy) }), btn([icon('download'), 'Export diagnostics'], () => download('diagnostics', { demo: DEMO, snapshotAt: S.diagnosticsAt, diagnostics: S.diagnostics }), { id: 'export-diagnostics', disabled: !S.diagnostics })),
     S.diagnostics && fold('diagnostics-details', 'Sanitized diagnostic JSON', el('pre', { id: 'diagnostics-output', tabindex: '0' }, JSON.stringify(S.diagnostics, null, 2)), S.diagnosticsOpen), S.diagnosticsError && notice(S.diagnosticsError, 'rose', { role: 'alert' }))));
-  return [panel('Resource limits', 'Changes apply only when saved.', body(form)), fold('advanced', 'Advanced', el('div', { class: 'stack' }, btn('Reload saved admin data', () => refresh(), { id: 'refresh' }), el('p', { class: 'help' }, 'Reloads local records only; use Refresh all on Accounts to read Google usage.'), panel('Runtime facts', null, body(definition([['Version', S.overview.version], ['Transport', mono(S.overview.mode)], ['Tool protocol', mono(S.overview.toolProtocol)], ['MCP endpoint', settings.mcpEnabled === false ? 'Disabled' : mono(gatewayMcpUrl())], ['Native YouTube', settings.nativeYoutubeEnabled === true ? 'Enabled' : 'Disabled'], ['Prefix cache', settings.prefixCacheEnabled === true ? 'Enabled' : 'Disabled'], ['Burst queueing', settings.queueWaitMs > 0 ? mono(`${settings.queueWaitMs} ms · max ${settings.queueMaxPending ?? 16}`) : 'Disabled'], ['Downgrade backoff', settings.downgradeBackoffRetries > 0 ? mono(`${settings.downgradeBackoffRetries}x`) : 'Disabled'], ['Bind host', mono(settings.host)], ['Port', mono(settings.port)], ['Maximum body size', finite(settings.maxBodyBytes) ? `${num(settings.maxBodyBytes)} bytes` : 'Not supplied']]))), diagnostics), false, { class: 'panel advanced-area' })];
+  return [panel('Resource limits', 'Changes apply only when saved.', body(form)), fold('advanced', 'Advanced', el('div', { class: 'stack' }, btn('Reload saved admin data', () => refresh(), { id: 'refresh' }), el('p', { class: 'help' }, 'Reloads local records only; use Refresh all on Accounts to read Google usage.'), panel('Runtime facts', null, body(definition([['Version', S.overview.version], ['Transport', mono(S.overview.mode)], ['Tool protocol', mono(S.overview.toolProtocol)], ['MCP endpoint', settings.mcpEnabled === false ? 'Disabled' : mono(gatewayMcpUrl())], ['Native YouTube', settings.nativeYoutubeEnabled === true ? 'Enabled' : 'Disabled'], ['Thinking', settings.extendedThinkingEnabled === false ? 'Disabled (level 0)' : mono(`default ${settings.defaultThinkingLevel ?? 'auto'}`)], ['Prefix cache', settings.prefixCacheEnabled === true ? 'Enabled' : 'Disabled'], ['Burst queueing', settings.queueWaitMs > 0 ? mono(`${settings.queueWaitMs} ms · max ${settings.queueMaxPending ?? 16}`) : 'Disabled'], ['Downgrade backoff', settings.downgradeBackoffRetries > 0 ? mono(`${settings.downgradeBackoffRetries}x`) : 'Disabled'], ['Bind host', mono(settings.host)], ['Port', mono(settings.port)], ['Maximum body size', finite(settings.maxBodyBytes) ? `${num(settings.maxBodyBytes)} bytes` : 'Not supplied']]))), diagnostics), false, { class: 'panel advanced-area' })];
 }
 function settingsDirty() { return Boolean(S.draft && Object.keys(S.draft).some(key => editableSettings.includes(key) && S.draft[key] !== S.settings?.[key])); }
 async function saveSettings() {
@@ -811,20 +740,6 @@ async function addAccount(event) {
     void pollOAuth(attempt);
   } catch (error) { if (!attempt.stopped && attempt.epoch === S.epoch) oauthFailure(attempt, error.name === 'AbortError' ? 'OAUTH_START_TIMEOUT' : error.code, safeError(error)); }
   finally { clearTimeout(timeout); }
-}
-function createKey() {
-  labelDialog('Create an API key', 'Name the client or tool that will use this key (for example: OpenCode, Pi Agent, or Cursor).', '', 'Create key', async label => {
-    const epoch = S.epoch; const result = await api('/keys', { method: 'POST', data: { label } }); if (epoch !== S.epoch || !S.authenticated) return false;
-    if (!result.key || !result.id) throw { code: 'INVALID_RESPONSE' };
-    const secret = String(result.key);
-    const secretNode = el('pre', { id: 'created-key-secret', tabindex: '0', 'aria-label': 'API key secret' }, secret);
-    openDialog('API key ready', 'Copy this key into your client. You can also copy or reveal it anytime from API keys on this gateway; it is not written to browser storage, diagnostics, URLs or examples.', el('div', { class: 'form-stack' }, DEMO && badge('SYNTHETIC DEMO KEY · NOT VALID', 'amber'), el('div', { class: 'dialog-context' }, el('strong', {}, label)), secretNode, btn([icon('copy'), 'Copy API key'], () => copy(secret), { id: 'copy-created-key' }), btn('Continue to client setup', () => { closeDialog(); goto('models'); }, { id: 'continue-key-setup', class: 'primary' })), null);
-    D.cleanup = () => { secretNode.textContent = ''; }; toast('API key created.');
-    await refresh(); return false;
-  });
-}
-function revokeKey(key) {
-  confirmDialog('Revoke this API key?', 'Clients using this key will lose access. This cannot be undone. Create a replacement first if uninterrupted access is needed.', key.preview ? `${key.label} · ${key.preview}` : key.label, async () => { revealedKeys.delete(key.id); await api(`/keys/${encodeURIComponent(key.id)}`, { method: 'DELETE' }); await mutationDone('API key revoked.'); }, 'Revoke key', true);
 }
 function reviewPlayground() {
   if (S.testBusy || !S.prompt.trim() || !S.testModel || !modelOptions().some(([m]) => m === S.testModel)) return;

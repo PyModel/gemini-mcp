@@ -17,13 +17,17 @@ use crate::gateway::account_meta::{
 use crate::gateway::accounts::{
     AccountManager, LoginSideEffects, record_login_side_effects, start_login_with_loopback_opts,
 };
+use crate::gateway::api_auth::ApiGrant;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::http::{
     GatewayApp, PACKAGE_VERSION, json_response, only_keys, read_json_object,
 };
 use crate::gateway::security::{CookieAction, check_origin, is_loopback_ip, single_header_str};
-use crate::gateway::state::{ct_eq, scrypt_hex};
+use crate::gateway::state::{ct_eq, now_ms, parse_key_create, parse_key_patch, scrypt_hex};
 use crate::openai::models::{NATIVE_MODELS, lookup_native_model};
+
+/// Body cap for key create and patch: room for full model and account lists.
+const KEY_POLICY_BODY_LIMIT: usize = 65_536;
 
 impl GatewayApp {
     pub(super) fn overview_json(&self) -> Result<Value, GatewayFault> {
@@ -55,6 +59,7 @@ impl GatewayApp {
         let failovers = telem.failovers_json();
         let audit = telem.audit_json();
         let model_telemetry = telem.model_telemetry_json();
+        let generic_replies = telem.generic_replies_json();
         drop(telem);
         let loopback_bind = matches!(self.bind_host.as_str(), "127.0.0.1" | "::1" | "localhost");
         Ok(json!({
@@ -79,6 +84,7 @@ impl GatewayApp {
                 "p95Ms": p95,
                 "totalRequests": total_reqs,
                 "totalErrors": total_errs,
+                "genericReplies": generic_replies,
             },
             "capabilities": {
                 "setupClients": loopback_bind,
@@ -405,6 +411,7 @@ impl GatewayApp {
                         "chat",
                         "/admin/api/accounts/test",
                         &test_body,
+                        &ApiGrant::unrestricted(),
                         Some(id),
                     )
                     .await;
@@ -552,12 +559,19 @@ impl GatewayApp {
         }
 
         if method == Method::POST && path == "/admin/api/keys" {
-            let parsed = read_json_object(headers, body, 4096, false).await?;
-            only_keys(&parsed, &["label"])?;
-            let label = parsed.get("label").and_then(Value::as_str).unwrap_or("");
-            let mut store = self.store.lock()?;
-            let created = store.create_key(label)?;
-            return Ok(json_response(201, &created, &[]));
+            let parsed = read_json_object(headers, body, KEY_POLICY_BODY_LIMIT, false).await?;
+            let request = parse_key_create(&parsed, now_ms())?;
+            let issued = self.store.lock()?.create_keys(&request)?;
+            // Without `count` the reply keeps the single-key shape older clients read.
+            let reply = if request.count.is_some() {
+                json!({ "keys": issued })
+            } else {
+                issued
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| GatewayFault::new("INTERNAL_ERROR", 500))?
+            };
+            return Ok(json_response(201, &reply, &[]));
         }
 
         if let Some(rest) = path.strip_prefix("/admin/api/keys/") {
@@ -571,11 +585,34 @@ impl GatewayApp {
                 let store = self.store.lock()?;
                 return Ok(json_response(200, &store.reveal_key(id)?, &[]));
             }
+            if let Some(id) = rest.strip_suffix("/reset-usage")
+                && method == Method::POST
+                && !id.is_empty()
+                && !id.contains('/')
+            {
+                let parsed = read_json_object(headers, body, 4096, false).await?;
+                only_keys(&parsed, &[])?;
+                let entry = self.store.lock()?.reset_key_usage(id)?;
+                return Ok(json_response(200, &entry, &[]));
+            }
+            if method == Method::PATCH && !rest.is_empty() && !rest.contains('/') {
+                let parsed = read_json_object(headers, body, KEY_POLICY_BODY_LIMIT, false).await?;
+                let changes = parse_key_patch(&parsed, now_ms())?;
+                let entry = self.store.lock()?.patch_key(rest, &changes)?;
+                return Ok(json_response(200, &entry, &[]));
+            }
             if method == Method::DELETE && !rest.is_empty() && !rest.contains('/') {
                 let mut store = self.store.lock()?;
                 store.revoke_key(rest)?;
                 return Ok(json_response(200, &json!({ "ok": true }), &[]));
             }
+        }
+
+        if let Some(resp) = self
+            .handle_model_mapping_admin(method, path, headers, body)
+            .await?
+        {
+            return Ok(resp);
         }
 
         if method == Method::GET && path == "/admin/api/settings" {
@@ -675,14 +712,7 @@ impl GatewayApp {
 
             let (api_key, data_dir) = {
                 let mut store = self.store.lock()?;
-                let existing = store
-                    .data
-                    .keys
-                    .iter()
-                    .find(|k| {
-                        k.revoked_at.is_none() && k.key.as_deref().is_some_and(|s| !s.is_empty())
-                    })
-                    .and_then(|k| k.key.clone());
+                let existing = store.first_unrestricted_key_secret();
                 let key = if use_env_ref && !configure_pi {
                     existing.unwrap_or_default()
                 } else if let Some(k) = existing {
@@ -791,7 +821,13 @@ impl GatewayApp {
             };
             let parsed = read_json_object(headers, body, limit, false).await?;
             return self
-                .render_chat_or_responses("chat", "/admin/api/playground", &parsed, None)
+                .render_chat_or_responses(
+                    "chat",
+                    "/admin/api/playground",
+                    &parsed,
+                    &ApiGrant::unrestricted(),
+                    None,
+                )
                 .await;
         }
 

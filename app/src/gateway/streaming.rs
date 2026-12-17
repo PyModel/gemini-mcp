@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::gateway::accounts::AccountManager;
+use crate::gateway::api_auth::UsageCredit;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::pool::AccountPool;
@@ -20,7 +21,7 @@ use crate::gateway::provider::{
     StreamOpenContext, TurnExecutionError, UpstreamEndpoints, execute_chat_turn,
     open_streaming_candidate, prepare_chat_turn, resolve_post_text_idle_timeout,
 };
-use crate::gateway::state::{StateStore, random_hex};
+use crate::gateway::state::{StateStore, TokenTally, random_hex};
 use crate::gateway::streaming_engine::{
     StreamEngineContext, StreamProtocol, spawn_streaming_engine,
 };
@@ -33,6 +34,7 @@ use crate::gateway::streaming_format::{
 use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample, TelemetryStore, now_iso};
 use crate::openai::contract::NormalizedChatRequest;
 use crate::openai::response::UsageInclusion;
+use crate::openai::thinking::ReasoningOutput;
 
 /// Starts a true streaming SSE response over HTTP/2 `ProcessQuery`.
 /// Opens the upstream HTTP/2 stream under a single request deadline and validates initial
@@ -52,6 +54,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
     normalized: NormalizedChatRequest,
     forced_account_id: Option<&str>,
     active_guard: OwnedActiveGuard,
+    credit: UsageCredit,
 ) -> Result<Response, TurnExecutionError> {
     let started = Instant::now();
     let usage_mode = if raw_body
@@ -103,6 +106,8 @@ pub(crate) async fn start_streaming_chat_or_responses(
                 u64::try_from(out.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
             );
         }
+        let tokens = TokenTally::turn(&out.turn);
+        credit.record(&store_mu, normalized.model.id, tokens);
         return build_buffered_sse_response(
             &route,
             normalized.model.mode_category,
@@ -202,12 +207,13 @@ pub(crate) async fn start_streaming_chat_or_responses(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let temporary_chat = !normalized.native_youtube;
+    let echo_model = normalized.echo_model().to_string();
     let protocol = if route == "responses" {
         StreamProtocol::OpenAiResponses {
             resp_id: format!("resp_{}", random_hex(12)),
             msg_item_id: format!("msg_{}", random_hex(12)),
             created,
-            model_id: normalized.model.id,
+            model_id: echo_model,
             parallel_tool_calls: normalized.parallel_tool_calls,
             resp_seq: 0,
             resp_msg_opened: false,
@@ -216,13 +222,14 @@ pub(crate) async fn start_streaming_chat_or_responses(
         StreamProtocol::OpenAiChat {
             chat_id: format!("chatcmpl-{}", random_hex(12)),
             created,
-            model_id: normalized.model.id,
+            model_id: echo_model,
             requested_effort: normalized.requested_reasoning_effort.clone(),
             native_search: normalized.native_search.then(|| json!({ "enabled": true })),
             native_youtube: normalized
                 .native_youtube
                 .then(|| json!({ "enabled": true })),
             include_usage: usage_mode == UsageInclusion::Include,
+            include_reasoning: normalized.reasoning_output == ReasoningOutput::Return,
         }
     };
 
@@ -240,6 +247,9 @@ pub(crate) async fn start_streaming_chat_or_responses(
             env: env.clone(),
             started,
             deadline,
+            progress_budget: prep.progress_budget,
+            generic_replies: prep.generic_replies,
+            credit,
             post_text_idle,
             keepalive_interval: resolve_sse_keepalive_interval(env),
             sse: SseSender::new(tx, sse_send_timeout),

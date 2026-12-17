@@ -227,6 +227,8 @@ pub(crate) enum McpToolOutcome {
     InvalidParams(String),
     ExecutionError(crate::gateway::error::GatewayFault),
     InternalFault(crate::gateway::error::GatewayFault),
+    /// The credential may not make this call; answered at the HTTP layer like a scope refusal.
+    Refused(crate::gateway::error::GatewayFault),
 }
 
 fn validate_mcp_protocol_header(
@@ -275,7 +277,7 @@ impl crate::gateway::http::GatewayApp {
         {
             return Err(GatewayFault::new("ORIGIN_REJECTED", 403));
         }
-        let scope = self.authenticate_bearer_header(headers, peer_ip, "/mcp")?;
+        let grant = self.authenticate_bearer_header(headers, peer_ip, "/mcp")?;
         let settings = self.store.lock()?.settings();
         if !settings.mcp_enabled {
             return Err(GatewayFault::new("MCP_DISABLED", 403));
@@ -323,7 +325,7 @@ impl crate::gateway::http::GatewayApp {
         self.execute_mcp_jsonrpc_post(
             headers,
             body,
-            scope,
+            &grant,
             crate::gateway::mcp_sessions::McpSessionMint::MintOnInitialize,
         )
         .await
@@ -333,7 +335,7 @@ impl crate::gateway::http::GatewayApp {
         &self,
         headers: &axum::http::HeaderMap,
         body: &mut Option<axum::body::Body>,
-        scope: crate::gateway::tokens::TokenScope,
+        grant: &crate::gateway::api_auth::ApiGrant,
         session_mint: crate::gateway::mcp_sessions::McpSessionMint,
     ) -> Result<axum::response::Response, crate::gateway::error::GatewayFault> {
         use crate::gateway::error::GatewayFault;
@@ -403,7 +405,7 @@ impl crate::gateway::http::GatewayApp {
                     | "gemini_task_status"
                     | "gemini_task_cancel"
             ) {
-                if !scope.allows_write() && tool_name != "gemini_task_status" {
+                if !grant.allows_write() && tool_name != "gemini_task_status" {
                     return Err(GatewayFault::new("TOKEN_SCOPE_INSUFFICIENT", 403));
                 }
                 let raw_args = params.get("arguments");
@@ -419,24 +421,23 @@ impl crate::gateway::http::GatewayApp {
                         return Ok(json_response(200, &err, &[]));
                     }
                 };
+                let args = self.map_tool_args(tool_name, args)?;
                 let max_prompt = usize::try_from(settings.max_prompt_bytes).unwrap_or(0);
-                let max_images = usize::try_from(settings.max_request_images).unwrap_or(0);
                 let outcome = if matches!(
                     tool_name,
                     "gemini_task_start" | "gemini_task_status" | "gemini_task_cancel"
                 ) {
-                    self.execute_mcp_task_tool(tool_name, &args, max_prompt)
-                        .await
-                } else {
-                    self.execute_mcp_tool(
-                        &id,
+                    self.execute_mcp_task_tool(
                         tool_name,
                         &args,
-                        settings.native_youtube_enabled,
                         max_prompt,
-                        max_images,
+                        settings.thinking_policy(),
+                        grant,
                     )
                     .await
+                } else {
+                    self.execute_mcp_tool(&id, tool_name, &args, &settings, grant)
+                        .await
                 };
                 let mut extra_headers: Vec<(&str, &str)> = Vec::new();
                 let reply = match outcome {
@@ -465,7 +466,9 @@ impl crate::gateway::http::GatewayApp {
                         json_rpc_result(id, Value::Object(res_obj))
                     }
                     // Propagate poisoned state / shutdown / internal server failures at HTTP layer (`A-017`).
-                    McpToolOutcome::InternalFault(e) => return Err(e),
+                    McpToolOutcome::InternalFault(e) | McpToolOutcome::Refused(e) => {
+                        return Err(e);
+                    }
                 };
                 return Ok(json_response(200, &reply, &extra_headers));
             }
@@ -473,10 +476,11 @@ impl crate::gateway::http::GatewayApp {
 
         // Sanitized pool-level quota summary (zero emails, labels, tokens, or account IDs).
         let quota_summary = {
+            let pool = grant.pool(&self.pool);
             let store = self.store.lock()?;
-            let avail = self.pool.availability(&store);
-            let ready = self.pool.ready(&store, self.shutdown_phase());
-            let accounts_list = self.pool.snapshot_accounts(&store);
+            let avail = pool.availability(&store);
+            let ready = pool.ready(&store, self.shutdown_phase());
+            let accounts_list = pool.snapshot_accounts(&store);
             format_gateway_pool_quota_summary(PACKAGE_VERSION, ready, &avail, &accounts_list)
         };
         let yt_mode = if settings.native_youtube_enabled {
@@ -511,9 +515,8 @@ impl crate::gateway::http::GatewayApp {
         rpc_id: &Value,
         tool_name: &str,
         args: &Value,
-        youtube_enabled: bool,
-        max_prompt_bytes: usize,
-        max_request_images: usize,
+        settings: &crate::gateway::state::GatewaySettings,
+        grant: &crate::gateway::api_auth::ApiGrant,
     ) -> McpToolOutcome {
         use std::sync::atomic::Ordering;
         use std::time::Instant;
@@ -526,6 +529,7 @@ impl crate::gateway::http::GatewayApp {
         use crate::gateway::music_gen::execute_music_generation_with_limit;
         use crate::gateway::native_tool_diag::format_mcp_citations_markdown;
         use crate::gateway::provider::{execute_chat_turn, execute_image_generation};
+        use crate::gateway::state::TokenTally;
         use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample, now_iso};
         use crate::gateway::video_gen::execute_video_generation;
 
@@ -533,13 +537,18 @@ impl crate::gateway::http::GatewayApp {
         let prepared = match prepare_mcp_tool_call(
             tool_name,
             args,
-            youtube_enabled,
-            max_prompt_bytes,
-            max_request_images,
+            settings.native_youtube_enabled,
+            usize::try_from(settings.max_prompt_bytes).unwrap_or(0),
+            usize::try_from(settings.max_request_images).unwrap_or(0),
+            settings.thinking_policy(),
         ) {
             Ok(p) => p,
             Err(outcome) => return outcome,
         };
+        if let Err(e) = grant.check_model(prepared.native_model()) {
+            return McpToolOutcome::Refused(e);
+        }
+        let pool = grant.pool(&self.pool);
 
         let _slot = match self.acquire_concurrency_slot().await {
             Ok(slot) => slot,
@@ -606,7 +615,7 @@ impl crate::gateway::http::GatewayApp {
                     &self.store,
                     &self.accounts,
                     Some(&self.telemetry),
-                    &self.pool,
+                    &pool,
                     &self.endpoints,
                     &self.env,
                     &chat_body,
@@ -638,6 +647,10 @@ impl crate::gateway::http::GatewayApp {
                             ),
                             Err(err) => return McpToolOutcome::InternalFault(err.into()),
                         }
+                        let tokens = TokenTally::turn(&out.turn);
+                        grant
+                            .usage_credit()
+                            .record(&self.store, norm.model.id, tokens);
                         let base_text = if out.turn.content.is_empty() {
                             "(empty response)".to_string()
                         } else {
@@ -734,7 +747,7 @@ impl crate::gateway::http::GatewayApp {
                     &self.store,
                     &self.accounts,
                     Some(&self.telemetry),
-                    &self.pool,
+                    &pool,
                     &self.endpoints,
                     &self.env,
                     &req,
@@ -787,7 +800,7 @@ impl crate::gateway::http::GatewayApp {
                     &self.store,
                     &self.accounts,
                     Some(&self.telemetry),
-                    &self.pool,
+                    &pool,
                     &self.endpoints,
                     &self.env,
                     &req,
@@ -851,7 +864,7 @@ impl crate::gateway::http::GatewayApp {
                     &self.store,
                     &self.accounts,
                     Some(&self.telemetry),
-                    &self.pool,
+                    &pool,
                     &self.endpoints,
                     &self.env,
                     &req,

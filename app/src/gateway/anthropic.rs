@@ -17,9 +17,11 @@ use crate::gateway::anthropic_codec::{
     CompiledAnthropicRequest, PoolTierCaps, build_anthropic_message_json,
     extract_anthropic_api_key, translate_anthropic_request,
 };
+use crate::gateway::api_auth::UsageCredit;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::http::{GatewayApp, json_response, read_json_object};
-use crate::gateway::pool::account_supports_model;
+use crate::gateway::model_mapping::MappedTarget;
+use crate::gateway::pool::{AccountPool, account_supports_model};
 use crate::gateway::provider::{
     StreamOpenContext, execute_chat_turn, open_streaming_candidate, prepare_chat_turn,
     resolve_post_text_idle_timeout,
@@ -49,13 +51,20 @@ impl GatewayApp {
             .await
         {
             Ok(resp) => resp,
-            Err(fault) => {
-                let retry = (fault.code == "IP_TEMPORARILY_BANNED")
-                    .then(|| self.shield.check_ban_secs(peer_ip))
-                    .flatten();
-                anthropic_error_response(&fault, retry)
-            }
+            Err(fault) => self.anthropic_fault_response(&fault, peer_ip),
         }
+    }
+
+    /// Renders a fault as an Anthropic error, with `retry-after` for a banned peer.
+    pub(crate) fn anthropic_fault_response(
+        &self,
+        fault: &GatewayFault,
+        peer_ip: Option<IpAddr>,
+    ) -> Response {
+        let retry = (fault.code == "IP_TEMPORARILY_BANNED")
+            .then(|| self.shield.check_ban_secs(peer_ip))
+            .flatten();
+        anthropic_error_response(fault, retry)
     }
 
     async fn handle_anthropic_inner(
@@ -73,21 +82,28 @@ impl GatewayApp {
             return Err(GatewayFault::new("IP_TEMPORARILY_BANNED", 429));
         }
         let api_key = extract_anthropic_api_key(headers)?;
-        let scope = self.authenticate_raw_credential(&api_key, peer_ip, path)?;
+        let grant = self.authenticate_raw_credential(&api_key, peer_ip, path)?;
+        let credit = grant.usage_credit();
+        let pool = grant.pool(&self.pool);
         let (settings, caps) = {
             let store = self.store.lock()?;
             let has_ultra = store.data.accounts.iter().any(|a| {
-                self.pool.is_account_routable(a, false)
-                    && account_supports_model(a, "gemini-carbon")
+                pool.is_account_routable(a, false) && account_supports_model(a, "gemini-carbon")
             });
             let has_pro = store.data.accounts.iter().any(|a| {
-                self.pool.is_account_routable(a, false) && account_supports_model(a, "gemini-neon")
+                pool.is_account_routable(a, false) && account_supports_model(a, "gemini-neon")
             });
             (store.settings(), PoolTierCaps { has_ultra, has_pro })
         };
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(1_048_576);
         let raw_body = read_json_object(headers, body, limit, true).await?;
-        let compiled = translate_anthropic_request(&raw_body, caps)?;
+        let mapped = self.map_body_model(&raw_body, MappedTarget::WithThinking)?;
+        let body = mapped.as_ref().map_or(&raw_body, |(body, _)| body);
+        let mut compiled = translate_anthropic_request(body, caps, settings.thinking_policy())?;
+        if let Some((_, echo)) = mapped {
+            compiled.response_model = echo;
+        }
+        grant.check_model(compiled.normalized.model.id)?;
 
         if path == "/v1/messages/count_tokens" {
             return Ok(json_response(
@@ -96,7 +112,7 @@ impl GatewayApp {
                 &[],
             ));
         }
-        if !scope.allows_write() {
+        if !grant.allows_write() {
             return Err(GatewayFault::new("TOKEN_SCOPE_INSUFFICIENT", 403));
         }
 
@@ -114,7 +130,7 @@ impl GatewayApp {
                 &self.store,
                 &self.accounts,
                 Some(&self.telemetry),
-                &self.pool,
+                &pool,
                 &self.endpoints,
                 &self.env,
                 &compiled.chat_body,
@@ -145,6 +161,8 @@ impl GatewayApp {
                             u64::try_from(out.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
                         );
                     }
+                    let tokens = compiled.tokens(&out.turn);
+                    credit.record(&self.store, compiled.normalized.model.id, tokens);
                     let payload = build_anthropic_message_json(
                         &msg_id,
                         &compiled.response_model,
@@ -192,20 +210,22 @@ impl GatewayApp {
             }
         }
 
-        self.start_anthropic_stream(compiled, msg_id, started, slot)
+        self.start_anthropic_stream(compiled, &pool, msg_id, started, slot, credit)
             .await
     }
 
     async fn start_anthropic_stream(
         &self,
         compiled: CompiledAnthropicRequest,
+        pool: &AccountPool,
         msg_id: String,
         started: Instant,
         active_guard: OwnedActiveGuard,
+        credit: UsageCredit,
     ) -> Result<Response, GatewayFault> {
         let prep = prepare_chat_turn(
             &self.store,
-            &self.pool,
+            pool,
             &self.endpoints,
             &compiled.chat_body,
             &compiled.normalized,
@@ -224,7 +244,7 @@ impl GatewayApp {
         let open_ctx = StreamOpenContext {
             store_mu: &self.store,
             accounts_mu: &self.accounts,
-            pool: &self.pool,
+            pool,
             profile: prep.profile.as_ref(),
             token_endpoint: &self.endpoints.token_endpoint,
             allow_insecure_test_downloads: self.endpoints.allow_insecure_test_downloads,
@@ -286,12 +306,15 @@ impl GatewayApp {
                 accounts_mu: Arc::clone(&self.accounts),
                 telemetry_mu: Arc::clone(&self.telemetry),
                 total_errors: Arc::clone(&self.metrics.total_errors),
-                pool: self.pool.clone(),
+                pool: pool.clone(),
                 token_endpoint: self.endpoints.token_endpoint.clone(),
                 allow_insecure_test_downloads: self.endpoints.allow_insecure_test_downloads,
                 env: self.env.clone(),
                 started,
                 deadline,
+                progress_budget: prep.progress_budget,
+                generic_replies: prep.generic_replies,
+                credit,
                 post_text_idle,
                 keepalive_interval: resolve_sse_keepalive_interval(&self.env),
                 sse: SseSender::new(tx, sse_send_timeout),

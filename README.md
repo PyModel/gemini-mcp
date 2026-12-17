@@ -498,6 +498,10 @@ gemini-gateway video "Ocean waves at golden hour" --format gif -o waves.gif
 | `gemini-hydrogen` | 512K | Fast everyday model (`gemini-4-hydrogen`, `gemini-2.5-flash`, `claude-haiku*`); default for `gemini_search` and `native_youtube` (levels 0–2) |
 | `gemini-flash-lite` | 128K | Low-latency lightweight model (`gemini-2.5-flash-lite`) |
 
+Add `@think=<level>` to a chat model name (for example `gemini-neon@think=high` or `claude-sonnet-4-5@think=off`) to set the thinking level on the OpenAI, Anthropic, Vertex and MCP routes. `none`, `off` and `minimal` select level 0, `low` selects level 1, and `medium`, `high`, `xhigh` and `max` select level 2. The suffix overrides `reasoning_effort`, `reasoning.effort`, `thinking_level`, Anthropic `thinking`, Vertex `thinkingConfig` and effort suffixes such as `-low`. An unknown level returns HTTP 400 `INVALID_REASONING_EFFORT`.
+
+Two Admin settings control thinking for all clients. `defaultThinkingLevel` (`auto`, `off`, `low`, `medium` or `high`; env default `GATEWAY_DEFAULT_THINKING_LEVEL`) applies only to requests without a thinking control. `auto` keeps the model default. `extendedThinkingEnabled: false` (env default `GATEWAY_EXTENDED_THINKING=0`) sends every chat turn at level 0 and returns no reasoning or thinking text.
+
 ### Native Media Models
 
 | Endpoint / MCP Tool | Models | Output & Input |
@@ -518,10 +522,44 @@ gemini-gateway video "Ocean waves at golden hour" --format gif -o waves.gif
 | `POST /v1/videos/generations` | Veo MP4 video and animated GIF generation |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic Messages API (`x-api-key`, SSE, `tool_use`, thinking deltas, image/PDF blocks) |
 | `GET /v1beta/models`, `POST /v1beta/models/*:generateContent` | Gemini / Vertex AI REST and `:streamGenerateContent?alt=sse` (`x-goog-api-key`) |
-| `GET /v1/models` | Advertised model list |
+| `GET /v1/models`, `GET /v1/models/{id}` | Advertised model list plus visible model aliases, or one listed model or alias (`404 model_not_found` otherwise) |
+| `GET /claude/v1/models`, `GET /claude/v1/models/{id}` | The same models in Anthropic list format (`x-api-key` or Bearer) |
+| `/openai/v1/*`, `/claude/v1/*`, `/gemini/v1beta/*` | Prefix aliases for `/v1/*` and `/v1beta/*`, for clients that need a provider base URL. Same handlers, checks and query string |
 | `POST /mcp`, `GET /mcp`, `DELETE /mcp` | Streamable HTTP MCP (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`): `ask_gemini`, `gemini_search`, `gemini_youtube`, `gemini_generate_image`, `gemini_generate_music`, `gemini_generate_video`, `gemini_quota`, `gemini_task_start` / `status` / `cancel` |
 | `GET /sse`, `POST /messages` | Legacy MCP SSE transport |
 | `GET /health`, `GET /ready` | Liveness and pool readiness probes |
+
+### Per-key limits
+
+Each `gsk_` key can carry optional limits. Set them in **API keys → Create key** or **Edit limits**, or through `POST /admin/api/keys`, `PATCH /admin/api/keys/{id}` and `POST /admin/api/keys/{id}/reset-usage`:
+
+- `enabled`, `expiresAt` (ms epoch) or `durationDays` (counted from the first request), and `requestLimit`. Every authenticated business request counts, including model lists. A refused key gets HTTP 401 `API_KEY_DISABLED`, `API_KEY_EXPIRED` or `API_KEY_QUOTA_EXCEEDED` in the route's own error format.
+- `allowedModels`: other models get HTTP 403 `MODEL_NOT_ALLOWED` before any upstream call, and model lists hide them. Aliases and effort suffixes of an allowed model are allowed. Media routes check the native model they run on.
+- `boundAccountIds`: the key routes only through these accounts.
+
+Counts are written to `state.json` every 5 seconds and at shutdown. Scoped `gskt1.*` tokens carry no key limits.
+
+MCP async tasks (`gemini_task_start`) belong to the key or scoped token that started them. `gemini_task_status` and `gemini_task_cancel` from any other credential get `TASK_NOT_FOUND`, the same as an unknown task ID. Tasks stored before this change stay visible to every caller.
+
+### Token usage and estimated cost
+
+Each key counts the input and output tokens of every successful text generation, per model: Chat Completions, Responses, Anthropic messages, the Vertex routes and MCP text tools, streamed or not. The counts are the gateway's own estimates (about 3.5 bytes per token), not Google's billing. Output includes reasoning and tool-call arguments. `GET /admin/api/keys` returns `tokenUsage` (per model), `inputTokens`, `outputTokens` and `estimatedCostUsd`. `reset-usage` clears tokens with the request count.
+
+The gateway ships no prices. Set `GATEWAY_TOKEN_PRICES` to USD per million input and output tokens, for example `GATEWAY_TOKEN_PRICES=gemini-neon=1.25/10,gemini-hydrogen=0.3/2.5`. Model names match after canonicalization. The gateway ignores malformed, unknown, negative and repeated entries and logs only their zero-based index at startup. `estimatedCostUsd` is `null` when any model with usage has no price. The cost is an estimate (shown as "≈" in **API keys**) and never affects admission.
+
+### Model mapping
+
+Map a model name that clients already send to a model this gateway serves, for example `gpt-4o` to `gemini-neon` or `my-coder` to `gemini-carbon@think=high`. Use **Models → Model mapping**, or `GET /admin/api/model-mappings`, `PUT /admin/api/model-mappings/{alias}` with `{"target": "..."}` and `DELETE /admin/api/model-mappings/{alias}` (percent-encode the alias).
+
+- An alias is 1 to 128 printable ASCII characters, matched without regard to case. It may not end in `@think=` or name a native model, a native alias or a media model (`MODEL_ALIAS_RESERVED`). The target must resolve to a native chat model and may carry `@think=` (`INVALID_MODEL_TARGET`). A gateway holds at most 256 mappings.
+- Every protocol applies the mapping once, before model resolution: Chat Completions, Responses, Anthropic messages and `count_tokens`, the Vertex model path, the media routes (the target without its `@think=` suffix) and MCP tool `model` arguments. Mappings never chain. A `@think=` suffix on the request, such as `gpt-4o@think=low`, replaces the target's.
+- Responses name the alias the client sent. `allowedModels` checks the target. Model lists show an alias only to keys that may use its target. The MCP `tools/list` schemas still advertise only native model IDs.
+
+### Upstream failure replies and timeouts
+
+During outages the upstream can answer with a canned sentence, such as "I seem to be encountering an error. Can I try something else for you?" or a "language model" refusal. When a whole text answer is exactly one of these (case-sensitive, surrounding whitespace ignored), the gateway treats it as a failure. It tries the next account like an empty response, without a cooldown or auth mark. With no other account, it returns `502 UPSTREAM_GENERIC_FAILURE` in the protocol's error format, or as the in-stream error event for streams. The sentence is never returned. Streams hold text back while it could still become one of the sentences and send it as soon as it differs. `GET /admin/api/overview` counts them by class in `metrics.genericReplies` (`failure`, `refusal`), never the text. Add sentences with `GATEWAY_FAILURE_REPLIES` (`|`-separated, up to 32 entries of 512 bytes; empty entries are skipped and others ignored by index).
+
+`GATEWAY_GENERATE_TIMEOUTS` sets text turn budgets per model family in seconds (1 to 3600), for example `neon=300,hydrogen=120,flash-lite=60,carbon=300`. Family names match after canonicalization, so `pro` names Neon and `flash` names Hydrogen. An override replaces `timeoutMs` for that family: whole turns get it as a total budget, and streams get it for the first and each next new text or reasoning, so heartbeat frames do not extend a stream. Expiry returns `504 NATIVE_TURN_TIMEOUT`. Families without an override keep `timeoutMs` as a total budget. Bad entries are ignored and logged by index.
 
 ---
 
