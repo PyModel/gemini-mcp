@@ -21,6 +21,37 @@ pub(in crate::gateway) fn only_keys(value: &Value, allowed: &[&str]) -> Result<(
     Ok(())
 }
 
+/// API family named by a client path prefix such as `/openai/v1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiPathAlias {
+    Bare,
+    OpenAi,
+    Claude,
+    Gemini,
+}
+
+/// Maps `/openai/v1/<rest>` and `/claude/v1/<rest>` to `/v1/<rest>`, and
+/// `/gemini/v1beta/<rest>` to `/v1beta/<rest>`. Other paths are returned unchanged with
+/// [`ApiPathAlias::Bare`]. The rewrite runs before route classification, so every check that
+/// applies to the bare path applies to its alias.
+#[must_use]
+pub fn resolve_api_alias(path: &str) -> (&str, ApiPathAlias) {
+    const ALIASES: [(&str, &str, ApiPathAlias); 3] = [
+        ("/openai", "/v1", ApiPathAlias::OpenAi),
+        ("/claude", "/v1", ApiPathAlias::Claude),
+        ("/gemini", "/v1beta", ApiPathAlias::Gemini),
+    ];
+    for (prefix, version, alias) in ALIASES {
+        if let Some(rest) = path.strip_prefix(prefix)
+            && let Some(after_version) = rest.strip_prefix(version)
+            && (after_version.is_empty() || after_version.starts_with('/'))
+        {
+            return (rest, alias);
+        }
+    }
+    (path, ApiPathAlias::Bare)
+}
+
 pub(super) fn has_bad_uri_encoding(s: &str) -> bool {
     let mut rest = s.as_bytes();
     while let [b, tail @ ..] = rest {

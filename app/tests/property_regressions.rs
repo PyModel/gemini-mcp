@@ -4,11 +4,21 @@
 
 use std::collections::BTreeMap;
 
+use bytes::BytesMut;
 use gemini_gateway::gateway::environment::parse_dotenv;
+use gemini_gateway::gateway::generate_timeouts::GenerateTimeouts;
+use gemini_gateway::gateway::generic_replies::GenericReplies;
+use gemini_gateway::gateway::http::{ApiPathAlias, resolve_api_alias};
 use gemini_gateway::gateway::native_tool_diag::{
     NativeToolMode, NativeToolTurnTracker, is_safe_web_url, is_thought_summary_status,
 };
 use gemini_gateway::gateway::security::parse_host_header;
+use gemini_gateway::gateway::state::{
+    ClearableField, KeyLimits, MAX_DURATION_DAYS, MAX_KEY_BATCH, ModelMapping, TokenPrices,
+    canonical_key_model, map_model, parse_key_create, parse_key_patch, validate_model_alias,
+    validate_model_target,
+};
+use gemini_gateway::gateway::streaming::ThoughtAccumulator;
 use gemini_gateway::openai::contract::ToolChoice;
 use gemini_gateway::openai::media_validate::{
     decode_inline_image_data_url, decode_inline_pdf_data_url, decode_inline_video_data_url,
@@ -21,15 +31,18 @@ use gemini_gateway::openai::text_filter::{
     match_grounding_span_marker, match_url_preview_trigger, safe_streaming_trigger_end,
     strip_grounding_span_markers,
 };
+use gemini_gateway::openai::thinking::{model_carries_thinking_control, split_think_suffix};
 use gemini_gateway::openai::tool_nonce::{
-    extract_nonce_tool_calls, safe_stream_prefix_end_with_nonce, strip_builtin_code_exec_tail,
+    contains_builtin_code_exec_from, extract_nonce_tool_calls, safe_stream_prefix_end_with_nonce,
+    strip_builtin_code_exec_tail,
 };
 use gemini_gateway::openai::tool_protocol::{
-    collect_declared_tool_schemas, extract_tool_calls, parse_bounded_json,
+    collect_declared_tool_schemas, extract_tool_calls, parse_bounded_json, utf16_len,
 };
 use gemini_gateway::wire::protobuf::{encode_varint, parse, read_varint, replace_fields};
 use gemini_gateway::wire::robin::{
-    decode_grpc_frames, decode_process_query_frame, decode_usage_info, decode_user_status,
+    TurnWireOptions, build_turn_wire_with_instance_id, decode_grpc_frames,
+    decode_grpc_frames_bytes, decode_process_query_frame, decode_usage_info, decode_user_status,
     encode_grpc_frame,
 };
 use gemini_gateway::wire::robin_media::{
@@ -81,6 +94,95 @@ fn declared() -> BTreeMap<String, Value> {
             }
         }
     })])
+}
+
+/// Model names built from the tokens the `@think=` suffix parser branches on, with multi-byte
+/// characters so slicing can land inside a character.
+fn model_name() -> impl Strategy<Value = String> {
+    let token = prop_oneof![
+        Just("gemini-neon"),
+        Just("-low"),
+        Just("@"),
+        Just("think="),
+        Just("THINK="),
+        Just("thi"),
+        Just("high"),
+        Just("max"),
+        Just("é"),
+        Just("😀"),
+        Just("x"),
+    ];
+    prop::collection::vec(token, 0..8).prop_map(|parts| parts.concat())
+}
+
+/// Values for the key policy fields: in-range, boundary, wrong-typed and nested inputs.
+fn policy_value() -> impl Strategy<Value = Value> {
+    let edges = prop_oneof![
+        Just(0u64),
+        Just(1),
+        Just(50),
+        Just(51),
+        Just(36_500),
+        Just(36_501),
+        Just(9_007_199_254_740_991),
+        Just(9_007_199_254_740_992),
+        Just(u64::MAX),
+    ];
+    let names = prop_oneof![
+        Just("acct_a"),
+        Just(""),
+        Just("bad id"),
+        Just("expiresAt"),
+        Just("durationDays"),
+        Just("requestLimit"),
+        Just("allowedModels"),
+        Just("boundAccountIds"),
+        Just("label"),
+    ];
+    let leaf = prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::Bool),
+        any::<i64>().prop_map(Value::from),
+        any::<f64>().prop_map(Value::from),
+        edges.prop_map(Value::from),
+        model_name().prop_map(Value::String),
+        names.prop_map(|n| Value::String(n.into())),
+    ];
+    leaf.prop_recursive(2, 24, 6, |inner| {
+        prop::collection::vec(inner, 0..6).prop_map(Value::Array)
+    })
+}
+
+fn policy_body() -> impl Strategy<Value = Value> {
+    let field = prop_oneof![
+        Just("label"),
+        Just("count"),
+        Just("enabled"),
+        Just("expiresAt"),
+        Just("durationDays"),
+        Just("requestLimit"),
+        Just("allowedModels"),
+        Just("boundAccountIds"),
+        Just("clear"),
+        Just("other"),
+    ];
+    prop::collection::vec((field, policy_value()), 0..6).prop_map(|pairs| {
+        Value::Object(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    })
+}
+
+/// Bounds every accepted limit must meet, whatever the body held.
+fn limits_hold(limits: &KeyLimits, now: u64) -> bool {
+    limits
+        .duration_days
+        .is_none_or(|d| (1..=MAX_DURATION_DAYS).contains(&d))
+        && limits.expires_at.is_none_or(|t| t > now)
+        && limits.request_limit.is_none_or(|n| n >= 1)
+        && limits.allowed_models.as_ref().is_none_or(|models| {
+            models
+                .iter()
+                .all(|m| canonical_key_model(m) == Some(m.as_str()))
+        })
 }
 
 fn tool_choice() -> impl Strategy<Value = ToolChoice> {
@@ -143,6 +245,112 @@ proptest! {
     }
 
     #[test]
+    fn think_suffix_parser_never_panics_and_keeps_the_base_prefix(raw in model_name()) {
+        let _ = model_carries_thinking_control(&raw);
+        if let Ok((base, suffix)) = split_think_suffix(&raw) {
+            prop_assert!(raw.starts_with(base));
+            prop_assert!(suffix.is_some() || base == raw);
+            prop_assert!(suffix.is_none_or(|s| s.level <= 2));
+        }
+    }
+
+    #[test]
+    fn api_alias_rewrite_only_strips_a_known_prefix(
+        prefix in prop_oneof![Just(""), Just("/openai"), Just("/claude"), Just("/gemini")],
+        version in prop_oneof![Just("/v1"), Just("/v1beta"), Just("")],
+        rest in "[/a-z0-9.%-]{0,24}",
+    ) {
+        let raw = format!("{prefix}{version}{rest}");
+        let (path, alias) = resolve_api_alias(&raw);
+        prop_assert!(raw.ends_with(path));
+        if alias == ApiPathAlias::Bare {
+            prop_assert_eq!(path, raw.as_str());
+        } else {
+            prop_assert!(path == "/v1" || path == "/v1beta" || path.starts_with("/v1/") || path.starts_with("/v1beta/"));
+            prop_assert_eq!(raw.len() - path.len(), prefix.len());
+        }
+    }
+
+    #[test]
+    fn key_policy_parsers_never_panic_and_keep_their_bounds(
+        body in policy_body(),
+        raw in model_name(),
+        now in prop_oneof![Just(1_800_000_000_000u64), Just(u64::MAX), any::<u64>()],
+    ) {
+        if let Some(id) = canonical_key_model(&raw) {
+            prop_assert_eq!(canonical_key_model(id), Some(id));
+        }
+        if let Ok(req) = parse_key_create(&body, now) {
+            prop_assert!(req.count.is_none_or(|n| (1..=MAX_KEY_BATCH).contains(&n)));
+            prop_assert!(limits_hold(&req.limits, now));
+            prop_assert!(req.limits.expires_at.is_none() || req.limits.duration_days.is_none());
+        }
+        if let Ok(patch) = parse_key_patch(&body, now) {
+            prop_assert!(limits_hold(&patch.set, now));
+            for (field, is_set) in [
+                (ClearableField::ExpiresAt, patch.set.expires_at.is_some()),
+                (ClearableField::DurationDays, patch.set.duration_days.is_some()),
+                (ClearableField::RequestLimit, patch.set.request_limit.is_some()),
+                (ClearableField::AllowedModels, patch.set.allowed_models.is_some()),
+                (ClearableField::BoundAccountIds, patch.set.bound_account_ids.is_some()),
+            ] {
+                prop_assert!(!(is_set && patch.clear.contains(&field)));
+            }
+        }
+    }
+
+    #[test]
+    fn model_mapping_parsers_never_panic_and_never_chain(
+        alias in prop_oneof![model_name(), ".{0,140}"],
+        target in model_name(),
+        request in prop_oneof![model_name(), ".{0,40}"],
+    ) {
+        let valid_alias = validate_model_alias(&alias);
+        if let Ok(ref valid) = valid_alias {
+            prop_assert!(!valid.is_empty() && valid.len() <= 128);
+            prop_assert!(valid.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+            prop_assert!(canonical_key_model(valid).is_none());
+        }
+        let valid_target = validate_model_target(&target);
+        if let Ok(ref valid) = valid_target {
+            prop_assert!(canonical_key_model(valid).is_some());
+        }
+        if let (Ok(alias), Ok(target)) = (valid_alias, valid_target) {
+            let table = [ModelMapping { alias, target }];
+            if let Some(mapped) = map_model(&table, &request) {
+                prop_assert!(canonical_key_model(&mapped.model).is_some(), "{mapped:?}");
+                prop_assert!(map_model(&table, &mapped.model).is_none(), "no chaining");
+            }
+        }
+    }
+
+    #[test]
+    fn token_price_parser_never_panics_and_keeps_only_valid_prices(
+        entries in prop::collection::vec(
+            prop_oneof![
+                (model_name(), r"-?[0-9]{0,4}(\.[0-9]{0,3})?|inf|NaN|1e400", "[0-9.e+-]{0,8}")
+                    .prop_map(|(m, i, o)| format!("{m}={i}/{o}")),
+                ".{0,24}",
+            ],
+            0..6,
+        ),
+    ) {
+        let raw = entries.join(",");
+        let (prices, ignored) = TokenPrices::parse(&raw);
+        let count = if raw.trim().is_empty() { 0 } else { raw.split(',').count() };
+        prop_assert!(ignored.iter().all(|&i| i < count));
+        prop_assert!(ignored.windows(2).all(|w| w[0] < w[1]));
+        for entry in &entries {
+            let Some((model, _)) = entry.split_once('=') else { continue };
+            if let Some(price) = prices.get(model.trim()) {
+                prop_assert!(price.input.is_finite() && price.input >= 0.0, "{raw}");
+                prop_assert!(price.output.is_finite() && price.output >= 0.0, "{raw}");
+                prop_assert!(canonical_key_model(model.trim()).is_some());
+            }
+        }
+    }
+
+    #[test]
     fn header_and_env_parsers_never_panic(text in ".{0,64}") {
         let _ = parse_host_header(&text);
         let _ = parse_dotenv(&text);
@@ -195,5 +403,152 @@ proptest! {
         let end = safe_streaming_trigger_end(&raw, emitted, strip);
         prop_assert!(end >= emitted && end <= raw.len());
         prop_assert!(raw.is_char_boundary(end));
+    }
+
+    #[test]
+    fn thought_accumulator_deltas_always_concat_to_full_text_and_suppress_duplicates(
+        frames in prop::collection::vec(prop::collection::vec(".{0,32}", 0..4), 0..24)
+    ) {
+        let mut acc = ThoughtAccumulator::new();
+        let mut emitted = String::new();
+        for frame in &frames {
+            if let Some(delta) = acc.push(frame) {
+                emitted.push_str(&delta);
+            }
+            // Immediate duplicate frame must never emit again.
+            prop_assert_eq!(acc.push(frame), None);
+            prop_assert_eq!(emitted.as_str(), acc.as_str());
+        }
+    }
+
+    #[test]
+    fn zero_alloc_code_exec_matches_lowercase_oracle_and_never_panics_mid_utf8(
+        text in model_text(),
+        extra_fence in prop_oneof![
+            Just(""),
+            Just("```Python?Code_Reference\nx"),
+            Just("```BASH?CODE_REFERENCE\ny"),
+            Just("```sh?code_reference\nz"),
+            Just("```TOOL_CODE\nw"),
+        ],
+        offset in 0usize..256,
+    ) {
+        let combined = format!("{text}{extra_fence}");
+        let lower = combined.to_ascii_lowercase();
+        let expected_pos = [
+            "```python?code_reference",
+            "```bash?code_reference",
+            "```sh?code_reference",
+            "```tool_code",
+        ]
+        .into_iter()
+        .filter_map(|needle| lower.find(needle))
+        .min();
+        let (got_head, got_found) = strip_builtin_code_exec_tail(&combined);
+        if let Some(pos) = expected_pos {
+            prop_assert!(got_found);
+            let expected_head = combined.get(..pos).map(str::trim_end);
+            prop_assert_eq!(Some(got_head), expected_head);
+        } else {
+            prop_assert!(!got_found);
+            prop_assert_eq!(got_head, combined.as_str());
+        }
+        // Must never panic even when `from_byte` lands inside a multibyte UTF-8 char.
+        let _ = contains_builtin_code_exec_from(&combined, offset);
+        prop_assert_eq!(utf16_len(&combined), combined.encode_utf16().count());
+    }
+
+    #[test]
+    fn single_pass_turn_wire_and_bytesmut_decoder_round_trip(
+        prompt in ".{0,256}",
+        repeat_large in any::<bool>(),
+    ) {
+        let user_text = if repeat_large {
+            prompt.repeat(40)
+        } else {
+            prompt
+        };
+        let wire = build_turn_wire_with_instance_id(
+            &TurnWireOptions {
+                user_text: user_text.clone(),
+                system_text: None,
+                images: Vec::new(),
+                mode_category: 3,
+                thinking_level: 2,
+                temporary_chat: true,
+                allow_native_tools: false,
+                image_generation: false,
+            },
+            "11111111-2222-3333-4444-555555555555",
+        )
+        .unwrap();
+        let mut vec_buf = wire.clone();
+        let vec_frames = decode_grpc_frames(&mut vec_buf).unwrap();
+        let mut bytes_buf = BytesMut::from(wire.as_slice());
+        let bytes_frames = decode_grpc_frames_bytes(&mut bytes_buf).unwrap();
+        prop_assert!(vec_buf.is_empty());
+        prop_assert!(bytes_buf.is_empty());
+        prop_assert_eq!(vec_frames.len(), 3);
+        prop_assert_eq!(bytes_frames.len(), 3);
+        for (a, b) in vec_frames.iter().zip(bytes_frames.iter()) {
+            prop_assert_eq!(a.as_slice(), b.as_ref());
+        }
+        // Frame 2 must carry exact user_text in 1007.1.
+        let f2 = parse(&vec_frames[1]).unwrap();
+        let f1007 = f2.iter().find(|f| f.number == 1007 && f.wire == 2).unwrap();
+        let inner = parse(f1007.payload).unwrap();
+        let text_f = inner.iter().find(|f| f.number == 1 && f.wire == 2).unwrap();
+        prop_assert_eq!(text_f.payload, user_text.as_bytes());
+    }
+
+    #[test]
+    fn failure_reply_parser_never_panics_and_every_match_is_held_while_it_streams(
+        entries in prop::collection::vec("[^|]{0,40}", 0..6),
+        text in prop_oneof![
+            ".{0,80}",
+            Just("I seem to be encountering an error. Can I try something else for you?".to_string()),
+            Just(" 我只是一个语言模型，无法提供这方面的帮助。\n".to_string()),
+        ],
+    ) {
+        let raw = entries.join("|");
+        let (replies, ignored) = GenericReplies::parse(&raw);
+        prop_assert!(ignored.iter().all(|&i| i < entries.len()));
+        prop_assert!(ignored.windows(2).all(|w| w[0] < w[1]));
+        for entry in entries.iter().map(|e| e.trim()).filter(|e| !e.is_empty()) {
+            prop_assert!(replies.classify(entry).is_some(), "{entry:?} in {raw:?}");
+        }
+        if replies.classify(&text).is_some() {
+            for prefix in text.char_indices().filter_map(|(at, _)| text.get(..at)) {
+                prop_assert!(replies.holds("", prefix), "{prefix:?} of {text:?} leaks");
+            }
+            prop_assert!(replies.holds("", &text));
+        }
+        prop_assert!(!replies.holds("x", &text), "nothing is held after text was sent");
+    }
+
+    #[test]
+    fn generate_timeout_parser_never_panics_and_keeps_budgets_in_range(
+        entries in prop::collection::vec(
+            prop_oneof![
+                (
+                    prop_oneof![model_name(), Just("pro".to_string()), Just("flash-lite".to_string())],
+                    "-?[0-9]{0,5}|x",
+                )
+                    .prop_map(|(m, s)| format!("{m}={s}")),
+                ".{0,24}",
+            ],
+            0..6,
+        ),
+        model in model_name(),
+    ) {
+        let raw = entries.join(",");
+        let (timeouts, ignored) = GenerateTimeouts::parse(&raw);
+        let count = if raw.trim().is_empty() { 0 } else { raw.split(',').count() };
+        prop_assert!(ignored.iter().all(|&i| i < count));
+        prop_assert!(ignored.windows(2).all(|w| w[0] < w[1]));
+        if let Some(budget) = timeouts.get(&model) {
+            prop_assert!((1..=3_600).contains(&budget.as_secs()), "{raw}");
+            prop_assert!(canonical_key_model(&model).is_some());
+        }
     }
 }

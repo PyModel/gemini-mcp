@@ -124,6 +124,7 @@ async fn main() {
 
     let runtime = Arc::new(runtime);
     runtime.spawn_initial_metadata_refresh();
+    runtime.spawn_key_usage_flusher();
 
     // Signal handlers are already registered above so immediate post-start signals never leak
     // `runtime.lock` or `gateway.pid`.

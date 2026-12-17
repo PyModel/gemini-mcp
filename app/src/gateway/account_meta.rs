@@ -608,6 +608,25 @@ impl AccountManager {
         account_id: &str,
         model: &str,
     ) -> Result<(), GatewayFault> {
+        const VERIFY_FRESHNESS_MS: u64 = 5 * 60 * 1_000;
+        let now = now_ms();
+        let already_fresh = store
+            .data
+            .accounts
+            .iter()
+            .find(|a| a.get("id").and_then(Value::as_str) == Some(account_id))
+            .and_then(|a| a.get("modelStates"))
+            .and_then(|ms| ms.get(model))
+            .is_some_and(|entry| {
+                entry.get("state").and_then(Value::as_str) == Some("verified")
+                    && entry
+                        .get("checkedAt")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|ts| now.saturating_sub(ts) < VERIFY_FRESHNESS_MS)
+            });
+        if already_fresh {
+            return Ok(());
+        }
         persist_account_edit(store, account_id, |acc| {
             let states = acc
                 .entry("modelStates")
@@ -615,7 +634,7 @@ impl AccountManager {
             if let Some(ms) = states.as_object_mut() {
                 ms.insert(
                     model.to_string(),
-                    json!({ "state": "verified", "checkedAt": now_ms() }),
+                    json!({ "state": "verified", "checkedAt": now }),
                 );
             }
         })?;
