@@ -563,7 +563,7 @@ The workspace forbids `unsafe` code (`#![forbid(unsafe_code)]`), uses `rustls` +
 
 ## Release Cadence & Development
 
-Multi-platform CI runs in `.github/workflows/ci.yml` across `ubuntu-26.04`, `macos-26`, and `windows-2025` with `dtolnay/rust-toolchain` and `Swatinem/rust-cache`. Releases are automated with **Release Please** (`.github/workflows/release-please.yml`, `release-please-config.json`) + **`cargo-dist`** (`dist-workspace.toml`, `.github/workflows/release.yml`):
+Multi-platform CI runs in `.github/workflows/ci.yml` across `ubuntu-26.04`, `macos-26-intel`, and `windows-2025` with `dtolnay/rust-toolchain` and `Swatinem/rust-cache`. Releases are automated with **Release Please** (`.github/workflows/release-please.yml`, `release-please-config.json`) + **`cargo-dist`** (`dist-workspace.toml`, `.github/workflows/release.yml`):
 
 1. Merging Conventional Commits (`feat:`, `fix:`, etc.) into `main` opens or updates a **Release PR** that bumps `app/Cargo.toml`, `openai-usage-rs/Cargo.toml`, `prompt-tool-schema-rs/Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, and `README.md`.
 2. Merging the Release PR creates a draft GitHub Release and pushes the `vX.Y.Z` tag.

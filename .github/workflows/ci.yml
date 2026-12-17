@@ -71,7 +71,8 @@ jobs:
           - label: Linux
             os: ubuntu-26.04
           - label: macOS
-            os: macos-26
+            # Use Intel macOS 26 to avoid GitHub's ongoing macOS arm64 acquisition cancellations (actions/runner-images#15291).
+            os: macos-26-intel
           - label: Windows
             os: windows-2025
     steps:
