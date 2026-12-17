@@ -529,6 +529,16 @@ Two Admin settings control thinking for all clients. `defaultThinkingLevel` (`au
 | `GET /sse`, `POST /messages` | Legacy MCP SSE transport |
 | `GET /health`, `GET /ready` | Liveness and pool readiness probes |
 
+### Per-key limits
+
+Each `gsk_` key can carry optional limits. Set them in **API keys → Create key** or **Edit limits**, or through `POST /admin/api/keys`, `PATCH /admin/api/keys/{id}` and `POST /admin/api/keys/{id}/reset-usage`:
+
+- `enabled`, `expiresAt` (ms epoch) or `durationDays` (counted from the first request), and `requestLimit`. Every authenticated business request counts, including model lists. A refused key gets HTTP 401 `API_KEY_DISABLED`, `API_KEY_EXPIRED` or `API_KEY_QUOTA_EXCEEDED` in the route's own error format.
+- `allowedModels`: other models get HTTP 403 `MODEL_NOT_ALLOWED` before any upstream call, and model lists hide them. Aliases and effort suffixes of an allowed model are allowed. Media routes check the native model they run on.
+- `boundAccountIds`: the key routes only through these accounts.
+
+Counts are written to `state.json` every 5 seconds and at shutdown. Scoped `gskt1.*` tokens carry no key limits.
+
 ---
 
 ## CLI Reference

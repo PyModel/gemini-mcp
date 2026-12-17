@@ -56,9 +56,10 @@ async function toggleRevealKey(k) {
   } catch (error) { if (!stale()) toast(safeError(error)); }
 }
 function keyStateBadge(k) { const [text, tone] = KEY_STATES[k.state] || [k.state || t('unknown'), '']; return badge(text, tone, true, { 'data-key-state': k.state || '' }); }
+const requestCountText = n => `${num(n)} ${n === 1 ? 'request' : 'requests'}`;
 function keyStatusCell(k) {
   const count = finite(k.requestCount) ? k.requestCount : 0;
-  const usage = finite(k.requestLimit) ? `${num(count)} / ${num(k.requestLimit)} requests` : `${num(count)} requests · no limit`;
+  const usage = finite(k.requestLimit) ? `${num(count)} / ${num(k.requestLimit)} requests` : `${requestCountText(count)} · no limit`;
   return el('div', { class: 'key-meta-cell' }, keyStateBadge(k), el('span', { class: 'subline', 'data-key-usage': k.id }, usage));
 }
 function keyExpiryText(k) {
@@ -183,7 +184,7 @@ function editKey(k) {
   }, 'Save changes');
 }
 function resetKeyUsage(k) {
-  confirmDialog('Reset usage for this API key?', 'The request count returns to 0, so a key at its request limit works again. Expiry and the other limits do not change.', `${k.label} · ${num(k.requestCount ?? 0)} requests`, async () => { await api(`/keys/${encodeURIComponent(k.id)}/reset-usage`, { method: 'POST', data: {} }); await mutationDone('API key usage reset.'); }, 'Reset usage');
+  confirmDialog('Reset usage for this API key?', 'The request count returns to 0, so a key at its request limit works again. Expiry and the other limits do not change.', `${k.label} · ${requestCountText(k.requestCount ?? 0)}`, async () => { await api(`/keys/${encodeURIComponent(k.id)}/reset-usage`, { method: 'POST', data: {} }); await mutationDone('API key usage reset.'); }, 'Reset usage');
 }
 function revokeKey(key) {
   confirmDialog('Revoke this API key?', 'Clients using this key will lose access. This cannot be undone. Create a replacement first if uninterrupted access is needed.', key.preview ? `${key.label} · ${key.preview}` : key.label, async () => { revealedKeys.delete(key.id); await api(`/keys/${encodeURIComponent(key.id)}`, { method: 'DELETE' }); await mutationDone('API key revoked.'); }, 'Revoke key', true);
