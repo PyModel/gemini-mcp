@@ -39,15 +39,11 @@ fn measure_json_rpc_envelope_bytes(rpc_id: &Value, content: &[Value], meta: &Val
     .map_or(usize::MAX, |v| v.len())
 }
 
-/// Sanitized pool-level quota summary for Gateway `POST /mcp`.
+/// Sanitized pool-level quota summary and structured JSON for Gateway `POST /mcp`.
 /// Never exposes emails, labels, tokens, or account IDs.
-#[must_use]
-pub fn format_gateway_pool_quota_summary(
-    version: &str,
-    ready: bool,
-    avail: &AvailabilitySummary,
+fn collect_pool_quota_stats(
     accounts: &[Value],
-) -> String {
+) -> (BTreeMap<String, usize>, usize, f64, usize, usize) {
     let mut tier_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut remaining_known = 0usize;
     let mut remaining_sum = 0.0_f64;
@@ -87,6 +83,26 @@ pub fn format_gateway_pool_quota_summary(
             }
         }
     }
+    (
+        tier_counts,
+        remaining_known,
+        remaining_sum,
+        snapshot_count,
+        usage_rows_accounts,
+    )
+}
+
+/// Sanitized pool-level quota summary for Gateway `POST /mcp`.
+/// Never exposes emails, labels, tokens, or account IDs.
+#[must_use]
+pub fn format_gateway_pool_quota_summary(
+    version: &str,
+    ready: bool,
+    avail: &AvailabilitySummary,
+    accounts: &[Value],
+) -> String {
+    let (tier_counts, remaining_known, remaining_sum, snapshot_count, usage_rows_accounts) =
+        collect_pool_quota_stats(accounts);
 
     let mut lines = vec![
         format!("Gemini Gateway Pool Status (v{version})"),
@@ -130,6 +146,37 @@ pub fn format_gateway_pool_quota_summary(
         );
     }
     lines.join("\n")
+}
+
+/// Sanitized pool-level quota JSON for `gemini_quota` `structuredContent`.
+/// Never exposes emails, labels, tokens, or account IDs.
+#[must_use]
+pub(crate) fn format_gateway_pool_quota_structured(
+    version: &str,
+    ready: bool,
+    avail: &AvailabilitySummary,
+    accounts: &[Value],
+) -> Value {
+    let (tier_counts, remaining_known, remaining_sum, snapshot_count, _) =
+        collect_pool_quota_stats(accounts);
+    let remaining_percent = (remaining_known > 0).then(|| {
+        let denom = f64::from(u32::try_from(remaining_known).unwrap_or(u32::MAX));
+        (remaining_sum / denom).round()
+    });
+    let tiers: Map<String, Value> = tier_counts
+        .into_iter()
+        .map(|(k, n)| (k, Value::from(n)))
+        .collect();
+    json!({
+        "version": version,
+        "ready": ready,
+        "eligibleAccounts": avail.eligible_accounts,
+        "totalAccounts": accounts.len(),
+        "verifiedAccounts": avail.verified_accounts,
+        "tiers": tiers,
+        "remainingPercent": remaining_percent,
+        "snapshotCount": snapshot_count,
+    })
 }
 
 /// Formats `gemini_generate_image` MCP result enforcing the 10 MiB inline limit.

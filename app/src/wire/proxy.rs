@@ -1,13 +1,18 @@
 //! Outbound `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` resolver and SSRF IP filter.
 
 use std::fmt;
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use rustls::pki_types::CertificateDer;
 use url::Url;
 
-use crate::gateway::environment::EnvSnapshot;
+use crate::gateway::environment::{EnvSnapshot, check_no_symlink_ancestors};
+use crate::gateway::error::GatewayFault;
+use crate::gateway::tokens::ip_matches_cidr;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProxyConfig {
@@ -51,7 +56,10 @@ pub fn resolve_proxy_for_url(target: &Url, env: &EnvSnapshot) -> Option<ProxyCon
     if raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
         return None;
     }
-    let parsed = Url::parse(&raw).ok()?;
+    let Ok(parsed) = Url::parse(&raw) else {
+        eprintln!("{}", serde_json::json!({ "event": "proxy.invalid_config" }));
+        return None;
+    };
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return None;
     }
@@ -107,6 +115,12 @@ fn is_no_proxy_match(target_host: &str, target_port: u16, env: &EnvSnapshot) -> 
         if rule_host.is_empty() {
             continue;
         }
+        if rule_host.contains('/')
+            && let Ok(ip) = host_lc.parse::<IpAddr>()
+            && ip_matches_cidr(ip, rule_host).unwrap_or(false)
+        {
+            return true;
+        }
         let pattern = rule_host
             .trim_matches(['[', ']'])
             .trim_start_matches('.')
@@ -134,6 +148,58 @@ fn split_no_proxy_entry(entry: &str) -> Option<(&str, Option<u16>)> {
         return Some((h, Some(port)));
     }
     Some((entry, None))
+}
+
+const MAX_CA_CERT_FILE_BYTES: u64 = 1024 * 1024;
+const PEM_CERT_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+const PEM_CERT_END: &str = "-----END CERTIFICATE-----";
+
+/// Loads one or more X.509 PEM certificates from `path` (checking ancestor symlinks and size cap)
+/// for inclusion in outbound `rustls::RootCertStore` trust roots (`Wave 2`).
+pub fn load_ca_certs_from_pem_file(
+    path: &Path,
+) -> Result<Vec<CertificateDer<'static>>, GatewayFault> {
+    let invalid = || GatewayFault::bad_request("INVALID_CA_CERT_FILE");
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let clean_path = match (parent, path.file_name()) {
+        (Some(p), Some(name)) => check_no_symlink_ancestors(p, "INVALID_CA_CERT_FILE")?.join(name),
+        _ => path.to_path_buf(),
+    };
+    let meta = fs::symlink_metadata(&clean_path).map_err(|_| invalid())?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_CA_CERT_FILE_BYTES {
+        return Err(invalid());
+    }
+    let text = fs::read_to_string(&clean_path).map_err(|_| invalid())?;
+    let mut certs = Vec::new();
+    let mut in_block = false;
+    let mut b64 = String::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line == PEM_CERT_BEGIN {
+            if in_block {
+                return Err(invalid());
+            }
+            in_block = true;
+            b64.clear();
+        } else if line == PEM_CERT_END {
+            if !in_block {
+                return Err(invalid());
+            }
+            let der = STANDARD.decode(&b64).map_err(|_| invalid())?;
+            if der.is_empty() {
+                return Err(invalid());
+            }
+            certs.push(CertificateDer::from(der));
+            in_block = false;
+            b64.clear();
+        } else if in_block && !line.is_empty() {
+            b64.push_str(line);
+        }
+    }
+    if in_block || certs.is_empty() {
+        return Err(invalid());
+    }
+    Ok(certs)
 }
 
 pub(crate) fn percent_decode(s: &str) -> String {

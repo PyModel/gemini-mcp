@@ -15,7 +15,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::{Bytes, BytesMut};
-use serde_json::Value;
 
 use crate::gateway::error::GatewayFault;
 use crate::gateway::generate_timeouts::ProgressDeadline;
@@ -24,9 +23,10 @@ use crate::gateway::provider::{
     CANDIDATE_FINISH_IDLE_TIMEOUT, OpenedCandidateStream, OutputVerifyInput, StreamOpenContext,
     StreamOpenFailure, TERMINAL_TRAILER_DRAIN_TIMEOUT, TurnWireBudget, extract_grpc_message,
     extract_grpc_status_strict, finalize_turn_result, map_grpc_status_with_message,
-    mark_account_model_verified, open_streaming_candidate, record_account_turn_failure,
-    record_account_turn_success, remaining_budget, should_failover_fault, verify_native_output,
+    open_streaming_candidate, record_account_turn_failure, remaining_budget, should_failover_fault,
+    verify_native_output,
 };
+use crate::gateway::streaming_channel::record_stream_telemetry;
 use crate::gateway::streaming_format::{
     AbortTelemetryGuard, ThoughtAccumulator, next_chunk_or_disconnect, safe_tool_raw_prefix_end,
 };
@@ -34,11 +34,11 @@ pub(crate) use crate::gateway::streaming_protocol::{StreamEngineContext, StreamP
 use crate::gateway::telemetry::ModelInFlightGuard;
 use crate::gateway::transport_recovery::{
     StreamReopenCtx, active_candidate_wire, can_deliver_verified_partial,
-    combine_continuation_text, flush_account_rotated_token, is_transient_transport_fault,
-    pre_output_reopen_plan, record_stream_telemetry, refreshed_attempt_deadline,
-    reopen_stream_with_prompt, reopen_stream_with_retry_budget, resolve_continuation_view,
-    salvage_or_verify_output, try_reopen_continuation,
+    combine_continuation_text, is_transient_transport_fault, pre_output_reopen_plan,
+    refreshed_attempt_deadline, reopen_stream_with_prompt, reopen_stream_with_retry_budget,
+    resolve_continuation_view, salvage_or_verify_output, try_reopen_continuation,
 };
+use crate::gateway::turn_finalize::record_completed_turn_account;
 use crate::openai::contract::ToolChoice;
 use crate::openai::stop_filter::StopSequenceFilter;
 use crate::openai::text_filter::StreamingTextFilter;
@@ -126,8 +126,13 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             account_id: account_id.clone(),
             started,
             sse_timed_out: sse.timed_out_flag(),
+            stream_aborted: Some(sse.aborted_flag()),
+            stream: Some(true),
+            ttfb_ms: None,
+            key_id: credit.key_id().map(Box::from),
             recorded: false,
         };
+        let mut ttfb_ms: Option<u64> = None;
 
         let (mut deadline, mut progress) = (
             deadline,
@@ -292,6 +297,12 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                         if !protocol.emit_thought_delta(&sse, &td).await {
                                             return;
                                         }
+                                        if ttfb_ms.is_none() {
+                                            let ms = u64::try_from(started.elapsed().as_millis())
+                                                .unwrap_or(u64::MAX);
+                                            ttfb_ms = Some(ms);
+                                            abort_telem.ttfb_ms = Some(ms);
+                                        }
                                         any_thought_emitted = true;
                                     }
                                     if let Some(t) = decoded.text {
@@ -379,6 +390,17 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                                                         .await
                                                                     {
                                                                         return;
+                                                                    }
+                                                                    if ttfb_ms.is_none() {
+                                                                        let ms = u64::try_from(
+                                                                            started
+                                                                                .elapsed()
+                                                                                .as_millis(),
+                                                                        )
+                                                                        .unwrap_or(u64::MAX);
+                                                                        ttfb_ms = Some(ms);
+                                                                        abort_telem.ttfb_ms =
+                                                                            Some(ms);
                                                                     }
                                                                     emitted_text
                                                                         .push_str(&filtered);
@@ -552,15 +574,12 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                     normalized.parallel_tool_calls,
                 ) {
                     Ok(ext) => {
-                        let wrong_forced_tool = matches!(
-                            &normalized.tool_choice,
-                            ToolChoice::Function(want)
-                                if !ext.tool_calls.is_empty()
-                                    && ext.tool_calls.iter().any(|c| {
-                                        c.pointer("/function/name").and_then(Value::as_str)
-                                            != Some(want.as_str())
-                                    })
-                        );
+                        let wrong_forced_tool = !ext.tool_calls.is_empty()
+                            && crate::openai::contract_compat::tool_choice_violated(
+                                &normalized.tool_choice,
+                                &ext.tool_calls,
+                                false,
+                            );
                         if wrong_forced_tool {
                             let choice_err = GatewayFault::new("TOOL_CHOICE_VIOLATION", 502)
                                 .with_tool_protocol_reason("tool_choice_violation");
@@ -670,6 +689,9 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                 let has_alt = retryable && candidate_idx + 1 < selected_candidates.len();
                 if has_alt {
                     record_account_turn_failure(&store_mu, &accounts_mu, &account_id, err);
+                    pool_bg
+                        .stats()
+                        .record_provider_failure(&account_id, normalized.model.id, err);
                     let prev_id = account_id.clone();
                     let prev_code = err.code.clone();
                     acct_slot = None;
@@ -687,6 +709,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                         wire_bytes: wire_bytes.clone(),
                         base_user_text: &base_user_text,
                         media_items: &media_items,
+                        model_id: normalized.model.id,
                         mode_category: normalized.model.mode_category,
                         thinking_level: normalized.thinking_level,
                         temporary_chat,
@@ -764,6 +787,11 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                 ) {
                     if !is_tr {
                         record_account_turn_failure(&store_mu, &accounts_mu, &account_id, err);
+                        pool_bg.stats().record_provider_failure(
+                            &account_id,
+                            normalized.model.id,
+                            err,
+                        );
                     }
                     let reopen_wire = match active_candidate_wire(
                         &wire_bytes,
@@ -880,6 +908,9 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             Some(err) => {
                 if !failure_recorded {
                     record_account_turn_failure(&store_mu, &accounts_mu, &account_id, &err);
+                    pool_bg
+                        .stats()
+                        .record_provider_failure(&account_id, normalized.model.id, &err);
                 }
                 Err(err)
             }
@@ -908,27 +939,19 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
         };
 
         if result.is_ok() {
-            if partial_fallback {
-                flush_account_rotated_token(&store_mu, &accounts_mu, &account_id);
-            } else {
-                record_account_turn_success(
-                    &store_mu,
-                    &accounts_mu,
-                    &account_id,
-                    &active_candidate.refresh_token,
-                );
-            }
-        }
-        // A-009 / A-029: only mark model verified when explicitly completed (not purely idle timeout).
-        if result.is_ok() && completed && !idle_completed && !effective_final.is_empty() {
-            mark_account_model_verified(
+            record_completed_turn_account(
                 &store_mu,
                 &accounts_mu,
                 Some(&telemetry_mu),
+                &pool_bg,
                 &account_id,
+                &active_candidate.refresh_token,
                 normalized.model.id,
+                partial_fallback,
+                completed && !idle_completed && !effective_final.is_empty(),
             );
         }
+        // A-009 / A-029: only mark model verified when explicitly completed (not purely idle timeout).
         // The response is already committed. Telemetry must not truncate the stream.
         abort_telem.recorded = true;
         let total_retries = u64::try_from(
@@ -939,21 +962,21 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                 .saturating_add(transport_retries),
         )
         .unwrap_or(u64::MAX);
+        let tokens = result.as_ref().ok().map(|turn| protocol.tokens(turn));
         record_stream_telemetry(
+            &store_mu,
             &telemetry_mu,
+            &credit,
             request_id,
             telemetry_path,
             normalized.model.id,
             account_id,
             elapsed_ms,
             &result,
+            tokens,
             total_retries,
+            ttfb_ms,
         );
-
-        if let Ok(ref turn) = result {
-            let tokens = protocol.tokens(turn);
-            credit.record(&store_mu, normalized.model.id, tokens);
-        }
 
         match result {
             Ok(turn) => {

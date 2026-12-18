@@ -19,6 +19,15 @@ pub enum YoutubeToolMode {
     Enabled,
 }
 
+/// Canonical string key distinguishing string and integer JSON-RPC IDs (`"1"` vs `1`).
+pub(crate) fn rpc_id_key(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => Some(format!("string:{s}")),
+        Value::Number(n) => Some(format!("number:{n}")),
+        _ => None,
+    }
+}
+
 pub fn json_rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
     let error = json!({ "code": code, "message": message.into() });
     json_rpc_envelope(id, "error", error)
@@ -69,12 +78,32 @@ impl<'a> McpRequest<'a> {
         if !obj.contains_key("method") {
             let has_res = obj.contains_key("result");
             let has_err = obj.contains_key("error");
-            let valid_resp_id =
-                id.is_some_and(|v| v.is_null() || v.is_string() || v.is_i64() || v.is_u64());
-            if valid_resp_id && (has_res ^ has_err) {
+            let valid_resp_id = id.is_some_and(|v| {
+                if has_res {
+                    v.is_string() || v.is_i64() || v.is_u64()
+                } else {
+                    v.is_null() || v.is_string() || v.is_i64() || v.is_u64()
+                }
+            });
+            let valid_err_obj = !has_err
+                || obj
+                    .get("error")
+                    .and_then(Value::as_object)
+                    .is_some_and(|e| {
+                        e.get("code").is_some_and(|c| c.is_i64() || c.is_u64())
+                            && e.get("message").is_some_and(Value::is_string)
+                    });
+            if valid_resp_id && (has_res ^ has_err) && valid_err_obj {
                 return Ok(McpEnvelope::ClientResponse);
             }
             return Err(json_rpc_error(Value::Null, -32600, "Invalid Request"));
+        }
+        if obj.contains_key("result") || obj.contains_key("error") {
+            let err_id = id
+                .filter(|v| v.is_string() || v.is_i64() || v.is_u64())
+                .cloned()
+                .unwrap_or(Value::Null);
+            return Err(json_rpc_error(err_id, -32600, "Invalid Request"));
         }
         if id.is_some_and(|v| !(v.is_string() || v.is_i64() || v.is_u64())) {
             return Err(json_rpc_error(Value::Null, -32600, "Invalid Request"));
@@ -205,12 +234,10 @@ fn dispatch_request(
                         }),
                     ))
                 }
-                _ => Some(json_rpc_result(
+                _ => Some(json_rpc_error(
                     id,
-                    json!({
-                        "isError": true,
-                        "content": [{ "type": "text", "text": format!("Unknown tool: {tool_name}") }]
-                    }),
+                    -32602,
+                    format!("Unknown tool: {tool_name}"),
                 )),
             }
         }
@@ -254,6 +281,26 @@ fn validate_mcp_protocol_header(
     Ok(())
 }
 
+async fn await_mcp_outcome_with_cancel<F>(
+    fut: F,
+    cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> McpToolOutcome
+where
+    F: std::future::Future<Output = McpToolOutcome>,
+{
+    let Some(rx) = cancel_rx else {
+        return Box::pin(fut).await;
+    };
+    let mut fut = Box::pin(fut);
+    tokio::select! {
+        biased;
+        _ = rx => McpToolOutcome::ExecutionError(
+            crate::gateway::error::GatewayFault::new("REQUEST_CANCELLED", 499),
+        ),
+        outcome = &mut fut => outcome,
+    }
+}
+
 impl crate::gateway::http::GatewayApp {
     pub(super) async fn handle_mcp_route(
         &self,
@@ -265,7 +312,7 @@ impl crate::gateway::http::GatewayApp {
         peer_ip: Option<std::net::IpAddr>,
     ) -> Result<axum::response::Response, crate::gateway::error::GatewayFault> {
         use crate::gateway::error::GatewayFault;
-        use crate::gateway::http::{empty_response, json_response};
+        use crate::gateway::http::{empty_response, json_response, sse_security_headers};
         use crate::gateway::security::single_header_str;
         use crate::gateway::streaming_format::ChannelByteStream;
         use axum::http::{Method, StatusCode};
@@ -274,6 +321,7 @@ impl crate::gateway::http::GatewayApp {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             && !allowed_origins.contains(orig)
+            && !self.cors.allows_origin(orig)
         {
             return Err(GatewayFault::new("ORIGIN_REJECTED", 403));
         }
@@ -289,27 +337,41 @@ impl crate::gateway::http::GatewayApp {
         // G-13: Validate MCP-Protocol-Version on GET and DELETE as well as POST.
         if *method == Method::GET {
             validate_mcp_protocol_header(headers)?;
-            let sid = single_header_str(headers, "mcp-session-id", "MCP_SESSION_NOT_FOUND", 404)?
+            let sid = single_header_str(headers, "mcp-session-id", "MCP_SESSION_ID_REQUIRED", 400)?
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| GatewayFault::new("MCP_SESSION_NOT_FOUND", 404))?;
-            let rx = self.mcp_sessions.attach_sse_stream(sid)?;
-            return axum::response::Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "text/event-stream; charset=utf-8")
-                .header("Cache-Control", "no-cache")
-                .header("Connection", "keep-alive")
-                .header("Mcp-Session-Id", sid)
-                .body(axum::body::Body::from_stream(ChannelByteStream(rx)))
-                .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500));
+                .ok_or_else(|| GatewayFault::bad_request("MCP_SESSION_ID_REQUIRED"))?;
+            let last_event_id =
+                single_header_str(headers, "last-event-id", "INVALID_LAST_EVENT_ID", 400)?;
+            if let Some(raw) = last_event_id
+                && raw.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
+            {
+                return Err(GatewayFault::bad_request("INVALID_LAST_EVENT_ID"));
+            }
+            let rx = self.mcp_sessions.attach_sse_stream(
+                sid,
+                grant.owner(),
+                last_event_id,
+                self.subscribe_shutdown(),
+            )?;
+            return sse_security_headers(
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("Content-Type", "text/event-stream; charset=utf-8")
+                    .header("Cache-Control", "no-cache")
+                    .header("Connection", "keep-alive")
+                    .header("Mcp-Session-Id", sid),
+            )
+            .body(axum::body::Body::from_stream(ChannelByteStream::new(rx)))
+            .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500));
         }
         if *method == Method::DELETE {
             validate_mcp_protocol_header(headers)?;
-            let sid = single_header_str(headers, "mcp-session-id", "MCP_SESSION_NOT_FOUND", 404)?
+            let sid = single_header_str(headers, "mcp-session-id", "MCP_SESSION_ID_REQUIRED", 400)?
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| GatewayFault::new("MCP_SESSION_NOT_FOUND", 404))?;
-            if !self.mcp_sessions.close_session(sid)? {
+                .ok_or_else(|| GatewayFault::bad_request("MCP_SESSION_ID_REQUIRED"))?;
+            if !self.mcp_sessions.close_session(sid, grant.owner())? {
                 return Err(GatewayFault::new("MCP_SESSION_NOT_FOUND", 404));
             }
             return Ok(empty_response(204, &[]));
@@ -379,9 +441,18 @@ impl crate::gateway::http::GatewayApp {
         if request.method != "initialize"
             && let Some(ref sid) = req_session_id
         {
-            self.mcp_sessions.touch(sid)?;
+            self.mcp_sessions.touch(sid, grant.owner())?;
         }
         let Some(id) = request.id else {
+            if request.method == "notifications/cancelled"
+                && let Some(ref sid) = req_session_id
+                && let Some(key) = request
+                    .params
+                    .and_then(|p| p.get("requestId"))
+                    .and_then(rpc_id_key)
+            {
+                let _ = self.mcp_sessions.cancel_in_flight(sid, grant.owner(), &key);
+            }
             return Ok(empty_response(202, &[]));
         };
         if request.method == "tools/call" {
@@ -391,6 +462,47 @@ impl crate::gateway::http::GatewayApp {
                 return Ok(json_response(200, &err, &[]));
             };
             let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            if tool_name == "gemini_quota" {
+                if let Some(a) = params.get("arguments")
+                    && !a.as_object().is_some_and(Map::is_empty)
+                {
+                    let msg = if a.is_object() {
+                        "Invalid params: `gemini_quota` accepts no arguments"
+                    } else {
+                        "Invalid params: `arguments` must be an object"
+                    };
+                    return Ok(json_response(200, &json_rpc_error(id, -32602, msg), &[]));
+                }
+                let (quota_summary, quota_structured) = {
+                    let pool = grant.pool(&self.pool);
+                    let store = self.store.lock()?;
+                    let avail = pool.availability(&store);
+                    let ready = pool.ready(&store, self.shutdown_phase());
+                    let accounts_list = pool.snapshot_accounts(&store);
+                    (
+                        format_gateway_pool_quota_summary(
+                            PACKAGE_VERSION,
+                            ready,
+                            &avail,
+                            &accounts_list,
+                        ),
+                        crate::gateway::mcp_format::format_gateway_pool_quota_structured(
+                            PACKAGE_VERSION,
+                            ready,
+                            &avail,
+                            &accounts_list,
+                        ),
+                    )
+                };
+                let reply = json_rpc_result(
+                    id,
+                    json!({
+                        "content": [{ "type": "text", "text": quota_summary }],
+                        "structuredContent": quota_structured,
+                    }),
+                );
+                return Ok(json_response(200, &reply, &[]));
+            }
             if matches!(
                 tool_name,
                 "ask_gemini"
@@ -420,20 +532,48 @@ impl crate::gateway::http::GatewayApp {
                     }
                 };
                 let args = self.map_tool_args(tool_name, args)?;
+                let in_flight = if let (Some(sid), Some(key)) =
+                    (req_session_id.as_deref(), rpc_id_key(&id))
+                {
+                    match self
+                        .mcp_sessions
+                        .register_in_flight(sid, grant.owner(), key)
+                    {
+                        Ok(pair) => Some(pair),
+                        Err(crate::gateway::mcp_sessions::InFlightError::Duplicate) => {
+                            let err = json_rpc_error(id, -32600, "Duplicate in-flight request ID");
+                            return Ok(json_response(200, &err, &[]));
+                        }
+                        Err(crate::gateway::mcp_sessions::InFlightError::NotFound) => {
+                            return Err(GatewayFault::new("MCP_SESSION_NOT_FOUND", 404));
+                        }
+                        Err(crate::gateway::mcp_sessions::InFlightError::Internal) => {
+                            return Err(GatewayFault::new("INTERNAL_ERROR", 500));
+                        }
+                    }
+                } else {
+                    None
+                };
                 let max_prompt = usize::try_from(settings.max_prompt_bytes).unwrap_or(0);
                 if matches!(
                     tool_name,
                     "gemini_task_start" | "gemini_task_status" | "gemini_task_cancel"
                 ) {
-                    let outcome = self
-                        .execute_mcp_task_tool(
+                    let (_guard, cancel_rx) = match in_flight {
+                        Some((g, rx)) => (Some(g), Some(rx)),
+                        None => (None, None),
+                    };
+                    let outcome = await_mcp_outcome_with_cancel(
+                        self.execute_mcp_task_tool(
                             tool_name,
                             &args,
                             max_prompt,
                             settings.thinking_policy(),
                             grant,
-                        )
-                        .await;
+                        ),
+                        cancel_rx,
+                    )
+                    .await;
                     let (reply, committed) =
                         crate::gateway::mcp_stream::format_mcp_tool_reply(id, outcome)?;
                     let mut extra_headers: Vec<(&str, &str)> = Vec::new();
@@ -465,7 +605,7 @@ impl crate::gateway::http::GatewayApp {
                     }
                 };
                 grant.check_model(prepared.native_model())?;
-                let slot = match self.acquire_concurrency_slot().await {
+                let slot = match self.acquire_concurrency_slot(grant.owner()).await {
                     Ok(slot) => slot,
                     Err(e)
                         if e.code == "SERVER_SHUTDOWN"
@@ -512,10 +652,18 @@ impl crate::gateway::http::GatewayApp {
                         req_session_id.as_deref(),
                         keepalive,
                         send_timeout,
+                        in_flight,
                     );
                 }
-                let outcome =
-                    crate::gateway::mcp_stream::run_prepared_mcp_tool(run_ctx, prepared).await;
+                let (_guard, cancel_rx) = match in_flight {
+                    Some((g, rx)) => (Some(g), Some(rx)),
+                    None => (None, None),
+                };
+                let outcome = await_mcp_outcome_with_cancel(
+                    crate::gateway::mcp_stream::run_prepared_mcp_tool(run_ctx, prepared),
+                    cancel_rx,
+                )
+                .await;
                 let (reply, committed) =
                     crate::gateway::mcp_stream::format_mcp_tool_reply(id, outcome)?;
                 let mut extra_headers: Vec<(&str, &str)> = Vec::new();
@@ -526,29 +674,39 @@ impl crate::gateway::http::GatewayApp {
             }
         }
 
-        // Sanitized pool-level quota summary (zero emails, labels, tokens, or account IDs).
-        let quota_summary = {
-            let pool = grant.pool(&self.pool);
-            let store = self.store.lock()?;
-            let avail = pool.availability(&store);
-            let ready = pool.ready(&store, self.shutdown_phase());
-            let accounts_list = pool.snapshot_accounts(&store);
-            format_gateway_pool_quota_summary(PACKAGE_VERSION, ready, &avail, &accounts_list)
-        };
         let yt_mode = if settings.native_youtube_enabled {
             YoutubeToolMode::Enabled
         } else {
             YoutubeToolMode::Disabled
         };
+        if request.method == "tools/list" {
+            if let Some(p) = request.params
+                && !p.is_object()
+            {
+                let err = json_rpc_error(
+                    id.clone(),
+                    -32602,
+                    "Invalid params: `params` must be an object",
+                );
+                return Ok(json_response(200, &err, &[]));
+            }
+            let tools =
+                crate::gateway::mcp_tools::build_mcp_tool_definitions_for_grant(yt_mode, grant);
+            return Ok(json_response(
+                200,
+                &json_rpc_result(id.clone(), json!({ "tools": tools })),
+                &[],
+            ));
+        }
         let is_init = request.method == "initialize";
-        match dispatch_request(request, PACKAGE_VERSION, yt_mode, &quota_summary) {
+        match dispatch_request(request, PACKAGE_VERSION, yt_mode, "") {
             Some(reply) => {
                 if is_init
                     && reply.get("result").is_some()
                     && session_mint
                         == crate::gateway::mcp_sessions::McpSessionMint::MintOnInitialize
                 {
-                    let sid = self.mcp_sessions.create_session()?;
+                    let sid = self.mcp_sessions.create_session(grant.owner())?;
                     Ok(json_response(
                         200,
                         &reply,

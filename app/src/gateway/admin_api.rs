@@ -55,6 +55,7 @@ impl GatewayApp {
             Value::Null
         };
         let (p50, p95) = telem.latency_percentiles();
+        let (p50_ttft, p95_ttft) = telem.ttft_percentiles();
         let requests = telem.requests_json();
         let failovers = telem.failovers_json();
         let audit = telem.audit_json();
@@ -82,6 +83,8 @@ impl GatewayApp {
                 "successRate": success_rate,
                 "p50Ms": p50,
                 "p95Ms": p95,
+                "p50TtftMs": p50_ttft,
+                "p95TtftMs": p95_ttft,
                 "totalRequests": total_reqs,
                 "totalErrors": total_errs,
                 "genericReplies": generic_replies,
@@ -103,6 +106,7 @@ impl GatewayApp {
         &self,
         method: &Method,
         path: &str,
+        query: Option<&str>,
         headers: &HeaderMap,
         body: &mut Option<Body>,
         allowed_origins: &BTreeSet<String>,
@@ -631,6 +635,7 @@ impl GatewayApp {
 
         if method == Method::GET && path == "/admin/api/diagnostics" {
             let o = self.overview_json()?;
+            let token_prices = self.store.lock()?.runtime_token_prices.to_json();
             return Ok(json_response(
                 200,
                 &json!({
@@ -642,6 +647,7 @@ impl GatewayApp {
                     "metrics": o.get("metrics"),
                     "prefixCache": o.get("prefixCache"),
                     "modelTelemetry": o.get("modelTelemetry"),
+                    "tokenPrices": token_prices,
                     "counts": {
                         "accounts": o.get("accounts").and_then(Value::as_array).map_or(0, Vec::len),
                         "sessions": 0,
@@ -653,6 +659,31 @@ impl GatewayApp {
                 }),
                 &[],
             ));
+        }
+
+        if method == Method::GET && path == "/admin/api/diagnostics/explain" {
+            return self.handle_admin_diagnostics_explain(query);
+        }
+
+        if method == Method::GET && path == "/admin/api/requests" {
+            return self.handle_admin_requests_list(query);
+        }
+
+        if method == Method::GET && path == "/admin/api/requests/export" {
+            return self.handle_admin_requests_export(query);
+        }
+
+        if method == Method::GET
+            && let Some(req_id) = path.strip_prefix("/admin/api/requests/")
+            && !req_id.is_empty()
+            && !req_id.contains('/')
+        {
+            return self.handle_admin_request_by_id(req_id);
+        }
+
+        if method == Method::POST && path == "/admin/api/reload" {
+            let report = self.reload_env()?;
+            return Ok(json_response(200, &report, &[]));
         }
 
         if method == Method::POST && path == "/admin/api/setup-clients" {

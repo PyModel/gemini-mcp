@@ -9,6 +9,7 @@
 
 pub mod cli;
 pub mod cli_chat;
+pub mod cli_check;
 pub mod cli_daemon;
 pub mod cli_launch;
 mod cli_login;

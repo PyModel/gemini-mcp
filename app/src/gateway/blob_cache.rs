@@ -101,7 +101,9 @@ impl ScottyBlobCache {
             return;
         };
         let now = Instant::now();
-        map.retain(|_, v| v.expires_at > now);
+        if map.len() >= BLOB_CACHE_MAX_ENTRIES {
+            map.retain(|_, v| v.expires_at > now);
+        }
         if map.len() >= BLOB_CACHE_MAX_ENTRIES
             && !map.contains_key(&key)
             && let Some(lru_key) = map

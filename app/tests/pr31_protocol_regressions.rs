@@ -360,6 +360,7 @@ fn pr31_responses_custom_tool_media_alignment_sse_images_and_thoughts() {
         native_youtube: None,
         parallel_tool_calls: true,
         message_item_id: None,
+        reasoning_item_id: None,
     };
     let sse = build_responses_sse_body(&turn);
     assert!(

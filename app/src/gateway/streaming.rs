@@ -8,9 +8,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::Response;
-use bytes::Bytes;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
 use crate::gateway::accounts::AccountManager;
 use crate::gateway::api_auth::UsageCredit;
@@ -28,9 +26,9 @@ use crate::gateway::streaming_engine::{
 };
 pub(crate) use crate::gateway::streaming_format::OwnedActiveGuard;
 pub use crate::gateway::streaming_format::ThoughtAccumulator;
+pub use crate::gateway::streaming_format::{ChannelByteStream, SseSender};
 use crate::gateway::streaming_format::{
-    ChannelByteStream, SseSender, build_buffered_sse_response, resolve_sse_keepalive_interval,
-    resolve_sse_send_timeout,
+    build_buffered_sse_response, resolve_sse_keepalive_interval, resolve_sse_send_timeout,
 };
 use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample, TelemetryStore, now_iso};
 use crate::openai::contract::NormalizedChatRequest;
@@ -102,6 +100,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
                     status: 200,
                     duration_ms: elapsed_ms,
                     error_code: None,
+                    ..Default::default()
                 },
                 out.turn.output_bytes(),
                 u64::try_from(out.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
@@ -146,6 +145,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
         wire_bytes: prep.wire_bytes.clone(),
         base_user_text: &prep.base_user_text,
         media_items: &prep.media_items,
+        model_id: normalized.model.id,
         mode_category: normalized.model.mode_category,
         thinking_level: normalized.thinking_level,
         temporary_chat,
@@ -181,7 +181,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
     }
 
     let request_id = prep.request_id;
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    let (sse, stream) = SseSender::channel(32, sse_send_timeout);
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "text/event-stream; charset=utf-8")
@@ -202,15 +202,13 @@ pub(crate) async fn start_streaming_chat_or_responses(
     for (k, v) in crate::openai::contract_compat::build_disclosure_headers(&normalized, false) {
         builder = builder.header(k, v);
     }
-    let response = builder
-        .body(Body::from_stream(ChannelByteStream(rx)))
-        .map_err(|_| {
-            TurnExecutionError::new(
-                GatewayFault::new("INTERNAL_ERROR", 500),
-                request_id.clone(),
-                opened.attempts,
-            )
-        })?;
+    let response = builder.body(Body::from_stream(stream)).map_err(|_| {
+        TurnExecutionError::new(
+            GatewayFault::new("INTERNAL_ERROR", 500),
+            request_id.clone(),
+            opened.attempts,
+        )
+    })?;
 
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -226,7 +224,9 @@ pub(crate) async fn start_streaming_chat_or_responses(
             include_reasoning: normalized.reasoning_output == ReasoningOutput::Return,
             reasoning_item_id: format!("rs_{}", random_hex(12)),
             reasoning_buf: String::new(),
+            reasoning_opened: false,
             reasoning_closed: false,
+            next_output_index: 0,
             resp_seq: 0,
             resp_msg_opened: false,
         }
@@ -266,7 +266,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
             credit,
             post_text_idle,
             keepalive_interval: resolve_sse_keepalive_interval(env),
-            sse: SseSender::new(tx, sse_send_timeout),
+            sse,
             active_guard,
             normalized,
             declared_schemas: prep.declared_schemas,

@@ -10,7 +10,7 @@ use axum::response::Response;
 use serde_json::{Map, Value, json};
 
 use crate::gateway::error::GatewayFault;
-use crate::gateway::http::json_response;
+use crate::gateway::http::{fault_response_headers, json_response_owned};
 use crate::gateway::security::single_header_str;
 use crate::gateway::state::TokenTally;
 use crate::openai::contract::{NormalizedChatRequest, normalize_chat_request_with_policy};
@@ -18,6 +18,7 @@ use crate::openai::models::{ModelSpec, resolve_native_model_alias};
 use crate::openai::response::TurnResult;
 use crate::openai::stop_filter::parse_stop_sequences;
 use crate::openai::thinking::{ReasoningOutput, ThinkingPolicy, split_think_suffix};
+use crate::wire::proxy::percent_decode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VertexAction {
@@ -41,7 +42,11 @@ pub(crate) fn parse_vertex_route(path: &str) -> Option<ParsedVertexRoute> {
         rest.split_once("/publishers/google/models/")
             .map(|(_, model_path)| model_path)
     })?;
-    let (model, action_str) = tail.split_once(':')?;
+    let (raw_model, action_str) = tail.rsplit_once(':')?;
+    if raw_model.is_empty() || raw_model.contains('/') {
+        return None;
+    }
+    let model = percent_decode(raw_model);
     if model.is_empty() || model.contains('/') {
         return None;
     }
@@ -52,7 +57,7 @@ pub(crate) fn parse_vertex_route(path: &str) -> Option<ParsedVertexRoute> {
         _ => return None,
     };
     Some(ParsedVertexRoute {
-        raw_model: model.to_string(),
+        raw_model: model,
         action,
     })
 }
@@ -96,15 +101,17 @@ pub fn vertex_error_json(fault: &GatewayFault) -> Value {
         401 => "UNAUTHENTICATED",
         403 => "PERMISSION_DENIED",
         404 => "NOT_FOUND",
+        409 => "ABORTED",
         429 => "RESOURCE_EXHAUSTED",
-        503 => "UNAVAILABLE",
+        499 => "CANCELLED",
+        502 | 503 => "UNAVAILABLE",
         504 => "DEADLINE_EXCEEDED",
         _ => "INTERNAL",
     };
     json!({
         "error": {
             "code": status,
-            "message": fault.to_string(),
+            "message": fault.public_message_text(),
             "status": status_name,
         }
     })
@@ -113,29 +120,42 @@ pub fn vertex_error_json(fault: &GatewayFault) -> Value {
 /// Formats a `GatewayFault` into the Google/Vertex AI JSON error envelope (`G-08`).
 #[must_use]
 pub fn vertex_error_response(fault: &GatewayFault, retry_after_secs: Option<u64>) -> Response {
-    let status = fault.http_status();
-    let payload = vertex_error_json(fault);
-    if let Some(secs) = retry_after_secs {
-        let s = secs.to_string();
-        json_response(status, &payload, &[("Retry-After", s.as_str())])
-    } else {
-        json_response(status, &payload, &[])
-    }
+    vertex_error_response_with_meta(fault, retry_after_secs, None)
 }
 
 #[must_use]
-pub(crate) fn vertex_models_list_json(specs: &[&ModelSpec]) -> Value {
-    let models: Vec<Value> = specs
-        .iter()
-        .map(|s| {
-            json!({
-                "name": format!("models/{}", s.id),
-                "displayName": s.id,
-                "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"],
-                "inputTokenLimit": s.context_window,
-            })
-        })
-        .collect();
+pub(crate) fn vertex_error_response_with_meta(
+    fault: &GatewayFault,
+    retry_after_secs: Option<u64>,
+    turn_meta: Option<(&str, usize, usize)>,
+) -> Response {
+    let status = fault.http_status();
+    let payload = vertex_error_json(fault);
+    let hdrs = fault_response_headers(fault, retry_after_secs, turn_meta);
+    json_response_owned(status, &payload, &hdrs)
+}
+
+const DEFAULT_VERTEX_OUTPUT_TOKEN_LIMIT: u64 = 65_536;
+
+#[must_use]
+pub(crate) fn vertex_model_json(id: &str, spec: &ModelSpec) -> Value {
+    json!({
+        "name": format!("models/{id}"),
+        "baseModelId": spec.id,
+        "displayName": id,
+        "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"],
+        "inputTokenLimit": spec.context_window,
+        "outputTokenLimit": DEFAULT_VERTEX_OUTPUT_TOKEN_LIMIT,
+    })
+}
+
+#[must_use]
+pub(crate) fn vertex_models_list_json(
+    specs: &[&ModelSpec],
+    aliases: &[(String, &'static ModelSpec)],
+) -> Value {
+    let mut models: Vec<Value> = specs.iter().map(|s| vertex_model_json(s.id, s)).collect();
+    models.extend(aliases.iter().map(|(id, spec)| vertex_model_json(id, spec)));
     json!({ "models": models })
 }
 
@@ -184,8 +204,15 @@ pub(crate) fn translate_vertex_request(
     if contents.is_empty() {
         return Err(GatewayFault::bad_request("MESSAGES_REQUIRED"));
     }
+    let mut pending_calls: Vec<(String, String, bool)> = Vec::new();
+    let mut next_call_seq = 0usize;
     for entry in contents {
-        translate_vertex_content_turn(entry, &mut messages)?;
+        translate_vertex_content_turn(
+            entry,
+            &mut pending_calls,
+            &mut next_call_seq,
+            &mut messages,
+        )?;
     }
 
     let gen_cfg = obj
@@ -206,6 +233,15 @@ pub(crate) fn translate_vertex_request(
         .and_then(Value::as_bool)
         .unwrap_or(false)
         && policy.reasoning_output() == ReasoningOutput::Return;
+    let level_from_name = thinking_cfg
+        .and_then(|t| t.get("thinkingLevel").or_else(|| t.get("thinking_level")))
+        .and_then(Value::as_str)
+        .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Some(0u8),
+            "minimal" | "low" => Some(1u8),
+            "medium" | "high" | "xhigh" => Some(2u8),
+            _ => None,
+        });
     let budget_level = thinking_cfg
         .and_then(|t| t.get("thinkingBudget").or_else(|| t.get("thinking_budget")))
         .and_then(Value::as_u64)
@@ -213,7 +249,8 @@ pub(crate) fn translate_vertex_request(
             0 => 0,
             b if b < 4096 => 1,
             _ => 2,
-        });
+        })
+        .or(level_from_name);
     let thinking_level = policy.resolve_level(
         think_suffix,
         budget_level,
@@ -238,11 +275,19 @@ pub(crate) fn translate_vertex_request(
                     if let Some(desc) = d.get("description").and_then(Value::as_str) {
                         fn_obj.insert("description".into(), Value::String(desc.to_string()));
                     }
-                    let params = d
-                        .get("parameters")
-                        .cloned()
-                        .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-                    fn_obj.insert("parameters".into(), normalize_vertex_schema_types(&params));
+                    let params = if let Some(raw_js) = d
+                        .get("parametersJsonSchema")
+                        .or_else(|| d.get("parameters_json_schema"))
+                    {
+                        raw_js.clone()
+                    } else {
+                        let p = d
+                            .get("parameters")
+                            .cloned()
+                            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                        normalize_vertex_schema_types(&p)
+                    };
+                    fn_obj.insert("parameters".into(), params);
                     openai_tools
                         .push(json!({ "type": "function", "function": Value::Object(fn_obj) }));
                 }
@@ -270,11 +315,19 @@ pub(crate) fn translate_vertex_request(
                         .get("allowedFunctionNames")
                         .or_else(|| fc.get("allowed_function_names"))
                         .and_then(Value::as_array);
-                    if let Some(arr) = allowed
-                        && let [only] = arr.as_slice()
-                        && let Some(only) = only.as_str()
-                    {
-                        json!({ "type": "function", "function": { "name": only } })
+                    if let Some(arr) = allowed {
+                        let names: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                        match names.as_slice() {
+                            [only] => json!({ "type": "function", "function": { "name": only } }),
+                            many if !many.is_empty() => json!({
+                                "type": "allowed_tools",
+                                "allowed_tools": {
+                                    "mode": "required",
+                                    "tools": many.iter().map(|n| json!({ "type": "function", "function": { "name": n } })).collect::<Vec<_>>()
+                                }
+                            }),
+                            _ => Value::String("required".into()),
+                        }
                     } else {
                         Value::String("required".into())
                     }
@@ -299,6 +352,32 @@ pub(crate) fn translate_vertex_request(
             "stop".into(),
             Value::Array(stop_sequences.into_iter().map(Value::String).collect()),
         );
+    }
+    if let Some(g) = gen_cfg {
+        let resp_mime = g
+            .get("responseMimeType")
+            .or_else(|| g.get("response_mime_type"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        if let Some(js) = g
+            .get("responseJsonSchema")
+            .or_else(|| g.get("response_json_schema"))
+        {
+            chat_map.insert(
+                "response_format".into(),
+                json!({ "type": "json_schema", "json_schema": { "name": "response", "schema": js } }),
+            );
+        } else if let Some(rs) = g.get("responseSchema").or_else(|| g.get("response_schema")) {
+            chat_map.insert(
+                "response_format".into(),
+                json!({
+                    "type": "json_schema",
+                    "json_schema": { "name": "response", "schema": normalize_vertex_schema_types(rs) }
+                }),
+            );
+        } else if resp_mime.as_deref() == Some("application/json") {
+            chat_map.insert("response_format".into(), json!({ "type": "json_object" }));
+        }
     }
     let chat_body = Value::Object(chat_map);
     let normalized = normalize_chat_request_with_policy(&chat_body, policy)?;
@@ -327,15 +406,34 @@ pub(crate) fn translate_vertex_request(
 fn normalize_vertex_schema_types(v: &Value) -> Value {
     match v {
         Value::Object(map) => {
+            let nullable = map
+                .get("nullable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let mut out = Map::new();
             for (k, val) in map {
+                if k == "propertyOrdering"
+                    || k == "property_ordering"
+                    || (k == "nullable" && nullable)
+                {
+                    continue;
+                }
                 if k == "type"
                     && let Some(s) = val.as_str()
                 {
-                    out.insert(k.clone(), Value::String(s.to_ascii_lowercase()));
+                    let lower = s.to_ascii_lowercase();
+                    if nullable && lower != "null" {
+                        out.insert(k.clone(), json!([lower, "null"]));
+                    } else {
+                        out.insert(k.clone(), Value::String(lower));
+                    }
                 } else {
                     out.insert(k.clone(), normalize_vertex_schema_types(val));
                 }
+            }
+            if nullable && !out.contains_key("type") && !out.is_empty() {
+                let inner = Value::Object(out);
+                return json!({ "anyOf": [inner, { "type": "null" }] });
             }
             Value::Object(out)
         }
@@ -430,6 +528,18 @@ fn vertex_media_part_to_openai(part: &Map<String, Value>) -> Option<Value> {
                 "file": { "filename": "document.pdf", "file_data": uri }
             }));
         }
+        if mime.starts_with("video/") {
+            return Some(json!({
+                "type": "video_url",
+                "video_url": { "url": uri }
+            }));
+        }
+        if let Some(fmt) = vertex_audio_format_for_mime(&mime) {
+            return Some(json!({
+                "type": "input_audio",
+                "input_audio": { "data": uri, "format": fmt }
+            }));
+        }
         return Some(json!({ "type": "image_url", "image_url": { "url": uri } }));
     }
     None
@@ -437,7 +547,12 @@ fn vertex_media_part_to_openai(part: &Map<String, Value>) -> Option<Value> {
 
 /// Splits Vertex `contents` turns cleanly, including `agy`-style `functionResponse` parts sent
 /// inside `role: "model"` turns or mixed alongside `functionCall` parts (`G-08`).
-fn translate_vertex_content_turn(entry: &Value, out: &mut Vec<Value>) -> Result<(), GatewayFault> {
+fn translate_vertex_content_turn(
+    entry: &Value,
+    pending_calls: &mut Vec<(String, String, bool)>,
+    next_call_seq: &mut usize,
+    out: &mut Vec<Value>,
+) -> Result<(), GatewayFault> {
     let Some(eo) = entry.as_object() else {
         return Err(GatewayFault::bad_request("INVALID_JSON"));
     };
@@ -464,8 +579,19 @@ fn translate_vertex_content_turn(entry: &Value, out: &mut Vec<Value>) -> Result<
             .or_else(|| po.get("function_call"))
             .and_then(Value::as_object)
         {
-            let id = fc.get("id").and_then(Value::as_str).unwrap_or("call_vtx");
             let name = fc.get("name").and_then(Value::as_str).unwrap_or("");
+            let id = if let Some(explicit) = fc
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                explicit.to_string()
+            } else {
+                let generated = format!("call_vtx_{}", *next_call_seq);
+                *next_call_seq = next_call_seq.saturating_add(1);
+                generated
+            };
+            pending_calls.push((id.clone(), name.to_string(), false));
             let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
             let args_s = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
             fn_calls.push(json!({
@@ -480,11 +606,27 @@ fn translate_vertex_content_turn(entry: &Value, out: &mut Vec<Value>) -> Result<
             .or_else(|| po.get("function_response"))
             .and_then(Value::as_object)
         {
-            let id = fr
+            let name = fr.get("name").and_then(Value::as_str).unwrap_or("");
+            let id = match fr
                 .get("id")
-                .or_else(|| fr.get("name"))
                 .and_then(Value::as_str)
-                .unwrap_or("call_vtx");
+                .filter(|s| !s.is_empty())
+            {
+                Some(explicit) => explicit.to_string(),
+                None => {
+                    if let Some(slot) = pending_calls
+                        .iter_mut()
+                        .find(|(_, cname, used)| !*used && cname == name)
+                    {
+                        slot.2 = true;
+                        slot.0.clone()
+                    } else if !name.is_empty() {
+                        name.to_string()
+                    } else {
+                        "call_vtx".to_string()
+                    }
+                }
+            };
             let resp_val = fr.get("response").cloned().unwrap_or_else(|| json!({}));
             let body = serde_json::to_string(&resp_val).unwrap_or_else(|_| "{}".into());
             fn_responses.push(json!({
@@ -596,17 +738,27 @@ pub(crate) fn build_vertex_generate_json(
         .unwrap_or(1)
         .max(1);
     let finish_reason = if turn.incomplete { "OTHER" } else { "STOP" };
+    let mut usage_meta = json!({
+        "promptTokenCount": input_tokens,
+        "candidatesTokenCount": out_toks,
+        "totalTokenCount": input_tokens.saturating_add(out_toks)
+    });
+    if let Some(ref th) = turn.reasoning_content
+        && !th.is_empty()
+        && let Some(u) = usage_meta.as_object_mut()
+    {
+        u.insert(
+            "thoughtsTokenCount".into(),
+            Value::from(u64::try_from(th.len().div_ceil(4)).unwrap_or(u64::MAX)),
+        );
+    }
     json!({
         "candidates": [{
             "index": 0,
             "content": { "role": "model", "parts": parts },
             "finishReason": finish_reason
         }],
-        "usageMetadata": {
-            "promptTokenCount": input_tokens,
-            "candidatesTokenCount": out_toks,
-            "totalTokenCount": input_tokens.saturating_add(out_toks)
-        },
+        "usageMetadata": usage_meta,
         "modelVersion": response_model
     })
 }

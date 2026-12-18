@@ -99,6 +99,10 @@ pub enum ToolChoice {
     None,
     Required,
     Function(String),
+    Allowed {
+        names: Vec<String>,
+        required: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -262,6 +266,9 @@ fn normalize_tool_choice(raw: Option<&Value>, tools: &[Value]) -> Result<ToolCho
             _ => Err(GatewayFault::bad_request("INVALID_TOOL_CHOICE").with_param("tool_choice")),
         },
         Value::Object(o) => {
+            if o.get("type").and_then(Value::as_str) == Some("allowed_tools") {
+                return crate::openai::contract_compat::parse_allowed_tools_choice(o, tools);
+            }
             if o.get("type").and_then(Value::as_str) != Some("function") {
                 return Err(
                     GatewayFault::bad_request("INVALID_TOOL_CHOICE").with_param("tool_choice")

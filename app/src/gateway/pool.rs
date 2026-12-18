@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
+use crate::gateway::account_stats::EphemeralAccountStats;
 use crate::gateway::state::StateStore;
 
 #[derive(Debug, Clone)]
@@ -222,6 +223,7 @@ impl Drop for AccountInFlightGuard {
 pub struct AccountPool {
     pub policy: PoolPolicy,
     in_flight: Arc<Mutex<BTreeMap<String, usize>>>,
+    stats: EphemeralAccountStats,
 }
 
 impl AccountPool {
@@ -230,7 +232,13 @@ impl AccountPool {
         Self {
             policy,
             in_flight: Arc::new(Mutex::new(BTreeMap::new())),
+            stats: EphemeralAccountStats::new(),
         }
+    }
+
+    #[must_use]
+    pub(crate) const fn stats(&self) -> &EphemeralAccountStats {
+        &self.stats
     }
 
     /// This pool narrowed to `bound` account IDs: the routing allowlist becomes its
@@ -251,6 +259,7 @@ impl AccountPool {
                 ..self.policy.clone()
             },
             in_flight: Arc::clone(&self.in_flight),
+            stats: self.stats.clone(),
         }
     }
 
@@ -438,6 +447,16 @@ impl AccountPool {
                 );
                 m.insert("routingEligibilityByModel".into(), Value::Object(by_model));
                 m.insert("inFlight".into(), Value::from(in_flight));
+                m.insert(
+                    "softCooling".into(),
+                    Value::Bool(self.stats.is_any_soft_cooling(&id)),
+                );
+                m.insert(
+                    "ewmaHeadMs".into(),
+                    self.stats
+                        .latest_ewma_head_ms(&id)
+                        .map_or(Value::Null, Value::from),
+                );
                 m.insert("planExcludedModels".into(), Value::Array(plan_excluded));
                 m.entry("modelStates").or_insert_with(|| json!({}));
                 m.entry("quota").or_insert_with(|| {

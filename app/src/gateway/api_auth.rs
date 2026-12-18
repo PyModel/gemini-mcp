@@ -40,6 +40,10 @@ pub(crate) struct UsageCredit {
 }
 
 impl UsageCredit {
+    pub(crate) fn key_id(&self) -> Option<&str> {
+        self.key_id.as_deref()
+    }
+
     /// Adds `tokens` on `model` to the key; scoped tokens and admin turns record nothing.
     pub(crate) fn record(&self, store: &Mutex<StateStore>, model: &str, tokens: TokenTally) {
         let Some(id) = self.key_id.as_deref() else {

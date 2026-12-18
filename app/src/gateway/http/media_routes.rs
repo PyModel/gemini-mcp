@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use crate::gateway::api_auth::ApiGrant;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::http::GatewayApp;
-use crate::gateway::http::helpers::json_response;
+use crate::gateway::http::helpers::{fault_response_headers, json_response, json_response_owned};
 use crate::gateway::image_gen::image_native_model;
 use crate::gateway::music_gen::{
     execute_music_generation, music_native_model, normalize_music_generation_request,
@@ -28,14 +28,9 @@ use crate::gateway::video_gen::{
 use crate::openai::contract::normalize_image_generation_request_with_limits;
 
 fn media_error_response(req_id: &str, err: &GatewayFault) -> Response {
-    let status = err.http_status();
-    let mut hdrs = vec![("X-Request-ID", req_id)];
-    if status == 413 || err.is_generation_committed() {
-        hdrs.push(("X-Should-Retry", "false"));
-    } else if err.code == "SERVER_SHUTDOWN" {
-        hdrs.push(("Retry-After", "2"));
-    }
-    json_response(status, &err.to_error_payload(), &hdrs)
+    let mut hdrs = fault_response_headers(err, None, None);
+    hdrs.push(("X-Request-ID", req_id.to_string()));
+    json_response_owned(err.http_status(), &err.to_error_payload(), &hdrs)
 }
 
 impl GatewayApp {
@@ -54,9 +49,15 @@ impl GatewayApp {
         let req = normalize_image_generation_request_with_limits(&parsed, max_prompt, max_images)?;
         grant.check_model(image_native_model(&req.model))?;
         let pool = grant.pool(&self.pool);
-        let _slot = self.acquire_concurrency_slot().await?;
+        let _slot = self.acquire_concurrency_slot(grant.owner()).await?;
         let started = Instant::now();
         let req_id = format!("req_{}", crate::gateway::state::random_hex(10));
+        let mut abort_guard = self.unary_abort_guard(
+            "/v1/images/generations",
+            &req.model,
+            started,
+            grant.usage_credit().key_id(),
+        );
         let img = match execute_image_generation(
             &self.store,
             &self.accounts,
@@ -68,8 +69,12 @@ impl GatewayApp {
         )
         .await
         {
-            Ok(img) => img,
+            Ok(img) => {
+                abort_guard.recorded = true;
+                img
+            }
             Err(err) => {
+                abort_guard.recorded = true;
                 self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 self.telemetry
@@ -84,6 +89,7 @@ impl GatewayApp {
                             status: err.http_status(),
                             duration_ms: elapsed_ms,
                             error_code: Some(err.code.clone()),
+                            ..Default::default()
                         },
                         err.media_diagnostics().cloned(),
                     );
@@ -101,6 +107,7 @@ impl GatewayApp {
                 status: 200,
                 duration_ms: elapsed_ms,
                 error_code: None,
+                ..Default::default()
             },
             u64::try_from(img.bytes_len).unwrap_or(u64::MAX),
             0,
@@ -141,9 +148,15 @@ impl GatewayApp {
         let req = normalize_music_generation_request(&parsed, max_prompt)?;
         grant.check_model(music_native_model(&req.model))?;
         let pool = grant.pool(&self.pool);
-        let _slot = self.acquire_concurrency_slot().await?;
+        let _slot = self.acquire_concurrency_slot(grant.owner()).await?;
         let started = Instant::now();
         let req_id = format!("req_{}", crate::gateway::state::random_hex(10));
+        let mut abort_guard = self.unary_abort_guard(
+            "/v1/music/generations",
+            &req.model,
+            started,
+            grant.usage_credit().key_id(),
+        );
         let music = match execute_music_generation(
             &self.store,
             &self.accounts,
@@ -155,8 +168,12 @@ impl GatewayApp {
         )
         .await
         {
-            Ok(m) => m,
+            Ok(m) => {
+                abort_guard.recorded = true;
+                m
+            }
             Err(err) => {
+                abort_guard.recorded = true;
                 self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 self.telemetry
@@ -171,6 +188,7 @@ impl GatewayApp {
                             status: err.http_status(),
                             duration_ms: elapsed_ms,
                             error_code: Some(err.code.clone()),
+                            ..Default::default()
                         },
                         err.media_diagnostics().cloned(),
                     );
@@ -188,6 +206,7 @@ impl GatewayApp {
                 status: 200,
                 duration_ms: elapsed_ms,
                 error_code: None,
+                ..Default::default()
             },
             u64::try_from(music.bytes_len).unwrap_or(u64::MAX),
             0,
@@ -242,9 +261,15 @@ impl GatewayApp {
         let req = normalize_video_generation_request(&parsed, max_prompt, max_images)?;
         grant.check_model(VIDEO_NATIVE_MODEL)?;
         let pool = grant.pool(&self.pool);
-        let _slot = self.acquire_concurrency_slot().await?;
+        let _slot = self.acquire_concurrency_slot(grant.owner()).await?;
         let started = Instant::now();
         let req_id = format!("req_{}", crate::gateway::state::random_hex(10));
+        let mut abort_guard = self.unary_abort_guard(
+            "/v1/videos/generations",
+            &req.model,
+            started,
+            grant.usage_credit().key_id(),
+        );
         let vid = match execute_video_generation(
             &self.store,
             &self.accounts,
@@ -257,8 +282,12 @@ impl GatewayApp {
         )
         .await
         {
-            Ok(v) => v,
+            Ok(v) => {
+                abort_guard.recorded = true;
+                v
+            }
             Err(err) => {
+                abort_guard.recorded = true;
                 self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 self.telemetry
@@ -273,6 +302,7 @@ impl GatewayApp {
                             status: err.http_status(),
                             duration_ms: elapsed_ms,
                             error_code: Some(err.code.clone()),
+                            ..Default::default()
                         },
                         err.media_diagnostics().cloned(),
                     );
@@ -290,6 +320,7 @@ impl GatewayApp {
                 status: 200,
                 duration_ms: elapsed_ms,
                 error_code: None,
+                ..Default::default()
             },
             u64::try_from(vid.bytes_len).unwrap_or(u64::MAX),
             0,

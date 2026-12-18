@@ -3,13 +3,25 @@
 //! validation, and usage estimation.
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use serde_json::{Value, json};
+use url::Url;
 
+use crate::gateway::accounts::AccountManager;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
-use crate::gateway::state::random_hex;
+use crate::gateway::generic_replies::GenericReplies;
+use crate::gateway::media_upload::ExtractedMediaItem;
+use crate::gateway::pool::AccountPool;
+use crate::gateway::provider_pool::{
+    CandidateAccount, mark_account_model_verified, record_account_turn_success,
+};
+use crate::gateway::state::{StateStore, random_hex};
+use crate::gateway::telemetry::TelemetryStore;
+use crate::gateway::transport_recovery::flush_account_rotated_token;
 use crate::openai::contract::{NormalizedChatRequest, validate_structured_output_text};
 use crate::openai::response::TurnResult;
 use crate::openai::stop_filter::StopSequenceFilter;
@@ -17,6 +29,7 @@ use crate::openai::text_filter::strip_grounding_span_markers;
 use crate::openai::thinking::ReasoningOutput;
 use crate::openai::tool_nonce::extract_nonce_tool_calls;
 use crate::openai::tool_protocol::extract_tool_calls;
+use crate::wire::oauth::OAuthProfile;
 use crate::wire::robin::NATIVE_ORIGIN;
 
 #[derive(Debug, Clone)]
@@ -225,7 +238,58 @@ pub(crate) fn finalize_turn_result(
             .then(|| json!({ "enabled": true })),
         parallel_tool_calls: normalized.parallel_tool_calls,
         message_item_id: None,
+        reasoning_item_id: None,
     })
+}
+
+/// Validated `ProcessQuery` wire payload and candidate account list shared by unary and streaming turns.
+pub(crate) struct PreparedTurn {
+    pub request_id: String,
+    pub candidates: Vec<CandidateAccount>,
+    pub profile: Option<OAuthProfile>,
+    /// Total turn budget: the family override from `GATEWAY_GENERATE_TIMEOUTS`, else `timeoutMs`.
+    pub timeout: Duration,
+    /// The family override, which streams apply per content progress instead of in total.
+    pub progress_budget: Option<Duration>,
+    pub generic_replies: GenericReplies,
+    pub downgrade_backoff_retries: u64,
+    pub max_accounts: usize,
+    pub wire_bytes: Bytes,
+    pub base_user_text: String,
+    pub current_user_text: String,
+    pub media_items: Vec<ExtractedMediaItem>,
+    pub rpc_url: Url,
+    pub declared_schemas: BTreeMap<String, Value>,
+    pub tool_nonce: Option<String>,
+    pub prompt_chars: usize,
+}
+
+/// Persists account success/rotation and marks the model verified on explicit non-empty completion.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared post-turn account persistence across unary and streaming engines"
+)]
+pub(crate) fn record_completed_turn_account(
+    store_mu: &Mutex<StateStore>,
+    accounts_mu: &Mutex<AccountManager>,
+    telemetry_mu: Option<&Mutex<TelemetryStore>>,
+    pool: &AccountPool,
+    account_id: &str,
+    refresh_token: &str,
+    model_id: &str,
+    partial_fallback: bool,
+    verify_model: bool,
+) {
+    if partial_fallback {
+        flush_account_rotated_token(store_mu, accounts_mu, account_id);
+    } else {
+        pool.stats().record_success(account_id, model_id);
+        record_account_turn_success(store_mu, accounts_mu, account_id, refresh_token);
+    }
+    // A-009 / A-029: only mark model verified when completed explicitly (not purely by idle timeout).
+    if verify_model {
+        mark_account_model_verified(store_mu, accounts_mu, telemetry_mu, account_id, model_id);
+    }
 }
 
 #[cfg(test)]

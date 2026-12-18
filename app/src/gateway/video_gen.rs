@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
+use bytes::Bytes;
 use url::Url;
 
 use crate::gateway::accounts::AccountManager;
@@ -108,7 +109,7 @@ pub async fn execute_video_generation(
             ExtractedMediaItem {
                 filename: format!("image-{}.{ext}", i + 1),
                 mime_type: img.mime_type.clone(),
-                source: MediaSource::InlineBytes(img.bytes.clone()),
+                source: MediaSource::InlineBytes(Bytes::from(img.bytes.clone())),
             }
         })
         .collect();

@@ -194,7 +194,7 @@ impl GatewaySettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct StateData {
     pub version: u32,
     pub admin: Option<AdminPasswordRecord>,
@@ -208,6 +208,19 @@ pub struct StateData {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub model_mappings: Vec<ModelMapping>,
+}
+
+impl fmt::Debug for StateData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StateData")
+            .field("version", &self.version)
+            .field("has_admin", &self.admin.is_some())
+            .field("account_count", &self.accounts.len())
+            .field("key_count", &self.keys.len())
+            .field("has_profile", &self.profile.is_some())
+            .field("model_mapping_count", &self.model_mappings.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for StateData {

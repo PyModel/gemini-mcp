@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod h2_dial;
 pub(crate) mod h2_pool;
 pub mod http1_stream;
 pub mod oauth;

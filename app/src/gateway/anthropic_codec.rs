@@ -7,7 +7,7 @@ use bytes::Bytes;
 use serde_json::{Map, Value, json};
 
 use crate::gateway::error::GatewayFault;
-use crate::gateway::http::json_response;
+use crate::gateway::http::{fault_response_headers, json_response_owned};
 use crate::gateway::security::single_header_str;
 use crate::gateway::state::{TokenTally, random_hex};
 use crate::gateway::streaming_format::{SseSender, compute_unsent_suffix};
@@ -71,21 +71,26 @@ pub(crate) const fn anthropic_error_type(status: u16) -> &'static str {
 /// Formats a `GatewayFault` into the native Anthropic JSON error envelope (`G-07`).
 #[must_use]
 pub fn anthropic_error_response(fault: &GatewayFault, retry_after_secs: Option<u64>) -> Response {
+    anthropic_error_response_with_meta(fault, retry_after_secs, None)
+}
+
+#[must_use]
+pub(crate) fn anthropic_error_response_with_meta(
+    fault: &GatewayFault,
+    retry_after_secs: Option<u64>,
+    turn_meta: Option<(&str, usize, usize)>,
+) -> Response {
     let status = fault.http_status();
     let err_type = anthropic_error_type(status);
     let payload = json!({
         "type": "error",
         "error": {
             "type": err_type,
-            "message": fault.to_string(),
+            "message": fault.public_message_text(),
         }
     });
-    if let Some(secs) = retry_after_secs {
-        let s = secs.to_string();
-        json_response(status, &payload, &[("Retry-After", s.as_str())])
-    } else {
-        json_response(status, &payload, &[])
-    }
+    let hdrs = fault_response_headers(fault, retry_after_secs, turn_meta);
+    json_response_owned(status, &payload, &hdrs)
 }
 
 pub(crate) fn format_anthropic_sse(event: &str, data: &Value) -> String {
@@ -162,10 +167,23 @@ pub(crate) fn translate_anthropic_request(
         _ => return Err(GatewayFault::bad_request("INVALID_STREAM")),
     };
 
-    let (body_level, include_thinking) = parse_anthropic_thinking(obj.get("thinking"))?;
-    let thinking_level =
-        policy.resolve_level(think_suffix, body_level, resolved.default_thinking_level, 2);
-    let include_thinking = include_thinking && policy.reasoning_output() == ReasoningOutput::Return;
+    let (body_level, mut include_thinking) = parse_anthropic_thinking(obj.get("thinking"))?;
+    let output_cfg = obj.get("output_config").and_then(Value::as_object);
+    let effort_level = output_cfg
+        .and_then(|c| c.get("effort").and_then(Value::as_str))
+        .and_then(|e| match e.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(1u8),
+            "medium" | "high" | "xhigh" | "max" => Some(2u8),
+            _ => None,
+        });
+    let effective_body_level = body_level.or(effort_level);
+    let thinking_level = policy.resolve_level(
+        think_suffix,
+        effective_body_level,
+        resolved.default_thinking_level,
+        2,
+    );
+    include_thinking = include_thinking && policy.reasoning_output() == ReasoningOutput::Return;
     let stop_sequences = parse_stop_sequences(obj.get("stop_sequences"))?;
 
     let mut openai_messages: Vec<Value> = Vec::new();
@@ -209,8 +227,12 @@ pub(crate) fn translate_anthropic_request(
             let Some(to) = item.as_object() else {
                 return Err(GatewayFault::bad_request("INVALID_TOOLS"));
             };
-            let Some(name) = to.get("name").and_then(Value::as_str) else {
-                continue;
+            let Some(name) = to
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return Err(GatewayFault::bad_request("INVALID_TOOLS").with_param("tools"));
             };
             let params = to
                 .get("input_schema")
@@ -250,6 +272,20 @@ pub(crate) fn translate_anthropic_request(
             Value::Array(stop_sequences.into_iter().map(Value::String).collect()),
         );
     }
+    if let Some(fmt) = output_cfg
+        .and_then(|c| c.get("format"))
+        .and_then(Value::as_object)
+        && fmt.get("type").and_then(Value::as_str) == Some("json_schema")
+        && let Some(schema) = fmt.get("schema")
+    {
+        chat_map.insert(
+            "response_format".into(),
+            json!({
+                "type": "json_schema",
+                "json_schema": { "name": "response", "schema": schema }
+            }),
+        );
+    }
     let chat_body = Value::Object(chat_map);
     let normalized = normalize_chat_request_with_policy(&chat_body, policy)?;
 
@@ -282,15 +318,16 @@ fn parse_anthropic_thinking(raw: Option<&Value>) -> Result<(Option<u8>, bool), G
     let Some(obj) = val.as_object() else {
         return Err(GatewayFault::bad_request("INVALID_THINKING_LEVEL"));
     };
+    let display_omitted = obj.get("display").and_then(Value::as_str) == Some("omitted");
     match obj.get("type").and_then(Value::as_str) {
         Some("disabled") => Ok((Some(0), false)),
-        Some("adaptive") => Ok((Some(2), true)),
+        Some("adaptive") => Ok((Some(2), !display_omitted)),
         Some("enabled") => {
             let level = match obj.get("budget_tokens").and_then(Value::as_u64) {
                 Some(b) if b < 4096 => 1,
                 _ => 2,
             };
-            Ok((Some(level), true))
+            Ok((Some(level), !display_omitted))
         }
         _ => Err(GatewayFault::bad_request("INVALID_THINKING_LEVEL")),
     }
@@ -349,6 +386,48 @@ fn flatten_anthropic_text_or_blocks(val: &Value) -> Result<String, GatewayFault>
     }
 }
 
+fn translate_anthropic_document(bo: &Map<String, Value>) -> Option<Value> {
+    let src = bo.get("source").and_then(Value::as_object)?;
+    match src.get("type").and_then(Value::as_str)? {
+        "base64" => {
+            let mt = src.get("media_type").and_then(Value::as_str)?;
+            let data = src.get("data").and_then(Value::as_str)?;
+            let fname = bo
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("document.pdf");
+            Some(json!({
+                "type": "file",
+                "file": { "filename": fname, "file_data": format!("data:{mt};base64,{data}") }
+            }))
+        }
+        "url" => {
+            let url = src.get("url").and_then(Value::as_str)?;
+            let fname = bo
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("document.pdf");
+            Some(json!({
+                "type": "file",
+                "file": { "filename": fname, "file_data": url }
+            }))
+        }
+        "text" => {
+            let data = src.get("data").and_then(Value::as_str)?;
+            let text = match bo
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|t| !t.trim().is_empty())
+            {
+                Some(title) => format!("[{title}]\n{data}"),
+                None => data.to_string(),
+            };
+            Some(json!({ "type": "text", "text": text }))
+        }
+        _ => None,
+    }
+}
+
 fn translate_anthropic_message(
     role: &str,
     content: &Value,
@@ -403,24 +482,8 @@ fn translate_anthropic_message(
                 }
             }
             "document" => {
-                if let Some(src) = bo.get("source").and_then(Value::as_object)
-                    && src.get("type").and_then(Value::as_str) == Some("base64")
-                    && let (Some(mt), Some(data)) = (
-                        src.get("media_type").and_then(Value::as_str),
-                        src.get("data").and_then(Value::as_str),
-                    )
-                {
-                    let fname = bo
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or("document.pdf");
-                    content_parts.push(json!({
-                        "type": "file",
-                        "file": {
-                            "filename": fname,
-                            "file_data": format!("data:{mt};base64,{data}")
-                        }
-                    }));
+                if let Some(part) = translate_anthropic_document(bo) {
+                    content_parts.push(part);
                 }
             }
             "tool_use" if role == "assistant" => {
@@ -443,22 +506,47 @@ fn translate_anthropic_message(
                     .and_then(Value::as_str)
                     .unwrap_or("toolu_unknown");
                 let is_err = bo.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                // Preserve any nested image blocks inside Anthropic `tool_result.content` arrays (`G-09`).
+                // Preserve nested image/document blocks inside Anthropic `tool_result.content` arrays (`G-09`).
                 if let Some(arr) = bo.get("content").and_then(Value::as_array) {
                     for sub in arr {
-                        if let Some(so) = sub.as_object()
-                            && so.get("type").and_then(Value::as_str) == Some("image")
-                            && let Some(src) = so.get("source").and_then(Value::as_object)
-                            && src.get("type").and_then(Value::as_str) == Some("base64")
-                            && let (Some(mt), Some(data)) = (
-                                src.get("media_type").and_then(Value::as_str),
-                                src.get("data").and_then(Value::as_str),
-                            )
-                        {
-                            content_parts.push(json!({
-                                "type": "image_url",
-                                "image_url": { "url": format!("data:{mt};base64,{data}") }
-                            }));
+                        let Some(so) = sub.as_object() else {
+                            continue;
+                        };
+                        match so.get("type").and_then(Value::as_str) {
+                            Some("image") => {
+                                if let Some(src) = so.get("source").and_then(Value::as_object) {
+                                    match src.get("type").and_then(Value::as_str) {
+                                        Some("base64") => {
+                                            if let (Some(mt), Some(data)) = (
+                                                src.get("media_type").and_then(Value::as_str),
+                                                src.get("data").and_then(Value::as_str),
+                                            ) {
+                                                content_parts.push(json!({
+                                                    "type": "image_url",
+                                                    "image_url": { "url": format!("data:{mt};base64,{data}") }
+                                                }));
+                                            }
+                                        }
+                                        Some("url") => {
+                                            if let Some(url) =
+                                                src.get("url").and_then(Value::as_str)
+                                            {
+                                                content_parts.push(json!({
+                                                    "type": "image_url",
+                                                    "image_url": { "url": url }
+                                                }));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            Some("document") => {
+                                if let Some(part) = translate_anthropic_document(so) {
+                                    content_parts.push(part);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }

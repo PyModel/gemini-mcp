@@ -8,14 +8,12 @@ use std::time::Instant;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
-use bytes::Bytes;
 use serde_json::json;
-use tokio::sync::mpsc;
 
 pub use crate::gateway::anthropic_codec::anthropic_error_response;
 use crate::gateway::anthropic_codec::{
-    CompiledAnthropicRequest, PoolTierCaps, build_anthropic_message_json,
-    extract_anthropic_api_key, translate_anthropic_request,
+    CompiledAnthropicRequest, PoolTierCaps, anthropic_error_response_with_meta,
+    build_anthropic_message_json, extract_anthropic_api_key, translate_anthropic_request,
 };
 use crate::gateway::api_auth::UsageCredit;
 use crate::gateway::error::GatewayFault;
@@ -33,7 +31,7 @@ use crate::gateway::streaming_engine::{
     StreamEngineContext, StreamProtocol, spawn_streaming_engine,
 };
 use crate::gateway::streaming_format::{
-    ChannelByteStream, SseSender, resolve_sse_keepalive_interval, resolve_sse_send_timeout,
+    SseSender, resolve_sse_keepalive_interval, resolve_sse_send_timeout,
 };
 use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample, now_iso};
 
@@ -82,7 +80,15 @@ impl GatewayApp {
         if self.shield.check_ban_secs(peer_ip).is_some() {
             return Err(GatewayFault::new("IP_TEMPORARILY_BANNED", 429));
         }
-        let api_key = extract_anthropic_api_key(headers)?;
+        let api_key = match extract_anthropic_api_key(headers) {
+            Ok(k) => k,
+            Err(fault) => {
+                if headers.contains_key("authorization") {
+                    self.shield.record_auth_failure(peer_ip, path, &fault.code);
+                }
+                return Err(fault);
+            }
+        };
         let grant = self.authenticate_raw_credential(&api_key, peer_ip, path)?;
         let credit = grant.usage_credit();
         let pool = grant.pool(&self.pool);
@@ -117,7 +123,7 @@ impl GatewayApp {
             return Err(GatewayFault::new("TOKEN_SCOPE_INSUFFICIENT", 403));
         }
 
-        let slot = self.acquire_concurrency_slot().await?;
+        let slot = self.acquire_concurrency_slot(grant.owner()).await?;
         let started = Instant::now();
         let msg_id = format!("msg_{}", random_hex(12));
 
@@ -126,6 +132,12 @@ impl GatewayApp {
                 Arc::clone(&self.telemetry),
                 compiled.normalized.model.id,
                 None,
+            );
+            let mut abort_guard = self.unary_abort_guard(
+                "/v1/messages",
+                compiled.normalized.model.id,
+                started,
+                credit.key_id(),
             );
             match execute_chat_turn(
                 &self.store,
@@ -141,7 +153,13 @@ impl GatewayApp {
             .await
             {
                 Ok(out) => {
+                    abort_guard.recorded = true;
                     drop(slot);
+                    let tokens = compiled.tokens(&out.turn);
+                    let est_cost = self.store.lock().ok().and_then(|s| {
+                        s.runtime_token_prices
+                            .estimate_one(compiled.normalized.model.id, tokens)
+                    });
                     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     if let Ok(mut telem) = self.telemetry.lock() {
                         for (from_id, to_id, reason) in &out.failover_events {
@@ -157,12 +175,17 @@ impl GatewayApp {
                                 status: 200,
                                 duration_ms: ms,
                                 error_code: None,
+                                stream: Some(false),
+                                input_tokens: Some(tokens.input),
+                                output_tokens: Some(tokens.output),
+                                estimated_cost_usd: est_cost,
+                                key_id: credit.key_id().map(Box::from),
+                                ..Default::default()
                             },
                             out.turn.output_bytes(),
                             u64::try_from(out.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
                         );
                     }
-                    let tokens = compiled.tokens(&out.turn);
                     credit.record(&self.store, compiled.normalized.model.id, tokens);
                     let payload = build_anthropic_message_json(
                         &msg_id,
@@ -184,6 +207,7 @@ impl GatewayApp {
                     return Ok(json_response(200, &payload, &hdrs));
                 }
                 Err(e) => {
+                    abort_guard.recorded = true;
                     drop(slot);
                     self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -193,7 +217,7 @@ impl GatewayApp {
                         }
                         telem.record_request_with_metrics(
                             RequestSample {
-                                id: e.request_id,
+                                id: e.request_id.clone(),
                                 at: now_iso(),
                                 path: "/v1/messages".into(),
                                 model: compiled.normalized.model.id.into(),
@@ -201,12 +225,17 @@ impl GatewayApp {
                                 status: e.fault.http_status(),
                                 duration_ms: ms,
                                 error_code: Some(e.fault.code.clone()),
+                                ..Default::default()
                             },
                             0,
                             u64::try_from(e.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
                         );
                     }
-                    return Err(e.fault);
+                    return Ok(anthropic_error_response_with_meta(
+                        &e.fault,
+                        None,
+                        Some((e.request_id.as_str(), e.failovers, e.attempts)),
+                    ));
                 }
             }
         }
@@ -239,7 +268,7 @@ impl GatewayApp {
                 if let Ok(mut telem) = self.telemetry.lock() {
                     telem.record_request_with_metrics(
                         RequestSample {
-                            id: e.request_id,
+                            id: e.request_id.clone(),
                             at: now_iso(),
                             path: "/v1/messages".into(),
                             model: compiled.normalized.model.id.into(),
@@ -247,12 +276,17 @@ impl GatewayApp {
                             status: e.fault.http_status(),
                             duration_ms: ms,
                             error_code: Some(e.fault.code.clone()),
+                            ..Default::default()
                         },
                         0,
                         u64::try_from(e.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
                     );
                 }
-                return Err(e.fault);
+                return Ok(anthropic_error_response_with_meta(
+                    &e.fault,
+                    None,
+                    Some((e.request_id.as_str(), e.failovers, e.attempts)),
+                ));
             }
         };
         let eff_progress = prep.progress_budget.unwrap_or(prep.timeout);
@@ -278,6 +312,7 @@ impl GatewayApp {
             wire_bytes: prep.wire_bytes.clone(),
             base_user_text: &prep.base_user_text,
             media_items: &prep.media_items,
+            model_id: compiled.normalized.model.id,
             mode_category: compiled.normalized.model.mode_category,
             thinking_level: compiled.normalized.thinking_level,
             temporary_chat: true,
@@ -298,7 +333,7 @@ impl GatewayApp {
                     }
                     telem.record_request_with_metrics(
                         RequestSample {
-                            id: prep.request_id,
+                            id: prep.request_id.clone(),
                             at: now_iso(),
                             path: "/v1/messages".into(),
                             model: compiled.normalized.model.id.into(),
@@ -306,12 +341,21 @@ impl GatewayApp {
                             status: fail.fault.http_status(),
                             duration_ms: ms,
                             error_code: Some(fail.fault.code.clone()),
+                            ..Default::default()
                         },
                         0,
                         u64::try_from(fail.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
                     );
                 }
-                return Err(fail.fault);
+                return Ok(anthropic_error_response_with_meta(
+                    &fail.fault,
+                    None,
+                    Some((
+                        prep.request_id.as_str(),
+                        fail.failover_events.len(),
+                        fail.attempts,
+                    )),
+                ));
             }
         };
 
@@ -323,7 +367,7 @@ impl GatewayApp {
             }
         }
 
-        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+        let (sse, stream) = SseSender::channel(32, sse_send_timeout);
         let response = Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", "text/event-stream; charset=utf-8")
@@ -339,7 +383,7 @@ impl GatewayApp {
                 opened.failover_events.len().to_string(),
             )
             .header("X-Gemini-Provider-Attempts", opened.attempts.to_string())
-            .body(Body::from_stream(ChannelByteStream(rx)))
+            .body(Body::from_stream(stream))
             .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
 
         spawn_streaming_engine(
@@ -363,7 +407,7 @@ impl GatewayApp {
                 credit,
                 post_text_idle,
                 keepalive_interval: resolve_sse_keepalive_interval(&self.env),
-                sse: SseSender::new(tx, sse_send_timeout),
+                sse,
                 active_guard,
                 normalized: compiled.normalized,
                 declared_schemas: prep.declared_schemas,

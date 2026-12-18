@@ -65,6 +65,14 @@ pub fn build_tool_instruction_with_nonce(
         ToolChoice::Function(forced) => {
             format!("MANDATORY: You MUST invoke ONLY tool \"{forced}\" using {open_tag}...{close_tag}.")
         }
+        ToolChoice::Allowed { names, required } => {
+            let joined = names.join(", ");
+            if *required {
+                format!("MANDATORY: You MUST invoke at least one tool from ONLY [{joined}] using {open_tag}...{close_tag}.")
+            } else {
+                format!("If you invoke a tool, you may ONLY choose from [{joined}] using {open_tag}...{close_tag}.")
+            }
+        }
         ToolChoice::Auto => {
             "Request tools only when needed. If no tool is needed, answer directly without emitting those tags.".to_string()
         }
@@ -190,7 +198,7 @@ pub fn detect_tool_drift_reason(check: &ToolDriftCheck<'_>) -> Option<ToolDriftR
     }
     if matches!(
         check.tool_choice,
-        ToolChoice::Required | ToolChoice::Function(_)
+        ToolChoice::Required | ToolChoice::Function(_) | ToolChoice::Allowed { required: true, .. }
     ) {
         return Some(ToolDriftReason::ToolChoiceMissed);
     }
@@ -339,17 +347,7 @@ pub fn extract_nonce_tool_calls(
         return Err(GatewayFault::new("TOOL_CHOICE_VIOLATION", 502)
             .with_tool_protocol_reason("parallel_disabled"));
     }
-    let violates_choice = match tool_choice {
-        ToolChoice::Required => calls.is_empty(),
-        ToolChoice::Function(want) => {
-            calls.is_empty()
-                || calls.iter().any(|c| {
-                    c.pointer("/function/name").and_then(Value::as_str) != Some(want.as_str())
-                })
-        }
-        _ => false,
-    };
-    if violates_choice {
+    if crate::openai::contract_compat::tool_choice_violated(tool_choice, &calls, false) {
         return Err(GatewayFault::new("TOOL_CHOICE_VIOLATION", 502)
             .with_tool_protocol_reason("tool_choice_violation"));
     }

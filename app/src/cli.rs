@@ -19,6 +19,7 @@ use crate::gateway::environment::{EnvSnapshot, load_local_environment, parse_boo
 use crate::gateway::error::GatewayFault;
 use crate::gateway::mcp::{
     DEFAULT_MCP_PROTOCOL_VERSION, McpRequest, SUPPORTED_MCP_PROTOCOL_VERSIONS, json_rpc_error,
+    rpc_id_key,
 };
 use crate::gateway::state::{OpenMode, StateStore};
 use crate::wire::http1_stream::{SseEventDecoder, send_http1_stream};
@@ -46,6 +47,8 @@ const HELP_TEXT: &str = r"Gemini-mcp · Native Direct Gateway
   gemini-gateway launch <claude|codex|opencode|pi> [--model M] [-- args...]  Zero-mutation client launcher
   gemini-gateway health         Process liveness probe (local /health; safe for Docker HEALTHCHECK)
   gemini-gateway status         Readiness check (/ready; never invokes a model)
+  gemini-gateway check [--online] [--json]  Validate config, state, and optional account probes
+  gemini-gateway models [--json]  List native models, aliases, and configured token prices
   gemini-gateway mcp            Stdio MCP bridge to the local gateway's POST /mcp endpoint
   gemini-gateway create-key LABEL  Print a new API key ONCE (server stopped)
   gemini-gateway setup-clients [--pi] [--opencode] [--codex] [--claude] [--cursor] [--relay] [--ocr] [--all] [--remove] [--use-env-ref] [--url ORIGIN] [--key KEY]  Auto-configure or clean up clients
@@ -108,6 +111,8 @@ pub async fn run_cli(args: &[String]) -> Result<CliOutcome, GatewayFault> {
             crate::cli_daemon::run_daemon_start(&opts, &env, &dir).await
         }
         "env" => crate::cli_daemon::run_env_cmd(rest, &env, &resolve_dir()),
+        "check" => crate::cli_check::run_check_cmd(rest, &env, &resolve_dir()).await,
+        "models" => crate::cli_check::run_models_cmd(rest, &env, &resolve_dir()),
         "launch" => crate::cli_launch::run_launch_cmd(rest, &env, &resolve_dir()),
         "chat" => crate::cli_chat::run_chat_cmd(rest, &env, &resolve_dir()).await,
         "image" => crate::cli_media::run_image_cmd(rest, &env, &resolve_dir()).await,
@@ -329,9 +334,11 @@ async fn run_status_cmd(env: &EnvSnapshot) -> Result<CliOutcome, GatewayFault> {
     }
 }
 
+type ActiveBridgeMap = Arc<Mutex<BTreeMap<String, (u64, bool, tokio::task::AbortHandle)>>>;
+
 /// Removes a request's in-flight entry on every task exit, unless a newer request reused its ID.
 struct ActiveIdCleanup {
-    map: Arc<Mutex<BTreeMap<String, (u64, tokio::task::AbortHandle)>>>,
+    map: ActiveBridgeMap,
     key: Option<String>,
     gen_id: u64,
 }
@@ -340,7 +347,7 @@ impl Drop for ActiveIdCleanup {
     fn drop(&mut self) {
         if let Some(ref k) = self.key
             && let Ok(mut guard) = self.map.lock()
-            && guard.get(k).is_some_and(|(g, _)| *g == self.gen_id)
+            && guard.get(k).is_some_and(|(g, _, _)| *g == self.gen_id)
         {
             guard.remove(k);
         }
@@ -398,12 +405,19 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
-fn rpc_id_key(val: &Value) -> Option<String> {
-    match val {
-        Value::String(s) => Some(format!("string:{s}")),
-        Value::Number(n) => Some(format!("number:{n}")),
-        _ => None,
+fn store_session_id(
+    slot: &Arc<Mutex<Option<String>>>,
+    headers: &HeaderMap,
+) -> Result<(), GatewayFault> {
+    if let Some(sid) = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        *slot.lock()? = Some(sid.to_string());
     }
+    Ok(())
 }
 
 async fn write_stdout_json(
@@ -520,12 +534,12 @@ async fn run_mcp_stdio_bridge(env: &EnvSnapshot) -> Result<CliOutcome, GatewayFa
     let mut reader = BufReader::new(tokio::io::stdin());
     let stdout = Arc::new(tokio::sync::Mutex::new(()));
     let sem = Arc::new(Semaphore::new(MAX_BRIDGE_CONCURRENT));
-    // Track (generation, AbortHandle) so an aborted task cannot evict a reused ID (`A-019`).
-    let active_by_id: Arc<Mutex<BTreeMap<String, (u64, tokio::task::AbortHandle)>>> =
-        Arc::new(Mutex::new(BTreeMap::new()));
+    // Track (generation, is_initialize, AbortHandle) so an aborted task cannot evict a reused ID (`A-019`).
+    let active_by_id: ActiveBridgeMap = Arc::new(Mutex::new(BTreeMap::new()));
     let mut next_gen = 0u64;
     let negotiated_protocol: Arc<Mutex<String>> =
         Arc::new(Mutex::new(DEFAULT_MCP_PROTOCOL_VERSION.into()));
+    let mcp_session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let mut handles = tokio::task::JoinSet::new();
 
     loop {
@@ -572,13 +586,55 @@ async fn run_mcp_stdio_bridge(env: &EnvSnapshot) -> Result<CliOutcome, GatewayFa
         let req_id = request.id.cloned().unwrap_or(Value::Null);
 
         if !has_id && request.method == "notifications/cancelled" {
+            let mut should_forward = false;
             if let Some(target_key) = request
                 .params
                 .and_then(|p| p.get("requestId"))
                 .and_then(rpc_id_key)
-                && let Some((_, abort_handle)) = active_by_id.lock()?.remove(&target_key)
             {
-                abort_handle.abort();
+                let mut guard = active_by_id.lock()?;
+                if guard
+                    .get(&target_key)
+                    .is_some_and(|(_, is_init, _)| *is_init)
+                {
+                    continue;
+                }
+                if let Some((_, _, abort_handle)) = guard.remove(&target_key) {
+                    abort_handle.abort();
+                    should_forward = true;
+                }
+            }
+            let sid_opt = mcp_session_id.lock()?.clone();
+            if should_forward && let Some(sid) = sid_opt {
+                let url_c = mcp_url.clone();
+                let key_c = api_key.clone();
+                let env_c = env.clone();
+                let body_c = serde_json::to_vec(&parsed).unwrap_or_default();
+                tokio::spawn(async move {
+                    let mut h = HeaderMap::new();
+                    h.insert(
+                        http::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    if let Ok(v) = HeaderValue::from_str(&sid) {
+                        h.insert(http::header::HeaderName::from_static("mcp-session-id"), v);
+                    }
+                    if let Some(key) = key_c
+                        && let Ok(v) = HeaderValue::from_str(&format!("Bearer {key}"))
+                    {
+                        h.insert(http::header::AUTHORIZATION, v);
+                    }
+                    let _ = send_http1_request(
+                        &url_c,
+                        Method::POST,
+                        h,
+                        Bytes::from(body_c),
+                        Duration::from_secs(2),
+                        MAX_ADMIN_RESPONSE_BYTES,
+                        &env_c,
+                    )
+                    .await;
+                });
             }
             continue;
         }
@@ -616,6 +672,7 @@ async fn run_mcp_stdio_bridge(env: &EnvSnapshot) -> Result<CliOutcome, GatewayFa
         let stdout_clone = Arc::clone(&stdout);
         let active_clone = Arc::clone(&active_by_id);
         let proto_clone = Arc::clone(&negotiated_protocol);
+        let session_clone = Arc::clone(&mcp_session_id);
         let id_key_for_task = id_key.clone();
         // Register before the task can finish and remove its own ID.
         let mut active_guard = active_by_id.lock()?;
@@ -644,6 +701,11 @@ async fn run_mcp_stdio_bridge(env: &EnvSnapshot) -> Result<CliOutcome, GatewayFa
                     HeaderValue::from_str(&proto_ver)
                         .map_err(|_| GatewayFault::new("INVALID_RESPONSE", 502))?,
                 );
+                if let Some(sid) = session_clone.lock()?.clone()
+                    && let Ok(val) = HeaderValue::from_str(&sid)
+                {
+                    headers.insert(http::header::HeaderName::from_static("mcp-session-id"), val);
+                }
             }
             if let Some(key) = key_clone {
                 let val = HeaderValue::from_str(&format!("Bearer {key}"))
@@ -670,6 +732,9 @@ async fn run_mcp_stdio_bridge(env: &EnvSnapshot) -> Result<CliOutcome, GatewayFa
                         return Ok(());
                     }
                     if resp.status.is_success() && resp.is_event_stream() {
+                        if is_initialize {
+                            store_session_id(&session_clone, &resp.headers)?;
+                        }
                         let mut decoder = SseEventDecoder::new(MAX_MCP_RESPONSE_BYTES);
                         let mut delivered = false;
                         let mut stream_err: Option<GatewayFault> = None;
@@ -737,6 +802,7 @@ async fn run_mcp_stdio_bridge(env: &EnvSnapshot) -> Result<CliOutcome, GatewayFa
                         }
                     } else {
                         let status = resp.status;
+                        let resp_headers = resp.headers.clone();
                         let body_budget =
                             unary_deadline.saturating_duration_since(std::time::Instant::now());
                         let body_res = if body_budget.is_zero() {
@@ -756,6 +822,11 @@ async fn run_mcp_stdio_bridge(env: &EnvSnapshot) -> Result<CliOutcome, GatewayFa
                         };
                         let parsed_reply: Option<Value> = serde_json::from_slice(&body).ok();
                         if !status.is_success() {
+                            let rpc_code = parsed_reply
+                                .as_ref()
+                                .and_then(|v| v.pointer("/error/code"))
+                                .and_then(Value::as_i64)
+                                .unwrap_or(-32000);
                             let code = parsed_reply
                                 .as_ref()
                                 .and_then(|v| v.pointer("/error/code"))
@@ -779,20 +850,22 @@ async fn run_mcp_stdio_bridge(env: &EnvSnapshot) -> Result<CliOutcome, GatewayFa
                             } else {
                                 format!("{code}: {msg}")
                             };
-                            let err = json_rpc_error(req_id, -32000, text);
+                            let err = json_rpc_error(req_id, rpc_code, text);
                             write_stdout_json(&stdout_clone, &err).await?;
                         } else if status != http::StatusCode::ACCEPTED
                             && let Some(reply) = parsed_reply
                             && valid_mcp_reply(&reply, &req_id, is_initialize)
                         {
                             // Retain negotiated MCP protocolVersion for subsequent requests (`A-043`).
-                            if is_initialize
-                                && let Some(ver) = reply
+                            if is_initialize {
+                                store_session_id(&session_clone, &resp_headers)?;
+                                if let Some(ver) = reply
                                     .pointer("/result/protocolVersion")
                                     .and_then(Value::as_str)
                                     .filter(|s| !s.is_empty())
-                            {
-                                *proto_clone.lock()? = ver.to_string();
+                                {
+                                    *proto_clone.lock()? = ver.to_string();
+                                }
                             }
                             write_stdout_json(&stdout_clone, &reply).await?;
                         } else {
@@ -816,12 +889,34 @@ async fn run_mcp_stdio_bridge(env: &EnvSnapshot) -> Result<CliOutcome, GatewayFa
             Ok(())
         });
         if let Some(k) = id_key {
-            active_guard.insert(k, (gen_id, abort_handle));
+            active_guard.insert(k, (gen_id, is_initialize, abort_handle));
         }
     }
 
     while let Some(done) = handles.join_next().await {
         check_bridge_task(done)?;
+    }
+    let final_sid = mcp_session_id.lock()?.clone();
+    if let Some(sid) = final_sid {
+        let mut h = HeaderMap::new();
+        if let Ok(v) = HeaderValue::from_str(&sid) {
+            h.insert(http::header::HeaderName::from_static("mcp-session-id"), v);
+        }
+        if let Some(key) = api_key
+            && let Ok(v) = HeaderValue::from_str(&format!("Bearer {key}"))
+        {
+            h.insert(http::header::AUTHORIZATION, v);
+        }
+        let _ = send_http1_request(
+            &mcp_url,
+            Method::DELETE,
+            h,
+            Bytes::new(),
+            Duration::from_secs(2),
+            MAX_ADMIN_RESPONSE_BYTES,
+            env,
+        )
+        .await;
     }
     Ok(CliOutcome::ExitOk)
 }

@@ -6,7 +6,7 @@
 use serde_json::{Map, Value};
 
 use crate::gateway::error::GatewayFault;
-use crate::openai::contract::NormalizedChatRequest;
+use crate::openai::contract::{NormalizedChatRequest, ToolChoice};
 
 /// Tracks accepted-but-not-enforced generation controls so HTTP responses can disclose them
 /// via `X-Gemini-Token-Limit` and `X-Gemini-Ignored-Parameters`.
@@ -241,4 +241,85 @@ pub(crate) fn build_disclosure_headers(
         out.push(("X-Gemini-Incomplete", "true".to_string()));
     }
     out
+}
+
+/// Parses Chat `{"type":"allowed_tools","allowed_tools":{"mode":"auto"|"required","tools":[...]}}`
+/// and Responses `{"type":"allowed_tools","mode":"auto"|"required","tools":[...]}` tool choices.
+pub(crate) fn parse_allowed_tools_choice(
+    obj: &Map<String, Value>,
+    tools: &[Value],
+) -> Result<ToolChoice, GatewayFault> {
+    let invalid = || GatewayFault::bad_request("INVALID_TOOL_CHOICE").with_param("tool_choice");
+    let inner = obj
+        .get("allowed_tools")
+        .and_then(Value::as_object)
+        .unwrap_or(obj);
+    let required = match inner.get("mode").and_then(Value::as_str).unwrap_or("auto") {
+        "auto" => false,
+        "required" => true,
+        _ => return Err(invalid()),
+    };
+    let Some(arr) = inner.get("tools").and_then(Value::as_array) else {
+        return Err(invalid());
+    };
+    if arr.is_empty() {
+        return Err(invalid());
+    }
+    let has_tool = |name: &str| {
+        tools.iter().any(|t| {
+            t.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                == Some(name)
+        })
+    };
+    let mut names = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(io) = item.as_object() else {
+            return Err(invalid());
+        };
+        let name = io
+            .get("function")
+            .and_then(Value::as_object)
+            .and_then(|f| f.get("name"))
+            .or_else(|| io.get("name"))
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .ok_or_else(invalid)?;
+        if !has_tool(name) {
+            return Err(invalid());
+        }
+        if !names.iter().any(|n: &String| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    Ok(ToolChoice::Allowed { names, required })
+}
+
+/// Checks whether extracted `calls` violate `tool_choice`.
+#[must_use]
+pub(crate) fn tool_choice_violated(
+    tool_choice: &ToolChoice,
+    calls: &[Value],
+    check_none: bool,
+) -> bool {
+    fn call_name(c: &Value) -> Option<&str> {
+        c.get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+    }
+    match tool_choice {
+        ToolChoice::None => check_none && !calls.is_empty(),
+        ToolChoice::Required => calls.is_empty(),
+        ToolChoice::Function(want) => {
+            calls.is_empty() || calls.iter().any(|c| call_name(c) != Some(want.as_str()))
+        }
+        ToolChoice::Allowed { names, required } => {
+            (*required && calls.is_empty())
+                || calls
+                    .iter()
+                    .any(|c| call_name(c).is_none_or(|n| !names.iter().any(|a| a == n)))
+        }
+        ToolChoice::Auto => false,
+    }
 }

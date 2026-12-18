@@ -12,7 +12,7 @@ use url::Url;
 
 use crate::gateway::accounts::AccountManager;
 use crate::gateway::anthropic_codec::{
-    ActiveBlock, ActiveBlockKind, anthropic_error_type, emit_anthropic_text,
+    ActiveBlock, ActiveBlockKind, anthropic_error_type, close_anthropic_block, emit_anthropic_text,
     emit_anthropic_thinking, finish_anthropic_stream, format_anthropic_sse,
 };
 use crate::gateway::api_auth::UsageCredit;
@@ -30,7 +30,9 @@ use crate::gateway::streaming_format::{
 use crate::gateway::telemetry::TelemetryStore;
 use crate::gateway::vertex_codec::vertex_error_json;
 use crate::openai::contract::NormalizedChatRequest;
-use crate::openai::response::{TurnResult, format_responses_event, format_responses_terminal_sse};
+use crate::openai::response::{
+    TurnResult, format_responses_event, format_responses_terminal_sse_at,
+};
 use crate::wire::oauth::OAuthProfile;
 
 pub(crate) const SSE_KEEPALIVE_FRAME: &[u8] = b": keepalive\n\n";
@@ -96,7 +98,9 @@ pub(crate) enum StreamProtocol {
         include_reasoning: bool,
         reasoning_item_id: String,
         reasoning_buf: String,
+        reasoning_opened: bool,
         reasoning_closed: bool,
+        next_output_index: usize,
         resp_seq: u64,
         resp_msg_opened: bool,
     },
@@ -271,12 +275,45 @@ impl StreamProtocol {
                 include_reasoning,
                 reasoning_item_id,
                 reasoning_buf,
+                reasoning_opened,
                 reasoning_closed,
                 resp_seq,
                 ..
             } => {
                 if !*include_reasoning || *reasoning_closed {
                     return true;
+                }
+                if !*reasoning_opened {
+                    *reasoning_opened = true;
+                    let mut item_added = Map::new();
+                    item_added.insert("output_index".into(), Value::from(0));
+                    item_added.insert(
+                        "item".into(),
+                        json!({
+                            "id": reasoning_item_id,
+                            "type": "reasoning",
+                            "status": "in_progress",
+                            "summary": []
+                        }),
+                    );
+                    let ev =
+                        format_responses_event("response.output_item.added", resp_seq, item_added);
+                    if !sse.send(Bytes::from(ev)).await {
+                        return false;
+                    }
+                    let mut part_added = Map::new();
+                    part_added.insert("item_id".into(), Value::String(reasoning_item_id.clone()));
+                    part_added.insert("output_index".into(), Value::from(0));
+                    part_added.insert("summary_index".into(), Value::from(0));
+                    part_added.insert("part".into(), json!({ "type": "summary_text", "text": "" }));
+                    let pev = format_responses_event(
+                        "response.reasoning_summary_part.added",
+                        resp_seq,
+                        part_added,
+                    );
+                    if !sse.send(Bytes::from(pev)).await {
+                        return false;
+                    }
                 }
                 reasoning_buf.push_str(delta);
                 let mut ev_map = Map::new();
@@ -346,6 +383,7 @@ impl StreamProtocol {
                     *include_usage,
                     &mut dummy_seq,
                     &mut dummy_opened,
+                    0,
                     delta,
                 )
                 .await
@@ -356,26 +394,26 @@ impl StreamProtocol {
                 model_id,
                 reasoning_item_id,
                 reasoning_buf,
+                reasoning_opened,
                 reasoning_closed,
+                next_output_index,
                 resp_seq,
                 resp_msg_opened,
                 ..
             } => {
-                if !reasoning_buf.is_empty() && !*reasoning_closed {
-                    *reasoning_closed = true;
-                    let mut done = Map::new();
-                    done.insert("item_id".into(), Value::String(reasoning_item_id.clone()));
-                    done.insert("output_index".into(), Value::from(0));
-                    done.insert("summary_index".into(), Value::from(0));
-                    done.insert("text".into(), Value::String(reasoning_buf.clone()));
-                    let evt = format_responses_event(
-                        "response.reasoning_summary_text.done",
+                if *reasoning_opened
+                    && !*reasoning_closed
+                    && !close_responses_reasoning(
+                        sse,
+                        reasoning_item_id,
+                        reasoning_buf,
+                        reasoning_closed,
+                        next_output_index,
                         resp_seq,
-                        done,
-                    );
-                    if !sse.send(Bytes::from(evt)).await {
-                        return false;
-                    }
+                    )
+                    .await
+                {
+                    return false;
                 }
                 emit_text_delta(
                     sse,
@@ -388,6 +426,7 @@ impl StreamProtocol {
                     false,
                     resp_seq,
                     resp_msg_opened,
+                    *next_output_index,
                     delta,
                 )
                 .await
@@ -447,13 +486,14 @@ impl StreamProtocol {
                 );
                 sse.send(Bytes::from(payload)).await;
             }
-            Self::Anthropic { .. } => {
+            Self::Anthropic { active_block, .. } => {
+                let _ = close_anthropic_block(sse, active_block).await;
                 let err_type = anthropic_error_type(err.http_status());
                 let ev = format_anthropic_sse(
                     "error",
                     &json!({
                         "type": "error",
-                        "error": { "type": err_type, "message": err.to_string() }
+                        "error": { "type": err_type, "message": err.public_message_text() }
                     }),
                 );
                 sse.send(Bytes::from(ev)).await;
@@ -503,36 +543,38 @@ impl StreamProtocol {
                 msg_item_id,
                 reasoning_item_id,
                 reasoning_buf,
+                reasoning_opened,
                 reasoning_closed,
+                next_output_index,
                 resp_seq,
                 resp_msg_opened,
                 ..
             } => {
-                if !reasoning_buf.is_empty() && !*reasoning_closed {
-                    *reasoning_closed = true;
-                    let mut done = Map::new();
-                    done.insert("item_id".into(), Value::String(reasoning_item_id.clone()));
-                    done.insert("output_index".into(), Value::from(0));
-                    done.insert("summary_index".into(), Value::from(0));
-                    done.insert("text".into(), Value::String(reasoning_buf.clone()));
-                    let evt = format_responses_event(
-                        "response.reasoning_summary_text.done",
+                if *reasoning_opened
+                    && !*reasoning_closed
+                    && !close_responses_reasoning(
+                        sse,
+                        reasoning_item_id,
+                        reasoning_buf,
+                        reasoning_closed,
+                        next_output_index,
                         resp_seq,
-                        done,
-                    );
-                    if !sse.send(Bytes::from(evt)).await {
-                        return;
-                    }
+                    )
+                    .await
+                {
+                    return;
                 }
                 turn.id.clone_from(resp_id);
                 turn.message_item_id = Some(msg_item_id.clone());
+                turn.reasoning_item_id = Some(reasoning_item_id.clone());
                 let unsent = compute_unsent_suffix(&turn.content, emitted_text);
-                for frame in format_responses_terminal_sse(
+                for frame in format_responses_terminal_sse_at(
                     &turn,
                     msg_item_id,
                     *resp_msg_opened,
                     unsent,
                     resp_seq,
+                    *next_output_index,
                 ) {
                     if !sse.send(Bytes::from(frame)).await {
                         return;
@@ -580,21 +622,86 @@ impl StreamProtocol {
                     .unwrap_or(1)
                     .max(1);
                 let finish_reason = if turn.incomplete { "OTHER" } else { "STOP" };
+                let mut usage_meta = json!({
+                    "promptTokenCount": input_tokens,
+                    "candidatesTokenCount": out_toks,
+                    "totalTokenCount": input_tokens.saturating_add(out_toks)
+                });
+                if let Some(ref r) = turn.reasoning_content
+                    && !r.is_empty()
+                    && let Some(u) = usage_meta.as_object_mut()
+                {
+                    u.insert(
+                        "thoughtsTokenCount".into(),
+                        Value::from(u64::try_from(r.len().div_ceil(4)).unwrap_or(u64::MAX)),
+                    );
+                }
                 let final_ev = json!({
                     "candidates": [{
                         "index": 0,
                         "content": { "role": "model", "parts": final_parts },
                         "finishReason": finish_reason
                     }],
-                    "usageMetadata": {
-                        "promptTokenCount": input_tokens,
-                        "candidatesTokenCount": out_toks,
-                        "totalTokenCount": input_tokens.saturating_add(out_toks)
-                    },
+                    "usageMetadata": usage_meta,
                     "modelVersion": response_model
                 });
                 let _ = sse.send(Bytes::from(format!("data: {final_ev}\n\n"))).await;
             }
         }
     }
+}
+
+async fn close_responses_reasoning(
+    sse: &SseSender,
+    reasoning_item_id: &str,
+    reasoning_buf: &str,
+    reasoning_closed: &mut bool,
+    next_output_index: &mut usize,
+    resp_seq: &mut u64,
+) -> bool {
+    *reasoning_closed = true;
+    let mut done = Map::new();
+    done.insert(
+        "item_id".into(),
+        Value::String(reasoning_item_id.to_string()),
+    );
+    done.insert("output_index".into(), Value::from(0));
+    done.insert("summary_index".into(), Value::from(0));
+    done.insert("text".into(), Value::String(reasoning_buf.to_string()));
+    let evt = format_responses_event("response.reasoning_summary_text.done", resp_seq, done);
+    if !sse.send(Bytes::from(evt)).await {
+        return false;
+    }
+    let mut part_done = Map::new();
+    part_done.insert(
+        "item_id".into(),
+        Value::String(reasoning_item_id.to_string()),
+    );
+    part_done.insert("output_index".into(), Value::from(0));
+    part_done.insert("summary_index".into(), Value::from(0));
+    part_done.insert(
+        "part".into(),
+        json!({ "type": "summary_text", "text": reasoning_buf }),
+    );
+    let pev = format_responses_event("response.reasoning_summary_part.done", resp_seq, part_done);
+    if !sse.send(Bytes::from(pev)).await {
+        return false;
+    }
+    let mut item_done = Map::new();
+    item_done.insert("output_index".into(), Value::from(0));
+    item_done.insert(
+        "item".into(),
+        json!({
+            "id": reasoning_item_id,
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [{ "type": "summary_text", "text": reasoning_buf }]
+        }),
+    );
+    let iev = format_responses_event("response.output_item.done", resp_seq, item_done);
+    if !sse.send(Bytes::from(iev)).await {
+        return false;
+    }
+    *next_output_index = next_output_index.saturating_add(1);
+    true
 }

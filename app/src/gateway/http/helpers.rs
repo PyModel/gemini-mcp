@@ -232,6 +232,41 @@ fn base_response_builder(status: u16, cache_control: &'static str) -> http::resp
         .header("Content-Security-Policy", CSP_HEADER)
 }
 
+/// Builds standardized HTTP diagnostic and retry headers for any [`GatewayFault`] response
+/// across `OpenAI`, Anthropic, Vertex, media, and base HTTP routes (`Wave 2`).
+#[must_use]
+pub(crate) fn fault_response_headers(
+    fault: &GatewayFault,
+    ban_secs: Option<u64>,
+    turn_meta: Option<(&str, usize, usize)>,
+) -> Vec<(&'static str, String)> {
+    let mut hdrs = Vec::with_capacity(5);
+    if let Some((request_id, failovers, attempts)) = turn_meta {
+        hdrs.push(("X-Request-Id", request_id.to_string()));
+        hdrs.push(("X-Gemini-Failover-Count", failovers.to_string()));
+        hdrs.push(("X-Gemini-Provider-Attempts", attempts.to_string()));
+    }
+    if fault.http_status() == 413 || fault.is_generation_committed() {
+        hdrs.push(("X-Should-Retry", "false".to_string()));
+    }
+    let retry_after = ban_secs
+        .or_else(|| fault.retry_after_secs())
+        .or_else(|| (fault.code == "SERVER_SHUTDOWN").then_some(2));
+    if let Some(secs) = retry_after {
+        hdrs.push(("Retry-After", secs.to_string()));
+    }
+    hdrs
+}
+
+pub(in crate::gateway) fn json_response_owned(
+    status: u16,
+    value: &Value,
+    extra: &[(&'static str, String)],
+) -> Response {
+    let refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    json_response(status, value, &refs)
+}
+
 pub(in crate::gateway) fn json_response(
     status: u16,
     value: &Value,
@@ -264,6 +299,16 @@ pub(super) fn bytes_response(status: u16, content_type: &str, bytes: &'static [u
         .header(header::CONTENT_TYPE, content_type)
         .body(Body::from(bytes))
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+pub(in crate::gateway) fn sse_security_headers(
+    builder: http::response::Builder,
+) -> http::response::Builder {
+    builder
+        .header("X-Accel-Buffering", "no")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Referrer-Policy", "no-referrer")
+        .header("X-Frame-Options", "DENY")
 }
 
 pub(in crate::gateway) fn empty_response(status: u16, extra: &[(&str, &str)]) -> Response {

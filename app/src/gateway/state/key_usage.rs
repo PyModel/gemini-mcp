@@ -145,6 +145,32 @@ impl TokenPrices {
         canonical_key_model(model).and_then(|id| self.0.get(id).copied())
     }
 
+    /// Renders configured per-model USD/1M token prices for `/admin/api/diagnostics` and CLI `models`.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        for (&model, price) in &self.0 {
+            map.insert(
+                model.to_string(),
+                json!({ "inputPerMillion": price.input, "outputPerMillion": price.output }),
+            );
+        }
+        Value::Object(map)
+    }
+
+    /// Estimates USD cost for a single turn's token tally on `model`, or `None` when unpriced.
+    #[must_use]
+    pub fn estimate_one(&self, model: &str, tally: TokenTally) -> Option<f64> {
+        let price = self.get(model)?;
+        if tally.is_zero() {
+            return Some(0.0);
+        }
+        let micro =
+            token_count(tally.input) * price.input + token_count(tally.output) * price.output;
+        let cost = (micro / TOKENS_PER_PRICE_UNIT * 1e6).round() / 1e6;
+        cost.is_finite().then_some(cost)
+    }
+
     /// Estimated USD cost of `usage`, or `None` when any model with usage has no price or the
     /// sum overflows `f64`.
     #[must_use]
@@ -314,6 +340,7 @@ mod tests {
             native_youtube: None,
             parallel_tool_calls: false,
             message_item_id: None,
+            reasoning_item_id: None,
         }
     }
 

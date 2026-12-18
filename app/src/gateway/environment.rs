@@ -1,6 +1,7 @@
 //! Operator-owned `.env` loader and `GATEWAY_*` environment variable parsers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -74,9 +75,16 @@ pub fn current_euid() -> Option<u32> {
 }
 
 /// Environment lookup combining process environment (highest precedence) with `.env` overrides.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct EnvSnapshot {
     dotenv: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for EnvSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&str> = self.dotenv.keys().map(String::as_str).collect();
+        f.debug_struct("EnvSnapshot").field("keys", &keys).finish()
+    }
 }
 
 impl EnvSnapshot {

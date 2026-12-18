@@ -2,7 +2,7 @@
 //! `GetUserStatus` subscription tier (`free`/`plus`/`pro`/`ultra`/`ultra_neon`),
 //! and `GetUsageInfo` live quota windows (`Current usage`, `Weekly limit`, unit budgets).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -359,10 +359,14 @@ pub async fn accept_account_terms_live(
     Err(out)
 }
 
-/// Refreshes live Google quota + subscription (and missing email) across all eligible accounts.
+/// Maximum concurrent account metadata refreshes in [`refresh_all_accounts_metadata`].
+const METADATA_REFRESH_CONCURRENCY: usize = 4;
+
+/// Refreshes live Google quota + subscription (and missing email) across all eligible accounts
+/// with bounded concurrency (`4`).
 pub async fn refresh_all_accounts_metadata(
-    store_mu: &Mutex<StateStore>,
-    accounts_mu: &Mutex<AccountManager>,
+    store_mu: &Arc<Mutex<StateStore>>,
+    accounts_mu: &Arc<Mutex<AccountManager>>,
     endpoints: &UpstreamEndpoints,
     env: &EnvSnapshot,
 ) -> (usize, usize, Vec<Value>) {
@@ -397,39 +401,81 @@ pub async fn refresh_all_accounts_metadata(
             })
             .collect()
     };
+    let sem = Arc::new(tokio::sync::Semaphore::new(METADATA_REFRESH_CONCURRENCY));
+    let mut join_set = tokio::task::JoinSet::new();
+    for (id, missing_email) in items {
+        let sem_c = Arc::clone(&sem);
+        let store_c = Arc::clone(store_mu);
+        let accounts_c = Arc::clone(accounts_mu);
+        let endpoints_c = endpoints.clone();
+        let env_c = env.clone();
+        join_set.spawn(async move {
+            let Ok(_permit) = sem_c.acquire_owned().await else {
+                return (
+                    false,
+                    json!({
+                        "accountId": id,
+                        "status": "failed",
+                        "reason": "INTERNAL_ERROR",
+                        "code": "INTERNAL_ERROR",
+                    }),
+                );
+            };
+            let refreshed_email =
+                if missing_email && endpoints_c.token_endpoint.starts_with("https://") {
+                    refresh_account_identity(&store_c, &accounts_c, &endpoints_c, &env_c, &id)
+                        .await
+                        .ok()
+                        .map(|(email, _)| email)
+                } else {
+                    None
+                };
+            let refreshed_sub =
+                fetch_account_subscription(&store_c, &accounts_c, &endpoints_c, &env_c, &id)
+                    .await
+                    .ok();
+            match fetch_account_quota(&store_c, &accounts_c, &endpoints_c, &env_c, &id).await {
+                Ok(quota) => (
+                    true,
+                    json!({
+                        "accountId": id,
+                        "status": "updated",
+                        "quota": quota,
+                        "subscription": refreshed_sub,
+                        "email": refreshed_email,
+                    }),
+                ),
+                Err(err) => (
+                    false,
+                    json!({
+                        "accountId": id,
+                        "status": "failed",
+                        "reason": err.code,
+                        "code": err.code,
+                    }),
+                ),
+            }
+        });
+    }
     let mut refreshed = 0usize;
     let mut failed = 0usize;
     let mut results = Vec::new();
-    for (id, missing_email) in items {
-        let refreshed_email = if missing_email && endpoints.token_endpoint.starts_with("https://") {
-            refresh_account_identity(store_mu, accounts_mu, endpoints, env, &id)
-                .await
-                .ok()
-                .map(|(email, _)| email)
-        } else {
-            None
-        };
-        let refreshed_sub = fetch_account_subscription(store_mu, accounts_mu, endpoints, env, &id)
-            .await
-            .ok();
-        match fetch_account_quota(store_mu, accounts_mu, endpoints, env, &id).await {
-            Ok(quota) => {
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((true, val)) => {
                 refreshed += 1;
-                results.push(json!({
-                    "accountId": id,
-                    "status": "updated",
-                    "quota": quota,
-                    "subscription": refreshed_sub,
-                    "email": refreshed_email,
-                }));
+                results.push(val);
             }
-            Err(err) => {
+            Ok((false, val)) => {
+                failed += 1;
+                results.push(val);
+            }
+            Err(_) => {
                 failed += 1;
                 results.push(json!({
-                    "accountId": id,
                     "status": "failed",
-                    "reason": err.code,
-                    "code": err.code,
+                    "reason": "INTERNAL_ERROR",
+                    "code": "INTERNAL_ERROR",
                 }));
             }
         }
@@ -537,7 +583,11 @@ impl AccountManager {
                 let shift = u32::try_from(prev_fails.min(4)).unwrap_or(4);
                 let base_ms: u64 = if is_quota { 15_000 } else { 10_000 };
                 let cap_ms: u64 = if is_quota { 300_000 } else { 60_000 };
-                let wait_ms = base_ms.saturating_mul(1u64 << shift).min(cap_ms);
+                let wait_ms = if let Some(ra_secs) = fault.retry_after_secs() {
+                    ra_secs.saturating_mul(1_000).clamp(base_ms, cap_ms)
+                } else {
+                    base_ms.saturating_mul(1u64 << shift).min(cap_ms)
+                };
                 acc.insert(
                     "cooldownUntil".into(),
                     Value::from(now.saturating_add(wait_ms)),
@@ -794,16 +844,18 @@ mod tests {
             .canonicalize()
             .unwrap()
             .join(random_hex(16));
-        let store = Mutex::new(StateStore::open(&directory, None, OpenMode::OpenExisting).unwrap());
-        let poisoned = std::panic::catch_unwind(|| {
+        let store = Arc::new(Mutex::new(
+            StateStore::open(&directory, None, OpenMode::OpenExisting).unwrap(),
+        ));
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = store.lock().unwrap();
             panic!("simulate an interrupted state update");
-        });
+        }));
         assert!(poisoned.is_err() && store.is_poisoned());
 
         let (updated, failed, results) = refresh_all_accounts_metadata(
             &store,
-            &Mutex::new(AccountManager::default()),
+            &Arc::new(Mutex::new(AccountManager::default())),
             &UpstreamEndpoints::default(),
             &EnvSnapshot::default(),
         )

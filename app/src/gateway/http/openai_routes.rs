@@ -11,7 +11,7 @@ use axum::http::{HeaderMap, Method};
 use axum::response::Response;
 use serde_json::Value;
 
-use super::{GatewayApp, json_response, model_routes};
+use super::{GatewayApp, fault_response_headers, json_response, json_response_owned, model_routes};
 use crate::gateway::api_auth::ApiGrant;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::model_mapping::MappedTarget;
@@ -52,25 +52,22 @@ impl GatewayApp {
                     status: err.fault.http_status(),
                     duration_ms: elapsed_ms,
                     error_code: Some(err.fault.code.clone()),
+                    ..Default::default()
                 },
                 0,
                 u64::try_from(err.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
             );
         }
-        let fc = err.failovers.to_string();
-        let att = err.attempts.to_string();
-        let status = err.fault.http_status();
-        let mut hdrs = vec![
-            ("X-Request-Id", err.request_id.as_str()),
-            ("X-Gemini-Failover-Count", fc.as_str()),
-            ("X-Gemini-Provider-Attempts", att.as_str()),
-        ];
-        if status == 413 || err.fault.is_generation_committed() {
-            hdrs.push(("X-Should-Retry", "false"));
-        } else if err.fault.code == "SERVER_SHUTDOWN" {
-            hdrs.push(("Retry-After", "2"));
-        }
-        Ok(json_response(status, &err.fault.to_error_payload(), &hdrs))
+        let hdrs = fault_response_headers(
+            &err.fault,
+            None,
+            Some((err.request_id.as_str(), err.failovers, err.attempts)),
+        );
+        Ok(json_response_owned(
+            err.fault.http_status(),
+            &err.fault.to_error_payload(),
+            &hdrs,
+        ))
     }
 
     pub(in crate::gateway) async fn render_chat_or_responses(
@@ -113,7 +110,7 @@ impl GatewayApp {
             return Err(GatewayFault::new("IMAGE_COUNT_EXCEEDED", 413));
         }
 
-        let slot = self.acquire_concurrency_slot().await?;
+        let slot = self.acquire_concurrency_slot(grant.owner()).await?;
         let started = Instant::now();
         let canonical_model_id = normalized.model.id;
 
@@ -152,6 +149,13 @@ impl GatewayApp {
             normalized.model.id,
             forced_account_id.map(str::to_string),
         );
+        let credit = grant.usage_credit();
+        let mut abort_guard = self.unary_abort_guard(
+            telemetry_path,
+            normalized.model.id,
+            started,
+            credit.key_id(),
+        );
         let outcome = match execute_chat_turn(
             &self.store,
             &self.accounts,
@@ -165,8 +169,12 @@ impl GatewayApp {
         )
         .await
         {
-            Ok(out) => out,
+            Ok(out) => {
+                abort_guard.recorded = true;
+                out
+            }
             Err(err) => {
+                abort_guard.recorded = true;
                 return self.record_turn_error_response(
                     telemetry_path,
                     normalized.model.id,
@@ -177,6 +185,11 @@ impl GatewayApp {
             }
         };
 
+        let tokens = TokenTally::turn(&outcome.turn);
+        let est_cost = self.store.lock().ok().and_then(|s| {
+            s.runtime_token_prices
+                .estimate_one(normalized.model.id, tokens)
+        });
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         {
             let mut telem = self.telemetry.lock()?;
@@ -193,15 +206,18 @@ impl GatewayApp {
                     status: 200,
                     duration_ms: elapsed_ms,
                     error_code: None,
+                    stream: Some(false),
+                    input_tokens: Some(tokens.input),
+                    output_tokens: Some(tokens.output),
+                    estimated_cost_usd: est_cost,
+                    key_id: credit.key_id().map(Box::from),
+                    ..Default::default()
                 },
                 outcome.turn.output_bytes(),
                 u64::try_from(outcome.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
             );
         }
-        let tokens = TokenTally::turn(&outcome.turn);
-        grant
-            .usage_credit()
-            .record(&self.store, normalized.model.id, tokens);
+        credit.record(&self.store, normalized.model.id, tokens);
         drop(slot);
 
         let tl = outcome.turn.thinking_level.to_string();

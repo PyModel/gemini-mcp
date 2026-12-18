@@ -27,6 +27,7 @@ pub struct TurnResult {
     pub native_youtube: Option<Value>,
     pub parallel_tool_calls: bool,
     pub message_item_id: Option<String>,
+    pub reasoning_item_id: Option<String>,
 }
 
 impl TurnResult {
@@ -145,6 +146,22 @@ pub fn build_responses_json(result: &TurnResult) -> Value {
         "completed"
     };
     let mut output = Vec::new();
+    if let Some(ref reasoning) = result.reasoning_content
+        && !reasoning.is_empty()
+    {
+        output.push(json!({
+            "id": result
+                .reasoning_item_id
+                .clone()
+                .unwrap_or_else(|| format!("rs_{}", random_hex(12))),
+            "type": "reasoning",
+            "status": status,
+            "summary": [{
+                "type": "summary_text",
+                "text": reasoning
+            }]
+        }));
+    }
     if !result.content.is_empty() {
         let anns = if result.incomplete {
             Vec::new()
@@ -196,14 +213,37 @@ pub fn build_responses_json(result: &TurnResult) -> Value {
             result.id.strip_prefix("chatcmpl-").unwrap_or(&result.id)
         )
     };
-    let usage = match &result.usage {
+    let mut usage = match &result.usage {
         Some(u) => openai_usage_rs::port::to_responses_usage(u).unwrap_or(Value::Null),
         None => Value::Null,
     };
+    if let Some(u_obj) = usage.as_object_mut() {
+        u_obj
+            .entry("input_tokens_details")
+            .or_insert_with(|| json!({ "cached_tokens": 0 }));
+        let reasoning_tokens = result
+            .reasoning_content
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .map_or(0, |r| {
+                u64::try_from(r.len().div_ceil(4)).unwrap_or(u64::MAX)
+            });
+        u_obj
+            .entry("output_tokens_details")
+            .or_insert_with(|| json!({ "reasoning_tokens": reasoning_tokens }));
+    }
     let mut out = Map::new();
     out.insert("id".into(), Value::String(resp_id));
     out.insert("object".into(), Value::String("response".into()));
     out.insert("created_at".into(), Value::from(result.created));
+    out.insert(
+        "completed_at".into(),
+        if result.incomplete {
+            Value::Null
+        } else {
+            Value::from(result.created)
+        },
+    );
     out.insert("status".into(), Value::String(status.into()));
     out.insert(
         "error".into(),
@@ -286,6 +326,15 @@ pub fn build_chat_sse_body(result: &TurnResult, usage: UsageInclusion) -> String
     };
 
     push_chunk(&mut out, json!({ "role": "assistant" }), Value::Null);
+    if let Some(ref reasoning) = result.reasoning_content
+        && !reasoning.is_empty()
+    {
+        push_chunk(
+            &mut out,
+            json!({ "reasoning_content": reasoning }),
+            Value::Null,
+        );
+    }
     if !result.content.is_empty() {
         push_chunk(&mut out, json!({ "content": result.content }), Value::Null);
     }
@@ -354,17 +403,67 @@ pub fn build_responses_sse_body(result: &TurnResult) -> String {
     if let Some(items) = response.get("output").and_then(Value::as_array) {
         for (idx, item) in items.iter().enumerate() {
             let mut added_item = item.clone();
-            if added_item.get("type").and_then(Value::as_str) == Some("message")
+            let item_type = item.get("type").and_then(Value::as_str);
+            if item_type == Some("message")
                 && let Some(obj) = added_item.as_object_mut()
             {
+                obj.insert("status".into(), Value::String("in_progress".into()));
                 obj.insert("content".into(), Value::Array(Vec::new()));
+            } else if item_type == Some("function_call")
+                && let Some(obj) = added_item.as_object_mut()
+            {
+                obj.insert("status".into(), Value::String("in_progress".into()));
+                obj.insert("arguments".into(), Value::String(String::new()));
+            } else if item_type == Some("reasoning")
+                && let Some(obj) = added_item.as_object_mut()
+            {
+                obj.insert("status".into(), Value::String("in_progress".into()));
+                obj.insert("summary".into(), Value::Array(Vec::new()));
             }
             let mut added = Map::new();
             added.insert("output_index".into(), Value::from(idx));
             added.insert("item".into(), added_item);
             emit("response.output_item.added", added);
 
-            if item.get("type").and_then(Value::as_str) == Some("message")
+            if item_type == Some("reasoning")
+                && let Some(text) = item.pointer("/summary/0/text").and_then(Value::as_str)
+            {
+                let item_id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let mut sp_added = Map::new();
+                sp_added.insert("item_id".into(), Value::String(item_id.clone()));
+                sp_added.insert("output_index".into(), Value::from(idx));
+                sp_added.insert("summary_index".into(), Value::from(0));
+                sp_added.insert("part".into(), json!({ "type": "summary_text", "text": "" }));
+                emit("response.reasoning_summary_part.added", sp_added);
+
+                let mut r_delta = Map::new();
+                r_delta.insert("item_id".into(), Value::String(item_id.clone()));
+                r_delta.insert("output_index".into(), Value::from(idx));
+                r_delta.insert("summary_index".into(), Value::from(0));
+                r_delta.insert("delta".into(), Value::String(text.into()));
+                emit("response.reasoning_summary_text.delta", r_delta);
+
+                let mut r_done = Map::new();
+                r_done.insert("item_id".into(), Value::String(item_id.clone()));
+                r_done.insert("output_index".into(), Value::from(idx));
+                r_done.insert("summary_index".into(), Value::from(0));
+                r_done.insert("text".into(), Value::String(text.into()));
+                emit("response.reasoning_summary_text.done", r_done);
+
+                let mut sp_done = Map::new();
+                sp_done.insert("item_id".into(), Value::String(item_id));
+                sp_done.insert("output_index".into(), Value::from(idx));
+                sp_done.insert("summary_index".into(), Value::from(0));
+                sp_done.insert(
+                    "part".into(),
+                    json!({ "type": "summary_text", "text": text }),
+                );
+                emit("response.reasoning_summary_part.done", sp_done);
+            } else if item_type == Some("message")
                 && let Some(text) = item
                     .get("content")
                     .and_then(|c| c.get(0))
@@ -391,6 +490,7 @@ pub fn build_responses_sse_body(result: &TurnResult) -> String {
                 delta.insert("output_index".into(), Value::from(idx));
                 delta.insert("content_index".into(), Value::from(0));
                 delta.insert("delta".into(), Value::String(text.into()));
+                delta.insert("logprobs".into(), Value::Array(Vec::new()));
                 emit("response.output_text.delta", delta);
 
                 let anns_for_part = if !result.incomplete
@@ -419,6 +519,7 @@ pub fn build_responses_sse_body(result: &TurnResult) -> String {
                 done.insert("output_index".into(), Value::from(idx));
                 done.insert("content_index".into(), Value::from(0));
                 done.insert("text".into(), Value::String(text.into()));
+                done.insert("logprobs".into(), Value::Array(Vec::new()));
                 emit("response.output_text.done", done);
 
                 let mut part_done = Map::new();
@@ -511,22 +612,27 @@ pub fn format_responses_terminal_sse(
     unsent_text: &str,
     seq: &mut u64,
 ) -> Vec<String> {
+    format_responses_terminal_sse_at(turn, msg_item_id, msg_opened, unsent_text, seq, 0)
+}
+
+/// Like [`format_responses_terminal_sse`], placing the assistant message at `msg_output_index`
+/// so a preceding `reasoning` item at index `0` never collides with it.
+#[must_use]
+pub fn format_responses_terminal_sse_at(
+    turn: &TurnResult,
+    msg_item_id: &str,
+    msg_opened: bool,
+    unsent_text: &str,
+    seq: &mut u64,
+    msg_output_index: usize,
+) -> Vec<String> {
     let mut frames = Vec::new();
     let final_resp = build_responses_json(turn);
-    let final_has_msg = final_resp
-        .get("output")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| {
-            arr.first()
-                .and_then(|i| i.get("type"))
-                .and_then(Value::as_str)
-                == Some("message")
-        });
-    let mut next_idx = 0usize;
+    let mut next_idx = msg_output_index;
     if !turn.content.is_empty() || msg_opened {
         if !msg_opened {
             let mut added = Map::new();
-            added.insert("output_index".into(), Value::from(0));
+            added.insert("output_index".into(), Value::from(msg_output_index));
             added.insert(
                 "item".into(),
                 json!({
@@ -544,7 +650,7 @@ pub fn format_responses_terminal_sse(
             ));
             let mut part_added = Map::new();
             part_added.insert("item_id".into(), Value::String(msg_item_id.to_string()));
-            part_added.insert("output_index".into(), Value::from(0));
+            part_added.insert("output_index".into(), Value::from(msg_output_index));
             part_added.insert("content_index".into(), Value::from(0));
             part_added.insert(
                 "part".into(),
@@ -559,9 +665,10 @@ pub fn format_responses_terminal_sse(
         if !unsent_text.is_empty() {
             let mut d = Map::new();
             d.insert("item_id".into(), Value::String(msg_item_id.to_string()));
-            d.insert("output_index".into(), Value::from(0));
+            d.insert("output_index".into(), Value::from(msg_output_index));
             d.insert("content_index".into(), Value::from(0));
             d.insert("delta".into(), Value::String(unsent_text.to_string()));
+            d.insert("logprobs".into(), Value::Array(Vec::new()));
             frames.push(format_responses_event("response.output_text.delta", seq, d));
         }
         let anns = if turn.incomplete {
@@ -572,7 +679,7 @@ pub fn format_responses_terminal_sse(
         for (ann_idx, ann) in anns.iter().enumerate() {
             let mut a_ev = Map::new();
             a_ev.insert("item_id".into(), Value::String(msg_item_id.to_string()));
-            a_ev.insert("output_index".into(), Value::from(0));
+            a_ev.insert("output_index".into(), Value::from(msg_output_index));
             a_ev.insert("content_index".into(), Value::from(0));
             a_ev.insert("annotation_index".into(), Value::from(ann_idx));
             a_ev.insert("annotation".into(), ann.clone());
@@ -585,9 +692,10 @@ pub fn format_responses_terminal_sse(
 
         let mut done = Map::new();
         done.insert("item_id".into(), Value::String(msg_item_id.to_string()));
-        done.insert("output_index".into(), Value::from(0));
+        done.insert("output_index".into(), Value::from(msg_output_index));
         done.insert("content_index".into(), Value::from(0));
         done.insert("text".into(), Value::String(turn.content.clone()));
+        done.insert("logprobs".into(), Value::Array(Vec::new()));
         frames.push(format_responses_event(
             "response.output_text.done",
             seq,
@@ -596,7 +704,7 @@ pub fn format_responses_terminal_sse(
 
         let mut part_done = Map::new();
         part_done.insert("item_id".into(), Value::String(msg_item_id.to_string()));
-        part_done.insert("output_index".into(), Value::from(0));
+        part_done.insert("output_index".into(), Value::from(msg_output_index));
         part_done.insert("content_index".into(), Value::from(0));
         part_done.insert(
             "part".into(),
@@ -609,7 +717,7 @@ pub fn format_responses_terminal_sse(
         ));
 
         let mut item_done = Map::new();
-        item_done.insert("output_index".into(), Value::from(0));
+        item_done.insert("output_index".into(), Value::from(msg_output_index));
         item_done.insert(
             "item".into(),
             json!({
@@ -625,9 +733,7 @@ pub fn format_responses_terminal_sse(
             seq,
             item_done,
         ));
-        if final_has_msg {
-            next_idx = 1;
-        }
+        next_idx = msg_output_index.saturating_add(1);
     }
     if let Some(items) = final_resp.get("output").and_then(Value::as_array) {
         for item in items
@@ -651,9 +757,14 @@ pub fn format_responses_terminal_sse(
                 .and_then(Value::as_str)
                 .unwrap_or("{}")
                 .to_string();
+            let mut added_fc = item.clone();
+            if let Some(obj) = added_fc.as_object_mut() {
+                obj.insert("status".into(), Value::String("in_progress".into()));
+                obj.insert("arguments".into(), Value::String(String::new()));
+            }
             let mut added = Map::new();
             added.insert("output_index".into(), Value::from(idx));
-            added.insert("item".into(), item.clone());
+            added.insert("item".into(), added_fc);
             frames.push(format_responses_event(
                 "response.output_item.added",
                 seq,
@@ -736,6 +847,7 @@ mod tests {
             native_youtube: None,
             parallel_tool_calls: true,
             message_item_id: None,
+            reasoning_item_id: None,
         };
         let chat = build_chat_completion_json(&turn);
         assert_eq!(chat["choices"][0]["finish_reason"], json!("tool_calls"));
@@ -745,7 +857,9 @@ mod tests {
         );
         let resp = build_responses_json(&turn);
         assert_eq!(resp["id"], json!("resp_test123"));
-        assert_eq!(resp["output"][1]["type"], json!("function_call"));
+        assert_eq!(resp["output"][0]["type"], json!("reasoning"));
+        assert_eq!(resp["output"][1]["type"], json!("message"));
+        assert_eq!(resp["output"][2]["type"], json!("function_call"));
         assert_eq!(resp["usage"]["input_tokens"], json!(20));
     }
 }

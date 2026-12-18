@@ -59,7 +59,7 @@ pub struct ExtractedMediaItem {
 
 #[derive(Debug, Clone)]
 pub enum MediaSource {
-    InlineBytes(Vec<u8>),
+    InlineBytes(Bytes),
     RemoteHttpsUrl(String),
 }
 
@@ -90,7 +90,17 @@ pub fn sniff_mime_type(bytes: &[u8]) -> Option<&'static str> {
 
 /// Decodes standard or URL-safe base64 for inline text attachments (`data:text/...`).
 pub fn decode_flexible_base64(raw: &str) -> Result<Vec<u8>, GatewayFault> {
-    let cleaned: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let max_encoded = MAX_MEDIA_ITEM_BYTES.div_ceil(3).saturating_mul(4);
+    let mut cleaned = Vec::with_capacity(raw.len().min(max_encoded));
+    for b in raw.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if cleaned.len() >= max_encoded {
+            return Err(GatewayFault::new("MEDIA_TOO_LARGE", 413));
+        }
+        cleaned.push(b);
+    }
     if cleaned.is_empty() {
         return Err(GatewayFault::bad_request("INVALID_MEDIA_PAYLOAD"));
     }
@@ -137,7 +147,7 @@ fn parse_image_url_item(
     Ok(Some(ExtractedMediaItem {
         filename: format!("image-{index}.{ext}"),
         mime_type: validated.mime_type,
-        source: MediaSource::InlineBytes(validated.bytes),
+        source: MediaSource::InlineBytes(Bytes::from(validated.bytes)),
     }))
 }
 
@@ -197,7 +207,7 @@ pub fn extract_media_items_with_limits(
                             Some(ExtractedMediaItem {
                                 filename: format!("document-{next_idx}.pdf"),
                                 mime_type: "application/pdf".into(),
-                                source: MediaSource::InlineBytes(bytes),
+                                source: MediaSource::InlineBytes(Bytes::from(bytes)),
                             })
                         }
                         None => return Err(GatewayFault::bad_request("INVALID_DOCUMENT_URL")),
@@ -215,7 +225,7 @@ pub fn extract_media_items_with_limits(
                     Some(ExtractedMediaItem {
                         filename: format!("document-{next_idx}.pdf"),
                         mime_type: "application/pdf".into(),
-                        source: MediaSource::InlineBytes(bytes),
+                        source: MediaSource::InlineBytes(Bytes::from(bytes)),
                     })
                 }
                 "input_audio" => {
@@ -245,7 +255,7 @@ pub fn extract_media_items_with_limits(
                     Some(ExtractedMediaItem {
                         filename: format!("audio-{next_idx}.{ext}"),
                         mime_type: mime.to_string(),
-                        source: MediaSource::InlineBytes(bytes),
+                        source: MediaSource::InlineBytes(Bytes::from(bytes)),
                     })
                 }
                 "video_url" => {
@@ -260,7 +270,7 @@ pub fn extract_media_items_with_limits(
                     Some(ExtractedMediaItem {
                         filename: format!("video-{next_idx}.{ext}"),
                         mime_type: mime,
-                        source: MediaSource::InlineBytes(bytes),
+                        source: MediaSource::InlineBytes(Bytes::from(bytes)),
                     })
                 }
                 _ => None,
@@ -377,13 +387,13 @@ async fn send_scotty_request(
     })
 }
 
-/// Uploads a single resolved byte slice to Google Scotty resumable upload (`POST` start + `PUT` finalize).
+/// Uploads a single resolved byte buffer to Google Scotty resumable upload (`POST` start + `PUT` finalize).
 async fn upload_resolved_blob(
     access_token: &str,
     upload_endpoint: &str,
     allow_insecure_test_downloads: bool,
     resolved_mime: &str,
-    bytes: &[u8],
+    bytes: Bytes,
     timeout: Duration,
     env: &EnvSnapshot,
 ) -> Result<String, GatewayFault> {
@@ -485,7 +495,7 @@ async fn upload_resolved_blob(
         &session_url,
         Method::PUT,
         fin_headers,
-        Bytes::copy_from_slice(bytes),
+        bytes,
         timeout,
         4 * 1024,
         env,
@@ -555,7 +565,7 @@ pub async fn resolve_native_image_attachments(
         return Ok(ResolvedAttachments::default());
     }
     // Resolve remote images & compute hashes once.
-    let mut resolved: Vec<(Vec<u8>, String, ScottyCacheKey)> = Vec::with_capacity(items.len());
+    let mut resolved: Vec<(Bytes, String, ScottyCacheKey)> = Vec::with_capacity(items.len());
     let mut total_bytes = 0usize;
     for item in items {
         let rem = deadline
@@ -574,7 +584,7 @@ pub async fn resolve_native_image_attachments(
                     .or_else(|| sniff_mime_type(&b))
                     .unwrap_or(item.mime_type.as_str())
                     .to_string();
-                (b, m)
+                (Bytes::from(b), m)
             }
         };
         if bytes.is_empty() {
@@ -638,7 +648,7 @@ pub async fn resolve_native_image_attachments(
                 upload_endpoint,
                 allow_insecure_test_downloads,
                 mime,
-                bytes,
+                bytes.clone(),
                 rem,
                 env,
             )

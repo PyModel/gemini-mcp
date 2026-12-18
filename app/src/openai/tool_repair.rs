@@ -40,6 +40,17 @@ pub fn build_tool_tail_anchor(
                 "[Tool Protocol Reminder: invoke ONLY tool \"{name}\" as {open_tag}{{\"name\":\"{name}\",\"arguments\":{{...}}}}{close_tag} with strict JSON object arguments (no markdown fences, no raw newlines in strings); stop immediately after tool tags.]"
             );
         }
+        ToolChoice::Allowed { names, required } => {
+            let joined = names.join(", ");
+            if *required {
+                return format!(
+                    "[Tool Protocol Reminder: MANDATORY — invoke at least one tool from ONLY [{joined}] as {open_tag}{{\"name\":\"<tool>\",\"arguments\":{{...}}}}{close_tag} with strict JSON object arguments; stop immediately after tool tags.]"
+                );
+            }
+            return format!(
+                "[Tool Protocol Reminder: if invoking a tool, choose ONLY from [{joined}] as {open_tag}{{\"name\":\"<tool>\",\"arguments\":{{...}}}}{close_tag} with strict JSON object arguments; stop immediately after tool tags.]"
+            );
+        }
         ToolChoice::Auto | ToolChoice::None => "",
     };
     let parallel_note = if parallel_tool_calls {

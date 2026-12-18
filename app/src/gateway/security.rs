@@ -1,6 +1,7 @@
 //! Admin session/CSRF security, Host/Origin validation, and API key bearer auth.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use axum::http::HeaderMap;
@@ -29,11 +30,21 @@ pub enum CookieSecurity {
     SecureHttps,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AdminSession {
     pub token: String,
     pub csrf: String,
     pub expires_at: u64,
+}
+
+impl fmt::Debug for AdminSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdminSession")
+            .field("token", &"[redacted]")
+            .field("csrf", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -42,7 +53,7 @@ struct LoginAttempt {
     until: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Security {
     pub secure_cookies: bool,
     pub admin_auth_required: bool,
@@ -50,6 +61,17 @@ pub struct Security {
     session_order: VecDeque<String>,
     attempts: BTreeMap<String, LoginAttempt>,
     attempt_order: VecDeque<String>,
+}
+
+impl fmt::Debug for Security {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Security")
+            .field("secure_cookies", &self.secure_cookies)
+            .field("admin_auth_required", &self.admin_auth_required)
+            .field("session_count", &self.sessions.len())
+            .field("attempt_count", &self.attempts.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Security {

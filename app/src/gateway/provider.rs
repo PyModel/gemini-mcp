@@ -2,7 +2,6 @@
 //! single-deadline budget enforcement, centralized multi-account failover & downgrade backoff,
 //! tool-choice & structured-output validation, and telemetry/audit integration.
 
-use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -13,15 +12,13 @@ use url::Url;
 use crate::gateway::accounts::AccountManager;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
-use crate::gateway::generic_replies::GenericReplies;
+use crate::gateway::failover_select::FailedAttemptRetention;
 pub use crate::gateway::image_gen::{
     GeneratedImage, MAX_GENERATED_IMAGE_BYTES, execute_image_generation,
     validate_generated_image_url,
 };
 use crate::gateway::media_turn::{DEFAULT_CLEANUP_TIMEOUT, delete_native_conversation};
-use crate::gateway::media_upload::{
-    ExtractedMediaItem, ResolvedAttachments, is_stale_blob_rejection,
-};
+use crate::gateway::media_upload::{ResolvedAttachments, is_stale_blob_rejection};
 use crate::gateway::native_tool_diag::{
     MAX_NATIVE_TOOL_PROMPT_BYTES, NativeToolMode, NativeToolTurnTracker, native_search_instruction,
     native_youtube_instruction,
@@ -31,12 +28,11 @@ pub(crate) use crate::gateway::provider_pool::{
     CandidateAccount, OpenedCandidateStream, OutputVerifyInput, StreamOpenContext,
     StreamOpenFailure, TurnWireBudget, eligible_candidates_for_model,
     eligible_candidates_for_model_with_policy, extract_grpc_message, extract_grpc_status,
-    extract_grpc_status_strict, map_grpc_status_with_message, mark_account_model_verified,
-    open_h2_with_token_retry, open_h2_with_token_retry_bytes, open_h2_with_token_retry_stream,
-    open_streaming_candidate, record_account_turn_failure, record_account_turn_success,
-    remaining_budget, resolve_access_token, resolve_post_text_idle_timeout,
-    send_h2_with_token_retry, should_failover_fault, upload_turn_media_for_candidate_detailed,
-    verify_native_output,
+    extract_grpc_status_strict, map_grpc_status_with_message, open_h2_with_token_retry,
+    open_h2_with_token_retry_bytes, open_h2_with_token_retry_stream, open_streaming_candidate,
+    record_account_turn_failure, record_account_turn_success, remaining_budget,
+    resolve_access_token, resolve_post_text_idle_timeout, send_h2_with_token_retry,
+    should_failover_fault, upload_turn_media_for_candidate_detailed, verify_native_output,
 };
 use crate::gateway::state::{StateStore, random_hex};
 use crate::gateway::streaming_format::ThoughtAccumulator;
@@ -46,8 +42,10 @@ use crate::gateway::transport_recovery::{
     downgrade_backoff_wait, flush_account_rotated_token, handle_unary_transport_fault,
     is_transient_transport_fault, maybe_retry_open_transport, salvage_or_verify_output,
 };
-pub(crate) use crate::gateway::turn_finalize::finalize_turn_result;
 pub use crate::gateway::turn_finalize::{ExecutionOutcome, TurnExecutionError, UpstreamEndpoints};
+pub(crate) use crate::gateway::turn_finalize::{
+    PreparedTurn, finalize_turn_result, record_completed_turn_account,
+};
 use crate::openai::contract::{
     NormalizedChatRequest, ToolChoice, build_structured_output_instruction,
 };
@@ -63,7 +61,6 @@ use crate::openai::tool_repair::{
     build_tool_malformed_retry_prompt, build_tool_tail_anchor, has_unclosed_tool_envelope,
     is_recoverable_tool_fault,
 };
-use crate::wire::oauth::OAuthProfile;
 use crate::wire::protobuf::MAX_MESSAGE_BYTES;
 use crate::wire::robin::{
     NATIVE_RPC_PATH, TurnWireOptions, build_turn_wire, decode_grpc_frames_bytes,
@@ -77,27 +74,6 @@ pub(crate) const CANDIDATE_FINISH_IDLE_TIMEOUT: Duration = Duration::from_millis
 pub(crate) const TERMINAL_TRAILER_DRAIN_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// Short backoff schedule for single-account transient downgrade `429` retries (`A-013`).
 const DOWNGRADE_BACKOFF_SECS: [u64; 2] = [4, 9];
-
-pub(crate) struct PreparedTurn {
-    pub request_id: String,
-    pub candidates: Vec<CandidateAccount>,
-    pub profile: Option<OAuthProfile>,
-    /// Total turn budget: the family override from `GATEWAY_GENERATE_TIMEOUTS`, else `timeoutMs`.
-    pub timeout: Duration,
-    /// The family override, which streams apply per content progress instead of in total.
-    pub progress_budget: Option<Duration>,
-    pub generic_replies: GenericReplies,
-    pub downgrade_backoff_retries: u64,
-    pub max_accounts: usize,
-    pub wire_bytes: Bytes,
-    pub base_user_text: String,
-    pub current_user_text: String,
-    pub media_items: Vec<ExtractedMediaItem>,
-    pub rpc_url: Url,
-    pub declared_schemas: BTreeMap<String, Value>,
-    pub tool_nonce: Option<String>,
-    pub prompt_chars: usize,
-}
 
 /// Validates and builds the `ProcessQuery` wire payload and candidate account list
 /// shared by both unary (`execute_chat_turn`) and real-time streaming execution.
@@ -350,13 +326,19 @@ pub async fn execute_chat_turn(
 
     let mut attempts = 0usize;
     let mut last_account_id: Option<String> = None;
-    let mut last_err = GatewayFault::new("NO_AVAILABLE_ACCOUNTS", 503);
+    let mut retained = FailedAttemptRetention::new();
     let mut failover_events: Vec<(String, String, String)> = Vec::new();
     let mut prev_failed: Option<(String, String)> = None;
     let selected: Vec<&CandidateAccount> = prep.candidates.iter().take(prep.max_accounts).collect();
     let mut non_quota_recoveries = 0usize;
     let mut drift_retries = 0usize;
     let mut override_user_text: Option<String> = None;
+    let req_id = prep.request_id;
+    let turn_err = |fault, acct: Option<String>, attempts, events| {
+        TurnExecutionError::new(fault, req_id.clone(), attempts)
+            .with_account_id(acct)
+            .with_failover_events(events)
+    };
 
     for (idx, candidate) in selected.iter().enumerate() {
         let _acct_slot = pool.acquire_account_slot(&candidate.id);
@@ -378,9 +360,7 @@ pub async fn execute_chat_turn(
                     {
                         open_fallback_text = Some(saved);
                     } else {
-                        return Err(TurnExecutionError::new(e, prep.request_id, attempts)
-                            .with_account_id(last_account_id)
-                            .with_failover_events(failover_events));
+                        return Err(turn_err(e, last_account_id, attempts, failover_events));
                     }
                 }
                 Ok(budget) => {
@@ -417,17 +397,21 @@ pub async fn execute_chat_turn(
                                     &candidate.id,
                                     &e,
                                 );
+                                pool.stats().record_provider_failure(
+                                    &candidate.id,
+                                    normalized.model.id,
+                                    &e,
+                                );
                                 let retryable = should_failover_fault(&pool.policy, &e);
                                 prev_failed = Some((candidate.id.clone(), e.code.clone()));
-                                last_err = e;
+                                retained.record(e, false);
                                 if !retryable {
-                                    return Err(TurnExecutionError::new(
-                                        last_err,
-                                        prep.request_id,
+                                    return Err(turn_err(
+                                        retained.into_fault(),
+                                        Some(candidate.id.clone()),
                                         attempts,
-                                    )
-                                    .with_account_id(Some(candidate.id.clone()))
-                                    .with_failover_events(failover_events));
+                                        failover_events,
+                                    ));
                                 }
                                 break;
                             }
@@ -442,11 +426,15 @@ pub async fn execute_chat_turn(
                     ) {
                         Ok(w) => w,
                         Err(e) => {
-                            return Err(TurnExecutionError::new(e, prep.request_id, attempts)
-                                .with_account_id(Some(candidate.id.clone()))
-                                .with_failover_events(failover_events));
+                            return Err(turn_err(
+                                e,
+                                Some(candidate.id.clone()),
+                                attempts,
+                                failover_events,
+                            ));
                         }
                     };
+                    let open_started = Instant::now();
                     match open_h2_with_token_retry_bytes(
                         accounts_mu,
                         prep.profile.as_ref(),
@@ -460,6 +448,10 @@ pub async fn execute_chat_turn(
                     .await
                     {
                         Ok(s) => {
+                            let head_ms = u64::try_from(open_started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX);
+                            pool.stats()
+                                .record_head(&candidate.id, normalized.model.id, head_ms);
                             flush_account_rotated_token(store_mu, accounts_mu, &candidate.id);
                             stream_opt = Some(s);
                         }
@@ -500,17 +492,21 @@ pub async fn execute_chat_turn(
                                     &candidate.id,
                                     &e,
                                 );
+                                pool.stats().record_provider_failure(
+                                    &candidate.id,
+                                    normalized.model.id,
+                                    &e,
+                                );
                                 let retryable = should_failover_fault(&pool.policy, &e);
                                 prev_failed = Some((candidate.id.clone(), e.code.clone()));
-                                last_err = e;
+                                retained.record(e, false);
                                 if !retryable {
-                                    return Err(TurnExecutionError::new(
-                                        last_err,
-                                        prep.request_id,
+                                    return Err(turn_err(
+                                        retained.into_fault(),
+                                        Some(candidate.id.clone()),
                                         attempts,
-                                    )
-                                    .with_account_id(Some(candidate.id.clone()))
-                                    .with_failover_events(failover_events));
+                                        failover_events,
+                                    ));
                                 }
                                 break;
                             }
@@ -838,12 +834,17 @@ pub async fn execute_chat_turn(
                         backoff_round += 1;
                         continue;
                     }
+                    pool.stats()
+                        .record_provider_failure(&candidate.id, normalized.model.id, &e);
                     prev_failed = Some((candidate.id.clone(), e.code.clone()));
-                    last_err = e;
+                    retained.record(e, true);
                     if !retryable {
-                        return Err(TurnExecutionError::new(last_err, prep.request_id, attempts)
-                            .with_account_id(Some(candidate.id.clone()))
-                            .with_failover_events(failover_events));
+                        return Err(turn_err(
+                            retained.into_fault(),
+                            Some(candidate.id.clone()),
+                            attempts,
+                            failover_events,
+                        ));
                     }
                     break;
                 }
@@ -877,13 +878,12 @@ pub async fn execute_chat_turn(
                         continue;
                     }
                     if drift_reason == ToolDriftReason::BuiltinCodeExec {
-                        return Err(TurnExecutionError::new(
+                        return Err(turn_err(
                             GatewayFault::new("TOOL_PROTOCOL_DRIFT", 502),
-                            prep.request_id,
+                            Some(candidate.id.clone()),
                             attempts,
-                        )
-                        .with_account_id(Some(candidate.id.clone()))
-                        .with_failover_events(failover_events));
+                            failover_events,
+                        ));
                     }
                 }
             }
@@ -917,9 +917,12 @@ pub async fn execute_chat_turn(
                         non_quota_recoveries += 1;
                         continue;
                     }
-                    return Err(TurnExecutionError::new(e, prep.request_id, attempts)
-                        .with_account_id(Some(candidate.id.clone()))
-                        .with_failover_events(failover_events));
+                    return Err(turn_err(
+                        e,
+                        Some(candidate.id.clone()),
+                        attempts,
+                        failover_events,
+                    ));
                 }
             };
 
@@ -933,37 +936,33 @@ pub async fn execute_chat_turn(
                     yt_cleaned_up,
                 )
             {
-                return Err(TurnExecutionError::new(e, prep.request_id, attempts)
-                    .with_account_id(Some(candidate.id.clone()))
-                    .with_failover_events(failover_events));
+                return Err(turn_err(
+                    e,
+                    Some(candidate.id.clone()),
+                    attempts,
+                    failover_events,
+                ));
             }
 
             if partial_fallback {
-                flush_account_rotated_token(store_mu, accounts_mu, &candidate.id);
                 turn.incomplete = true;
                 turn.incomplete_details = Some(json!({ "reason": "upstream_stream_closed_early" }));
-            } else {
-                record_account_turn_success(
-                    store_mu,
-                    accounts_mu,
-                    &candidate.id,
-                    &candidate.refresh_token,
-                );
             }
-            // A-009 / A-029: only mark model verified when completed explicitly (not purely by idle timeout).
-            if completed && !idle_completed && !final_text.is_empty() {
-                mark_account_model_verified(
-                    store_mu,
-                    accounts_mu,
-                    telemetry_mu,
-                    &candidate.id,
-                    normalized.model.id,
-                );
-            }
+            record_completed_turn_account(
+                store_mu,
+                accounts_mu,
+                telemetry_mu,
+                pool,
+                &candidate.id,
+                &candidate.refresh_token,
+                normalized.model.id,
+                partial_fallback,
+                completed && !idle_completed && !final_text.is_empty(),
+            );
 
             return Ok(ExecutionOutcome {
                 turn,
-                request_id: prep.request_id,
+                request_id: req_id,
                 account_id: candidate.id.clone(),
                 attempts,
                 failovers: failover_events.len(),
@@ -972,7 +971,10 @@ pub async fn execute_chat_turn(
         }
     }
 
-    Err(TurnExecutionError::new(last_err, prep.request_id, attempts)
-        .with_account_id(last_account_id)
-        .with_failover_events(failover_events))
+    Err(turn_err(
+        retained.into_fault(),
+        last_account_id,
+        attempts,
+        failover_events,
+    ))
 }

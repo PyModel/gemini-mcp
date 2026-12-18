@@ -17,13 +17,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use bytes::Bytes;
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc;
 
 use crate::gateway::accounts::AccountManager;
 use crate::gateway::api_auth::UsageCredit;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::mcp::{McpToolOutcome, json_rpc_error, json_rpc_result};
+use crate::gateway::mcp_sessions::InFlightRequestGuard;
 use crate::gateway::mcp_tools::{
     MAX_HTTP_MCP_INLINE_MUSIC_BYTES, MAX_HTTP_MCP_INLINE_VIDEO_BYTES, PreparedMcpTool,
     format_mcp_image_result, format_mcp_music_result, format_mcp_video_result,
@@ -32,9 +32,9 @@ use crate::gateway::music_gen::execute_music_generation_with_limit;
 use crate::gateway::native_tool_diag::format_mcp_citations_markdown;
 use crate::gateway::pool::AccountPool;
 use crate::gateway::provider::{UpstreamEndpoints, execute_chat_turn, execute_image_generation};
-use crate::gateway::state::{StateStore, TokenTally};
+use crate::gateway::state::{StateStore, TokenTally, random_hex};
 use crate::gateway::streaming::OwnedActiveGuard;
-use crate::gateway::streaming_format::{ChannelByteStream, SseSender};
+use crate::gateway::streaming_format::SseSender;
 use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample, TelemetryStore, now_iso};
 use crate::gateway::video_gen::execute_video_generation;
 
@@ -171,6 +171,7 @@ pub(crate) async fn run_prepared_mcp_tool(
                 status: err.map_or(200, GatewayFault::http_status),
                 duration_ms: elapsed_ms,
                 error_code: err.map(|e| e.code.clone()),
+                ..Default::default()
             },
             u64::try_from(output_bytes).unwrap_or(u64::MAX),
             0,
@@ -217,6 +218,7 @@ pub(crate) async fn run_prepared_mcp_tool(
                                 status: 200,
                                 duration_ms: elapsed_ms,
                                 error_code: None,
+                                ..Default::default()
                             },
                             out.turn.output_bytes(),
                             u64::try_from(out.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
@@ -303,6 +305,7 @@ pub(crate) async fn run_prepared_mcp_tool(
                                 status: e.fault.http_status(),
                                 duration_ms: elapsed_ms,
                                 error_code: Some(e.fault.code.clone()),
+                                ..Default::default()
                             },
                             0,
                             u64::try_from(e.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
@@ -501,8 +504,9 @@ pub(crate) fn spawn_mcp_sse_tool_response(
     session_id: Option<&str>,
     keepalive_interval: Duration,
     sse_send_timeout: Duration,
+    in_flight: Option<(InFlightRequestGuard, tokio::sync::oneshot::Receiver<()>)>,
 ) -> Result<Response, GatewayFault> {
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    let (sse, stream) = SseSender::channel(32, sse_send_timeout);
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "text/event-stream; charset=utf-8")
@@ -516,12 +520,17 @@ pub(crate) fn spawn_mcp_sse_tool_response(
         builder = builder.header("Mcp-Session-Id", sid);
     }
     let response = builder
-        .body(Body::from_stream(ChannelByteStream(rx)))
+        .body(Body::from_stream(stream))
         .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
 
     let rpc_id = ctx.rpc_id.clone();
-    let sse = SseSender::new(tx, sse_send_timeout);
+    let stream_tag = random_hex(8);
     tokio::spawn(async move {
+        let (_in_flight_guard, mut cancel_rx) = match in_flight {
+            Some((g, rx)) => (Some(g), Some(rx)),
+            None => (None, None),
+        };
+        let mut event_seq = 0u64;
         if !sse.send(Bytes::from_static(b": connected\n\n")).await {
             return;
         }
@@ -533,9 +542,18 @@ pub(crate) fn spawn_mcp_sse_tool_response(
         let mut step = 0u64;
 
         let outcome = loop {
+            let cancel_fut = async {
+                match cancel_rx.as_mut() {
+                    Some(rx) => {
+                        let _ = rx.await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
                 biased;
                 () = sse.closed() => return,
+                () = cancel_fut => return,
                 res = &mut tool_fut => break res,
                 _ = ticker.tick() => {
                     step = step.saturating_add(1);
@@ -550,7 +568,10 @@ pub(crate) fn spawn_mcp_sse_tool_response(
                             }
                         });
                         if let Ok(encoded) = serde_json::to_string(&note) {
-                            let frame = Bytes::from(format!("event: message\ndata: {encoded}\n\n"));
+                            event_seq = event_seq.saturating_add(1);
+                            let frame = Bytes::from(format!(
+                                "id: {stream_tag}:{event_seq}\nevent: message\ndata: {encoded}\n\n"
+                            ));
                             if !sse.send(frame).await {
                                 return;
                             }
@@ -567,8 +588,11 @@ pub(crate) fn spawn_mcp_sse_tool_response(
             Err(err) => json_rpc_error(rpc_id, -32603, err.format_mcp_error_text()),
         };
         if let Ok(encoded) = serde_json::to_string(&reply) {
+            event_seq = event_seq.saturating_add(1);
             let _ = sse
-                .send(Bytes::from(format!("event: message\ndata: {encoded}\n\n")))
+                .send(Bytes::from(format!(
+                    "id: {stream_tag}:{event_seq}\nevent: message\ndata: {encoded}\n\n"
+                )))
                 .await;
         }
     });
