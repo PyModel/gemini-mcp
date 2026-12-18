@@ -22,19 +22,19 @@ pub const MODEL_SPECS: [ModelSpec; 4] = [
     ModelSpec {
         id: "gemini-neon",
         mode_category: 3,
-        context_window: 512_000,
+        context_window: 256_000,
         advertise_context_window: true,
     },
     ModelSpec {
         id: "gemini-carbon",
         mode_category: 8,
-        context_window: 512_000,
+        context_window: 256_000,
         advertise_context_window: true,
     },
     ModelSpec {
         id: "gemini-hydrogen",
         mode_category: 1,
-        context_window: 512_000,
+        context_window: 256_000,
         advertise_context_window: true,
     },
     ModelSpec {

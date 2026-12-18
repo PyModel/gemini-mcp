@@ -49,6 +49,7 @@ pub struct Security {
     sessions: BTreeMap<String, AdminSession>,
     session_order: VecDeque<String>,
     attempts: BTreeMap<String, LoginAttempt>,
+    attempt_order: VecDeque<String>,
 }
 
 impl Security {
@@ -60,6 +61,7 @@ impl Security {
             sessions: BTreeMap::new(),
             session_order: VecDeque::new(),
             attempts: BTreeMap::new(),
+            attempt_order: VecDeque::new(),
         }
     }
 
@@ -84,18 +86,27 @@ impl Security {
     }
 
     /// Atomically checks and reserves a login rate-limit attempt before out-of-lock `scrypt`
-    /// so concurrent requests cannot race past the per-IP cap (`A-008`).
+    /// so concurrent requests cannot race past the per-IP cap (`A-008`), using LRU eviction at
+    /// 1,024 tracked IPs instead of failing closed globally.
     pub fn begin_login_attempt(&mut self, remote: &str) -> Result<(), GatewayFault> {
         let now = now_ms();
         self.attempts.retain(|_, v| v.until > now);
+        self.attempt_order.retain(|k| self.attempts.contains_key(k));
         if let Some(prior) = self.attempts.get(remote)
             && prior.count >= 8
         {
             return Err(GatewayFault::new("LOGIN_RATE_LIMITED", 429));
         }
-        if !self.attempts.contains_key(remote) && self.attempts.len() >= 1024 {
-            return Err(GatewayFault::new("LOGIN_RATE_LIMITED", 429));
+        if !self.attempts.contains_key(remote) {
+            while self.attempts.len() >= 1024 {
+                let Some(oldest) = self.attempt_order.pop_front() else {
+                    break;
+                };
+                self.attempts.remove(&oldest);
+            }
         }
+        self.attempt_order.retain(|k| k != remote);
+        self.attempt_order.push_back(remote.to_string());
         let entry = self
             .attempts
             .entry(remote.to_string())
@@ -117,6 +128,7 @@ impl Security {
             return Err(GatewayFault::new("INVALID_ADMIN_LOGIN", 401));
         }
         self.attempts.remove(remote);
+        self.attempt_order.retain(|k| k != remote);
         Ok(self.issue_session())
     }
 

@@ -281,11 +281,7 @@ async fn post_token_form(
             && let Some(oauth_err) = parsed_err.get("error").and_then(Value::as_str)
             && matches!(
                 oauth_err,
-                "invalid_grant"
-                    | "invalid_client"
-                    | "unauthorized_client"
-                    | "access_denied"
-                    | "invalid_scope"
+                "invalid_grant" | "invalid_client" | "unauthorized_client" | "access_denied"
             )
         {
             return Err(GatewayFault::new("OAUTH_TOKEN_REVOKED", 401));

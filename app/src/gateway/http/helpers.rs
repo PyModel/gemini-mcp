@@ -1,15 +1,97 @@
 //! Shared HTTP request parsing, URI validation, and security-header response helpers.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
 use axum::body::Body;
 use axum::http::header::{self, HeaderName, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
+use http_body_util::BodyExt;
 use serde_json::Value;
 
 use crate::gateway::error::GatewayFault;
 use crate::gateway::security::single_header_str;
 
 const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+pub(in crate::gateway) const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub(in crate::gateway) const MIN_IN_FLIGHT_BODY_CAP_BYTES: usize = 256 * 1024 * 1024;
+
+/// Tracks aggregate in-flight request body bytes across concurrent HTTP handlers to prevent
+/// multi-connection memory exhaustion (`429 GATEWAY_BUSY` on cap breach).
+#[derive(Debug)]
+pub(in crate::gateway) struct InFlightBodyTracker {
+    bytes: AtomicUsize,
+    cap: usize,
+}
+
+impl InFlightBodyTracker {
+    #[must_use]
+    pub(in crate::gateway) fn new(cap: usize) -> Self {
+        Self {
+            bytes: AtomicUsize::new(0),
+            cap: cap.max(1),
+        }
+    }
+
+    fn try_add(&self, n: usize) -> Result<(), GatewayFault> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut cur = self.bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(n) else {
+                return Err(GatewayFault::new("GATEWAY_BUSY", 429));
+            };
+            if next > self.cap {
+                return Err(GatewayFault::new("GATEWAY_BUSY", 429));
+            }
+            match self
+                .bytes
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&self, n: usize) {
+        if n > 0 {
+            self.bytes.fetch_sub(n, Ordering::AcqRel);
+        }
+    }
+}
+
+struct InFlightBodyGuard<'a> {
+    tracker: Option<&'a InFlightBodyTracker>,
+    reserved: usize,
+}
+
+impl<'a> InFlightBodyGuard<'a> {
+    const fn new(tracker: Option<&'a InFlightBodyTracker>) -> Self {
+        Self {
+            tracker,
+            reserved: 0,
+        }
+    }
+
+    fn reserve(&mut self, n: usize) -> Result<(), GatewayFault> {
+        if let Some(t) = self.tracker {
+            t.try_add(n)?;
+            self.reserved = self.reserved.saturating_add(n);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for InFlightBodyGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(t) = self.tracker {
+            t.release(self.reserved);
+        }
+    }
+}
 
 pub(in crate::gateway) fn only_keys(value: &Value, allowed: &[&str]) -> Result<(), GatewayFault> {
     let Some(obj) = value.as_object() else {
@@ -78,20 +160,53 @@ pub(in crate::gateway) async fn read_json_object(
     limit: usize,
     distinguish_non_object: bool,
 ) -> Result<Value, GatewayFault> {
+    read_json_object_with_options(
+        headers,
+        body,
+        limit,
+        distinguish_non_object,
+        BODY_READ_TIMEOUT,
+        None,
+    )
+    .await
+}
+
+pub(in crate::gateway) async fn read_json_object_with_options(
+    headers: &HeaderMap,
+    body: &mut Option<Body>,
+    limit: usize,
+    distinguish_non_object: bool,
+    timeout: Duration,
+    tracker: Option<&InFlightBodyTracker>,
+) -> Result<Value, GatewayFault> {
     let ct = single_header_str(headers, "content-type", "JSON_CONTENT_TYPE_REQUIRED", 415)?
         .unwrap_or("");
     let ct_lc = ct.trim().to_ascii_lowercase();
     if !(ct_lc == "application/json" || ct_lc.starts_with("application/json;")) {
         return Err(GatewayFault::new("JSON_CONTENT_TYPE_REQUIRED", 415));
     }
-    let body = body.take().unwrap_or_else(Body::empty);
-    let bytes = axum::body::to_bytes(body, limit).await.map_err(|e| {
-        if e.to_string().contains("length limit exceeded") {
-            GatewayFault::new("REQUEST_TOO_LARGE", 413)
-        } else {
-            GatewayFault::bad_request("INVALID_JSON")
+    let mut body = body.take().unwrap_or_else(Body::empty);
+    let mut guard = InFlightBodyGuard::new(tracker);
+    let mut bytes = Vec::new();
+    let read_res = tokio::time::timeout(timeout, async {
+        while let Some(frame_res) = body.frame().await {
+            let frame = frame_res.map_err(|_| GatewayFault::bad_request("INVALID_JSON"))?;
+            if let Ok(data) = frame.into_data() {
+                if bytes.len().saturating_add(data.len()) > limit {
+                    return Err(GatewayFault::new("REQUEST_TOO_LARGE", 413));
+                }
+                guard.reserve(data.len())?;
+                bytes.extend_from_slice(&data);
+            }
         }
-    })?;
+        Ok::<(), GatewayFault>(())
+    })
+    .await;
+    match read_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Err(GatewayFault::new("REQUEST_TIMEOUT", 408)),
+    }
     let text =
         std::str::from_utf8(&bytes).map_err(|_| GatewayFault::bad_request("INVALID_JSON"))?;
     let val: Value =

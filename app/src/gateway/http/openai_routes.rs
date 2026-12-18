@@ -11,7 +11,7 @@ use axum::http::{HeaderMap, Method};
 use axum::response::Response;
 use serde_json::Value;
 
-use super::{GatewayApp, json_response, model_routes, read_json_object};
+use super::{GatewayApp, json_response, model_routes};
 use crate::gateway::api_auth::ApiGrant;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::model_mapping::MappedTarget;
@@ -208,13 +208,20 @@ impl GatewayApp {
         let mode = normalized.model.mode_category.to_string();
         let fc = outcome.failovers.to_string();
         let att = outcome.attempts.to_string();
-        let extra = [
+        let disclosure = crate::openai::contract_compat::build_disclosure_headers(
+            &normalized,
+            outcome.turn.incomplete,
+        );
+        let mut extra: Vec<(&str, &str)> = vec![
             ("X-Request-Id", outcome.request_id.as_str()),
             ("X-Native-Mode", mode.as_str()),
             ("X-Thinking-Level", tl.as_str()),
             ("X-Gemini-Failover-Count", fc.as_str()),
             ("X-Gemini-Provider-Attempts", att.as_str()),
         ];
+        for (k, v) in &disclosure {
+            extra.push((*k, v.as_str()));
+        }
 
         let payload = if route == "responses" {
             build_responses_json(&outcome.turn)
@@ -254,7 +261,7 @@ impl GatewayApp {
                 let s = self.store.lock()?.settings();
                 usize::try_from(s.max_body_bytes).unwrap_or(usize::MAX)
             };
-            let parsed = read_json_object(headers, body, limit, false).await?;
+            let parsed = self.read_json_body(headers, body, limit, false).await?;
             let route = if path == "/v1/responses" {
                 "responses"
             } else {

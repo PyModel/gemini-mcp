@@ -41,6 +41,18 @@ for reference in ../src/gateway/state.mjs ../native-wire/consumer-tool-codec.mjs
     echo "SKIP Node comparison missing $reference" >&2
   fi
 done
+# Scrub inherited proxy and gateway/gemini env vars before running tests so host settings
+# cannot leak into loopback fixtures (preserving explicit GEMINI_REQUIRE_NODE_PARITY).
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+while IFS= read -r var; do
+  unset "$var"
+done < <(compgen -e GATEWAY_ || true)
+while IFS= read -r var; do
+  if [[ "$var" != "GEMINI_REQUIRE_NODE_PARITY" ]]; then
+    unset "$var"
+  fi
+done < <(compgen -e GEMINI_ || true)
+
 # Keep MSRV 1.89 in its own target dir and run sequentially so parallel
 # compilation/test runs cannot starve real-deadline loopback tests on CI runners.
 cargo test --workspace --locked

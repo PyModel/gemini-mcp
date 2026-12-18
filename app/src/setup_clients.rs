@@ -261,8 +261,8 @@ fn build_pi_writes(
             "name": "Gemini Neon (Gemini-mcp Rust)",
             "reasoning": true,
             "thinkingLevelMap": thinking_map,
-            "input": ["text"],
-            "contextWindow": 512_000,
+            "input": ["text", "image"],
+            "contextWindow": 256_000,
             "maxTokens": 65_536,
             "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
         }),
@@ -271,8 +271,8 @@ fn build_pi_writes(
             "name": "Gemini Carbon (Gemini-mcp Rust)",
             "reasoning": true,
             "thinkingLevelMap": thinking_map,
-            "input": ["text"],
-            "contextWindow": 512_000,
+            "input": ["text", "image"],
+            "contextWindow": 256_000,
             "maxTokens": 65_536,
             "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
         }),
@@ -281,8 +281,8 @@ fn build_pi_writes(
             "name": "Gemini Hydrogen (Gemini-mcp Rust)",
             "reasoning": true,
             "thinkingLevelMap": thinking_map,
-            "input": ["text"],
-            "contextWindow": 512_000,
+            "input": ["text", "image"],
+            "contextWindow": 256_000,
             "maxTokens": 65_536,
             "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
         }),
@@ -290,7 +290,7 @@ fn build_pi_writes(
             "id": "gemini-flash-lite",
             "name": "Gemini Flash Lite (Gemini-mcp Rust)",
             "reasoning": false,
-            "input": ["text"],
+            "input": ["text", "image"],
             "contextWindow": 128_000,
             "maxTokens": 32_768,
             "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
@@ -383,10 +383,9 @@ fn build_opencode_write(
             .or_insert_with(|| Value::String("https://opencode.ai/config.json".into()));
     }
 
-    // 1. mcp.servers["gemini-mcp"] (merge managed keys, reject incompatible non-objects)
+    // 1. mcp["gemini-mcp"] (OpenCode standard schema; merge managed keys, reject non-objects)
     let mcp_obj = require_object_field(&mut doc, "mcp")?;
-    let servers = require_object_field_in_map(mcp_obj, "servers")?;
-    let srv = require_object_field_in_map(servers, "gemini-mcp")?;
+    let srv = require_object_field_in_map(mcp_obj, "gemini-mcp")?;
     srv.insert("type".into(), Value::String("remote".into()));
     srv.insert("url".into(), Value::String(format!("{origin}/mcp")));
     let headers = require_object_field_in_map(srv, "headers")?;
@@ -395,78 +394,57 @@ fn build_opencode_write(
         Value::String(format!("Bearer {api_key}")),
     );
 
-    // 2. providers["gemini-mcp"] (preserve user custom models and extra settings)
-    let providers = require_object_field(&mut doc, "providers")?;
+    // 2. provider["gemini-mcp"] (preserve user custom models and extra options)
+    let providers = require_object_field(&mut doc, "provider")?;
     let prov = require_object_field_in_map(providers, "gemini-mcp")?;
     prov.entry("name".to_string())
         .or_insert_with(|| Value::String("Gemini-mcp (local Rust)".into()));
     prov.insert(
-        "package".into(),
-        Value::String("@opencode/ai/providers/openai-compatible".into()),
+        "npm".into(),
+        Value::String("@ai-sdk/openai-compatible".into()),
     );
-    let settings = require_object_field_in_map(prov, "settings")?;
-    settings.insert("baseURL".into(), Value::String(format!("{origin}/v1")));
-    settings.insert("apiKey".into(), Value::String(api_key.to_string()));
+    let options = require_object_field_in_map(prov, "options")?;
+    options.insert("baseURL".into(), Value::String(format!("{origin}/v1")));
+    options.insert("apiKey".into(), Value::String(api_key.to_string()));
 
-    let efforts = json!(["none", "minimal", "low", "medium", "high", "xhigh"]);
+    let modalities = json!({
+        "input": ["text", "image", "audio", "video", "pdf"],
+        "output": ["text"]
+    });
     let models = require_object_field_in_map(prov, "models")?;
     for (id, def) in [
         (
             "gemini-neon",
             json!({
-                "modelID": "gemini-neon",
                 "name": "Gemini Neon (Gemini-mcp)",
-                "capabilities": {
-                    "input": ["text"],
-                    "output": ["text"],
-                    "tools": true,
-                    "reasoning": { "supported": true, "effort": efforts }
-                },
+                "modalities": modalities,
                 "cost": { "input": 0, "output": 0 },
-                "limit": { "context": 512_000, "output": 65_536 }
+                "limit": { "context": 256_000, "output": 65_536 }
             }),
         ),
         (
             "gemini-carbon",
             json!({
-                "modelID": "gemini-carbon",
                 "name": "Gemini Carbon (Gemini-mcp)",
-                "capabilities": {
-                    "input": ["text"],
-                    "output": ["text"],
-                    "tools": true,
-                    "reasoning": { "supported": true, "effort": efforts }
-                },
+                "modalities": modalities,
                 "cost": { "input": 0, "output": 0 },
-                "limit": { "context": 512_000, "output": 65_536 }
+                "limit": { "context": 256_000, "output": 65_536 }
             }),
         ),
         (
             "gemini-hydrogen",
             json!({
-                "modelID": "gemini-hydrogen",
                 "name": "Gemini Hydrogen (Gemini-mcp)",
-                "capabilities": {
-                    "input": ["text"],
-                    "output": ["text"],
-                    "tools": true,
-                    "reasoning": { "supported": true, "effort": efforts }
-                },
+                "modalities": modalities,
                 "cost": { "input": 0, "output": 0 },
-                "limit": { "context": 512_000, "output": 65_536 }
+                "limit": { "context": 256_000, "output": 65_536 }
             }),
         ),
         (
             "gemini-flash-lite",
             json!({
-                "modelID": "gemini-flash-lite",
                 "name": "Gemini Flash Lite (Gemini-mcp)",
-                "capabilities": {
-                    "input": ["text"],
-                    "output": ["text"],
-                    "tools": true,
-                    "reasoning": { "supported": false }
-                },
+                "modalities": modalities,
                 "cost": { "input": 0, "output": 0 },
                 "limit": { "context": 128_000, "output": 32_768 }
             }),
@@ -763,8 +741,8 @@ mod tests {
         fs::write(
             home.join(".config/opencode/opencode.json"),
             r#"{
-              "mcp": { "servers": { "keep": { "type": "local", "command": ["echo"] }, "gemini-mcp": { "customHeader": true } } },
-              "providers": { "keep_p": {}, "gemini-mcp": { "settings": { "customTimeout": 42 }, "models": { "my-custom": { "modelID": "my-custom" } } } }
+              "mcp": { "keep": { "type": "local", "command": ["echo"] }, "gemini-mcp": { "customHeader": true } },
+              "provider": { "keep_p": {}, "gemini-mcp": { "options": { "customTimeout": 42 }, "models": { "my-custom": { "name": "My Custom" } } } }
             }"#,
         )
         .unwrap();
@@ -812,17 +790,14 @@ mod tests {
             &fs::read_to_string(home.join(".config/opencode/opencode.json")).unwrap(),
         )
         .unwrap();
+        assert_eq!(oc["mcp"]["gemini-mcp"]["customHeader"], json!(true));
         assert_eq!(
-            oc["mcp"]["servers"]["gemini-mcp"]["customHeader"],
-            json!(true)
-        );
-        assert_eq!(
-            oc["providers"]["gemini-mcp"]["settings"]["customTimeout"],
+            oc["provider"]["gemini-mcp"]["options"]["customTimeout"],
             json!(42)
         );
         assert_eq!(
-            oc["providers"]["gemini-mcp"]["models"]["my-custom"]["modelID"],
-            json!("my-custom")
+            oc["provider"]["gemini-mcp"]["models"]["my-custom"]["name"],
+            json!("My Custom")
         );
 
         // A-024: malformed final config leaves earlier files untouched and creates no key
@@ -837,7 +812,7 @@ mod tests {
         .unwrap();
         fs::write(
             bad_home.join(".config/opencode/opencode.json"),
-            r#"{"mcp":{"servers":"not-an-object"}}"#,
+            r#"{"mcp":"not-an-object"}"#,
         )
         .unwrap();
         let err = apply_setup_clients(&SetupOptions {

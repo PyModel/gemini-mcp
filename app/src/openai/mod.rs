@@ -3,8 +3,10 @@
 #![forbid(unsafe_code)]
 
 pub mod contract;
+pub(crate) mod contract_compat;
 pub mod media_parts;
 pub mod media_validate;
+mod media_validate_img;
 pub mod models;
 pub mod response;
 pub mod stop_filter;

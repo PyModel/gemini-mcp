@@ -320,6 +320,29 @@ pub fn parse_downgrade_backoff_retries_env(raw: Option<&str>) -> Result<Option<u
     Ok(Some(n))
 }
 
+/// Parses `GATEWAY_HTTP2_PING_INTERVAL_MS` (`0` disables PING; `1000..=300000` ms).
+pub fn parse_http2_ping_interval_ms(
+    env: &EnvSnapshot,
+) -> Result<Option<std::time::Duration>, GatewayFault> {
+    let Some(raw) = env.get("GATEWAY_HTTP2_PING_INTERVAL_MS") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let Ok(ms) = trimmed.parse::<u64>() else {
+        return Err(GatewayFault::new("INVALID_HTTP2_PING_INTERVAL", 500));
+    };
+    if ms == 0 {
+        return Ok(Some(std::time::Duration::ZERO));
+    }
+    if (1_000..=300_000).contains(&ms) {
+        return Ok(Some(std::time::Duration::from_millis(ms)));
+    }
+    Err(GatewayFault::new("INVALID_HTTP2_PING_INTERVAL", 500))
+}
+
 /// Parses `GATEWAY_DEFAULT_THINKING_LEVEL` (`auto`, `off`, `low`, `medium` or `high`).
 pub fn parse_default_thinking_level_env(
     raw: Option<&str>,

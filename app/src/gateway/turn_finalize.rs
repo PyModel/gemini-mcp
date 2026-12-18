@@ -82,10 +82,31 @@ pub(crate) fn finalize_turn_result(
         extracted.visible_text = validate_structured_output_text(&extracted.visible_text, rf)?;
     }
 
+    let reasoning_bytes = reasoning_content
+        .filter(|_| normalized.reasoning_output == ReasoningOutput::Return)
+        .map_or(0, |s| s.trim().len());
+    let tool_bytes: usize = extracted
+        .tool_calls
+        .iter()
+        .map(|c| {
+            let name_len = c
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .map_or(0, str::len);
+            let args_len = c
+                .pointer("/function/arguments")
+                .and_then(Value::as_str)
+                .map_or(0, str::len);
+            name_len.saturating_add(args_len)
+        })
+        .sum();
+    let total_output_bytes = output_bytes
+        .saturating_add(reasoning_bytes)
+        .saturating_add(tool_bytes);
     let usage = openai_usage_rs::port::estimate_usage(&json!({
         "promptChars": prompt_chars,
         "imageCount": normalized.image_count,
-        "outputBytes": output_bytes,
+        "outputBytes": total_output_bytes,
     }))
     .ok();
 

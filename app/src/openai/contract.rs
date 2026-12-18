@@ -5,6 +5,8 @@
 use serde_json::{Map, Value};
 
 use crate::gateway::error::GatewayFault;
+pub use crate::openai::contract_compat::DisclosureFlags;
+use crate::openai::contract_compat::validate_compat_fields;
 use crate::openai::models::{
     ModelSpec, has_youtube_url_in_user_content, is_native_search_allowed,
     is_native_youtube_allowed, resolve_native_model_alias,
@@ -122,6 +124,8 @@ pub struct NormalizedChatRequest {
     pub stop_sequences: Vec<String>,
     /// Model name responses echo instead of the native ID: the alias of a mapped request.
     pub response_model: Option<String>,
+    /// Accepted-but-ignored generation controls disclosed via response headers.
+    pub disclosure: DisclosureFlags,
 }
 
 impl NormalizedChatRequest {
@@ -366,6 +370,7 @@ pub fn normalize_chat_request_with_policy(
     }
 
     validate_unsupported_generation_controls(obj)?;
+    let disclosure = validate_compat_fields(obj, false)?;
     let stop_sequences = parse_stop_sequences(obj.get("stop"))?;
 
     let response_format = match obj.get("response_format") {
@@ -443,6 +448,7 @@ pub fn normalize_chat_request_with_policy(
         requested_reasoning_effort,
         reasoning_output: policy.reasoning_output(),
         stop_sequences,
+        disclosure,
     })
 }
 
@@ -474,6 +480,7 @@ pub fn normalize_responses_request_with_policy(
     }
 
     validate_unsupported_generation_controls(obj)?;
+    let disclosure = validate_compat_fields(obj, true)?;
 
     let response_format = match obj.get("text") {
         Some(text) => validate_responses_text(text)?,
@@ -514,7 +521,12 @@ pub fn normalize_responses_request_with_policy(
                 }
                 if matches!(
                     io.get("type").and_then(Value::as_str),
-                    Some("function_call" | "function_call_output" | "custom_tool_call_output")
+                    Some(
+                        "function_call"
+                            | "custom_tool_call"
+                            | "function_call_output"
+                            | "custom_tool_call_output"
+                    )
                 ) {
                     has_tool_history = true;
                 }
@@ -556,6 +568,7 @@ pub fn normalize_responses_request_with_policy(
         requested_reasoning_effort,
         reasoning_output: policy.reasoning_output(),
         stop_sequences: Vec::new(),
+        disclosure,
     })
 }
 

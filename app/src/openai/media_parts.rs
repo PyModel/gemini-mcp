@@ -7,7 +7,7 @@ use crate::gateway::error::GatewayFault;
 use crate::openai::media_validate::{
     MAX_IMAGE_URL_BYTES, MAX_MEDIA_ATTACHMENTS, MAX_TOTAL_MEDIA_BYTES, audio_format_to_mime,
     canonical_video_mime, decode_strict_base64, is_supported_image_mime,
-    validate_document_filename, validate_image_bytes, validate_media_container,
+    validate_and_trim_image_bytes, validate_document_filename, validate_media_container,
 };
 use crate::wire::robin::{attachment_extension_for_mime, attachment_kind_for_mime};
 
@@ -69,8 +69,9 @@ pub fn decode_inline_image_data_url(raw: &str) -> Result<ValidatedReferenceImage
     if !is_supported_image_mime(mime) {
         return Err(GatewayFault::bad_request("INVALID_IMAGE_DATA_URL"));
     }
-    let bytes = decode_strict_base64(b64, "INVALID_IMAGE_DATA_URL", "IMAGE_TOO_LARGE")?;
-    let (width, height) = validate_image_bytes(&bytes, mime)?;
+    let mut bytes = decode_strict_base64(b64, "INVALID_IMAGE_DATA_URL", "IMAGE_TOO_LARGE")?;
+    let (width, height, trimmed_len) = validate_and_trim_image_bytes(&bytes, mime)?;
+    bytes.truncate(trimmed_len);
     Ok(ValidatedReferenceImage {
         mime_type: mime.to_string(),
         bytes,
@@ -249,7 +250,7 @@ pub fn validate_chat_media_parts(messages: &[Value]) -> Result<MediaContractSumm
                         .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_URL"))?;
                     check_allowed_part_keys(io, &["url", "detail"], "image_url")?;
                     if let Some(detail) = io.get("detail")
-                        && detail.as_str() != Some("auto")
+                        && !matches!(detail.as_str(), Some("auto" | "high" | "low"))
                     {
                         return Err(GatewayFault::bad_request("UNSUPPORTED_IMAGE_DETAIL"));
                     }
@@ -412,7 +413,7 @@ pub fn validate_responses_media_parts(
                 }
                 check_allowed_part_keys(part, &["type", "image_url", "detail"], "input_image")?;
                 if let Some(detail) = part.get("detail")
-                    && detail.as_str() != Some("auto")
+                    && !matches!(detail.as_str(), Some("auto" | "high" | "low"))
                 {
                     return Err(GatewayFault::bad_request("UNSUPPORTED_IMAGE_DETAIL"));
                 }
@@ -471,6 +472,15 @@ pub fn validate_responses_media_parts(
             continue;
         };
         let etype = eo.get("type").and_then(Value::as_str).unwrap_or("");
+        if etype == "reasoning" {
+            continue;
+        }
+        if etype == "input_text" {
+            if eo.get("text").is_some_and(|t| !t.is_string()) {
+                return Err(GatewayFault::bad_request("INVALID_JSON"));
+            }
+            continue;
+        }
         if matches!(
             etype,
             "input_audio" | "video_url" | "file" | "image_url" | "input_image" | "input_file"
@@ -481,7 +491,7 @@ pub fn validate_responses_media_parts(
         let is_tool_out = matches!(etype, "function_call_output" | "custom_tool_call_output");
         let role = match eo.get("role").and_then(Value::as_str) {
             Some(r) => r,
-            None if is_tool_out || etype == "function_call" => "user",
+            None if is_tool_out || matches!(etype, "function_call" | "custom_tool_call") => "user",
             None => return Err(GatewayFault::bad_request("UNSUPPORTED_ROLE")),
         };
         if let Some(parts) = eo.get("content").and_then(Value::as_array) {
@@ -512,7 +522,7 @@ pub fn matches_attachment_kind(mime: &str, expected_kind: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::openai::media_validate::{crc32, has_canonical_base64_tail};
+    use crate::openai::media_validate::{crc32, has_canonical_base64_tail, validate_image_bytes};
 
     fn minimal_png_1x1() -> Vec<u8> {
         let mut out = b"\x89PNG\r\n\x1a\n".to_vec();

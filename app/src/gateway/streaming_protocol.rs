@@ -5,8 +5,8 @@ use bytes::Bytes;
 use serde_json::{Map, Value, json};
 
 use crate::gateway::anthropic_codec::{
-    ActiveBlock, anthropic_error_type, emit_anthropic_text, emit_anthropic_thinking,
-    finish_anthropic_stream, format_anthropic_sse,
+    ActiveBlock, ActiveBlockKind, anthropic_error_type, emit_anthropic_text,
+    emit_anthropic_thinking, finish_anthropic_stream, format_anthropic_sse,
 };
 use crate::gateway::error::GatewayFault;
 use crate::gateway::state::TokenTally;
@@ -72,7 +72,13 @@ impl StreamProtocol {
 
     pub(crate) const fn can_failover_before_output(&self) -> bool {
         match self {
-            Self::Anthropic { active_block, .. } => active_block.is_none(),
+            Self::Anthropic { active_block, .. } => matches!(
+                active_block,
+                None | Some(ActiveBlock {
+                    kind: ActiveBlockKind::Thinking,
+                    ..
+                })
+            ),
             Self::OpenAiChat { .. } | Self::OpenAiResponses { .. } | Self::Vertex { .. } => true,
         }
     }
@@ -134,24 +140,28 @@ impl StreamProtocol {
                 resp_seq,
                 ..
             } => {
+                let resp_obj = json!({
+                    "id": resp_id,
+                    "object": "response",
+                    "created_at": created,
+                    "status": "in_progress",
+                    "error": Value::Null,
+                    "incomplete_details": Value::Null,
+                    "model": model_id,
+                    "output": [],
+                    "usage": Value::Null,
+                    "parallel_tool_calls": parallel_tool_calls,
+                });
                 let mut created_ev = Map::new();
-                created_ev.insert(
-                    "response".into(),
-                    json!({
-                        "id": resp_id,
-                        "object": "response",
-                        "created_at": created,
-                        "status": "in_progress",
-                        "error": Value::Null,
-                        "incomplete_details": Value::Null,
-                        "model": model_id,
-                        "output": [],
-                        "usage": Value::Null,
-                        "parallel_tool_calls": parallel_tool_calls,
-                    }),
-                );
+                created_ev.insert("response".into(), resp_obj.clone());
                 let evt = format_responses_event("response.created", resp_seq, created_ev);
-                sse.send(Bytes::from(evt)).await
+                if !sse.send(Bytes::from(evt)).await {
+                    return false;
+                }
+                let mut in_prog_ev = Map::new();
+                in_prog_ev.insert("response".into(), resp_obj);
+                let prog_evt = format_responses_event("response.in_progress", resp_seq, in_prog_ev);
+                sse.send(Bytes::from(prog_evt)).await
             }
             Self::Anthropic {
                 msg_id,

@@ -174,25 +174,28 @@ pub async fn complete_login_flow_remote(
         None
     };
 
-    // Check 64-account limit and cross-account subject deduplication before committing.
-    if let Some((_, ref got_sub)) = identity {
+    // Check 64-account limit unconditionally (even when identity is unavailable) and
+    // cross-account subject deduplication before committing.
+    {
         let store = store_mu.lock()?;
-        let conflicting = store.data.accounts.iter().any(|a| {
-            let aid = a.get("id").and_then(Value::as_str);
-            let sub = a
-                .get("googleSubject")
-                .or_else(|| a.get("subject"))
-                .and_then(Value::as_str);
-            sub == Some(got_sub.as_str()) && aid != flow.account_id.as_deref()
-        });
-        if conflicting {
-            guard.disarm();
-            accounts_mu.lock()?.fail_flow_with_code(
-                flow_id,
-                Some("DUPLICATE_GOOGLE_ACCOUNT"),
-                abort_listener,
-            );
-            return Err(GatewayFault::new("DUPLICATE_GOOGLE_ACCOUNT", 409));
+        if let Some((_, ref got_sub)) = identity {
+            let conflicting = store.data.accounts.iter().any(|a| {
+                let aid = a.get("id").and_then(Value::as_str);
+                let sub = a
+                    .get("googleSubject")
+                    .or_else(|| a.get("subject"))
+                    .and_then(Value::as_str);
+                sub == Some(got_sub.as_str()) && aid != flow.account_id.as_deref()
+            });
+            if conflicting {
+                guard.disarm();
+                accounts_mu.lock()?.fail_flow_with_code(
+                    flow_id,
+                    Some("DUPLICATE_GOOGLE_ACCOUNT"),
+                    abort_listener,
+                );
+                return Err(GatewayFault::new("DUPLICATE_GOOGLE_ACCOUNT", 409));
+            }
         }
         if flow.account_id.is_none() && store.data.accounts.len() >= 64 {
             guard.disarm();

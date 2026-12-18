@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use crate::gateway::api_auth::UsageCredit;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::generate_timeouts::stream_grpc_timeout_ceiling;
-use crate::gateway::http::{GatewayApp, json_response, read_json_object};
+use crate::gateway::http::{GatewayApp, json_response};
 use crate::gateway::pool::AccountPool;
 use crate::gateway::provider::{
     StreamOpenContext, execute_chat_turn, open_streaming_candidate, prepare_chat_turn,
@@ -102,7 +102,7 @@ impl GatewayApp {
 
         let settings = self.store.lock()?.settings();
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(1_048_576);
-        let raw_body = read_json_object(headers, body, limit, true).await?;
+        let raw_body = self.read_json_body(headers, body, limit, true).await?;
         let is_stream = parsed_route.action == VertexAction::StreamGenerateContent;
         let mapped = self.mapped_model(&parsed_route.raw_model)?;
         let raw_model = mapped

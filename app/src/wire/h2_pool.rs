@@ -26,6 +26,7 @@ use crate::wire::transport::{
 
 const MAX_POOLED_CONNS: usize = 32;
 const IDLE_CONN_TTL: Duration = Duration::from_secs(60);
+const MAX_CONN_AGE: Duration = Duration::from_secs(120);
 pub(super) const H2_INITIAL_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 pub(super) const H2_INITIAL_CONN_WINDOW: u32 = 8 * 1024 * 1024;
 pub(super) const H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
@@ -98,10 +99,18 @@ pub(super) struct H2PoolKey {
     host: String,
     port: u16,
     proxy_fingerprint: Option<[u8; 32]>,
+    ping_interval_ms: u64,
+    stall_watchdog_ms: u64,
 }
 
 impl H2PoolKey {
-    pub(super) fn new(scheme: &str, host: &str, port: u16, proxy: Option<&ProxyConfig>) -> Self {
+    pub(super) fn new(
+        scheme: &str,
+        host: &str,
+        port: u16,
+        proxy: Option<&ProxyConfig>,
+        keepalive: H2Keepalive,
+    ) -> Self {
         let proxy_fingerprint = proxy.map(|p| {
             let mut h = Sha256::new();
             h.update(p.scheme.as_bytes());
@@ -123,6 +132,10 @@ impl H2PoolKey {
             host: host.to_string(),
             port,
             proxy_fingerprint,
+            ping_interval_ms: u64::try_from(keepalive.ping_interval.as_millis())
+                .unwrap_or(u64::MAX),
+            stall_watchdog_ms: u64::try_from(keepalive.stall_watchdog.as_millis())
+                .unwrap_or(u64::MAX),
         }
     }
 }
@@ -178,6 +191,10 @@ impl PooledH2Handle {
 
     fn is_alive(&self) -> bool {
         !self.closed.load(Ordering::Acquire)
+    }
+
+    fn is_reusable(&self) -> bool {
+        self.is_alive() && self.opened_at.elapsed() < MAX_CONN_AGE
     }
 
     fn last_activity_elapsed(&self) -> Duration {
@@ -248,7 +265,7 @@ fn pool_state() -> &'static Mutex<PoolState> {
 pub(super) fn acquire_or_join_dial(key: &H2PoolKey) -> Option<PoolAcquire> {
     let mut state = pool_state().lock().ok()?;
     if let Some(handle) = state.conns.get(key) {
-        if handle.is_alive() {
+        if handle.is_reusable() {
             let guard = handle.acquire_stream_guard();
             return Some(PoolAcquire::Ready(handle.clone(), guard));
         }
@@ -273,6 +290,18 @@ pub(super) fn evict_pooled_handle(key: &H2PoolKey, handle_id: u64) {
     }
 }
 
+/// Evicts all pooled HTTP/2 handles for `target`'s origin so a transport retry dials fresh.
+pub(crate) fn evict_all_for_origin(target: &Url) {
+    if let (Some(host), Some(port)) = (target.host_str(), target.port_or_known_default())
+        && let Ok(mut state) = pool_state().lock()
+    {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        state
+            .conns
+            .retain(|k, _| !(k.scheme == target.scheme() && k.host == bare && k.port == port));
+    }
+}
+
 /// Publishes a newly dialed handle into the pool, atomically acquires the leader's
 /// `ActiveStreamGuard`, removes the singleflight dial marker, and wakes all waiting peers.
 pub(super) fn finish_dial_and_acquire(
@@ -281,7 +310,7 @@ pub(super) fn finish_dial_and_acquire(
 ) -> ActiveStreamGuard {
     let active_guard = handle.acquire_stream_guard();
     if let Ok(mut state) = pool_state().lock() {
-        state.conns.retain(|_, h| h.is_alive());
+        state.conns.retain(|_, h| h.is_reusable());
         if state.conns.len() >= MAX_POOLED_CONNS && !state.conns.contains_key(&dial_guard.key) {
             let evict_key = state
                 .conns
@@ -409,16 +438,40 @@ where
                 return;
             };
             let ttl_ms = u64::try_from(IDLE_CONN_TTL.as_millis()).unwrap_or(u64::MAX);
+            let ping_ms = u64::try_from(keepalive.ping_interval.as_millis()).unwrap_or(u64::MAX);
+            let idle_poll = if keepalive.ping_interval.is_zero() {
+                IDLE_CONN_TTL.min(Duration::from_secs(15))
+            } else {
+                keepalive.ping_interval
+            };
             loop {
-                tokio::time::sleep(keepalive.ping_interval).await;
+                tokio::time::sleep(idle_poll).await;
                 if ka_active.load(Ordering::Acquire) > 0 {
+                    if keepalive.ping_interval.is_zero() {
+                        continue;
+                    }
+                    let now_ms = u64::try_from(opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
                     let before_ms = ka_inbound.load(Ordering::Relaxed);
+                    let idle_elapsed = now_ms.saturating_sub(before_ms);
+                    if idle_elapsed < ping_ms {
+                        let rem = ping_ms.saturating_sub(idle_elapsed);
+                        tokio::time::sleep(Duration::from_millis(rem)).await;
+                        let recheck_ms =
+                            u64::try_from(opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        if ka_active.load(Ordering::Acquire) == 0
+                            || recheck_ms.saturating_sub(ka_inbound.load(Ordering::Relaxed))
+                                < ping_ms
+                        {
+                            continue;
+                        }
+                    }
+                    let pre_ping_ms = ka_inbound.load(Ordering::Relaxed);
                     let pong =
                         tokio::time::timeout(keepalive.stall_watchdog, pp.ping(h2::Ping::opaque()))
                             .await;
                     match pong {
                         Ok(Ok(_)) => {}
-                        Err(_) if ka_inbound.load(Ordering::Relaxed) != before_ms => {}
+                        Err(_) if ka_inbound.load(Ordering::Relaxed) != pre_ping_ms => {}
                         _ => break,
                     }
                 } else {
@@ -909,7 +962,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn singleflight_shares_upstream_dial_failure_with_waiters_and_allows_fresh_retry() {
-        let key = H2PoolKey::new("https", "dial-fail-test.invalid", 443, None);
+        let key = H2PoolKey::new(
+            "https",
+            "dial-fail-test.invalid",
+            443,
+            None,
+            H2Keepalive::default(),
+        );
         let PoolAcquire::Dial(leader_guard) = acquire_or_join_dial(&key).unwrap() else {
             panic!("first caller must own the singleflight dial");
         };

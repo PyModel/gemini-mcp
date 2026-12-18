@@ -13,6 +13,8 @@ pub use crate::openai::media_parts::{
     normalize_reference_images, validate_chat_media_parts, validate_responses_media_parts,
 };
 
+pub use crate::openai::media_validate_img::{validate_and_trim_image_bytes, validate_image_bytes};
+
 pub const MAX_MEDIA_ATTACHMENTS: usize = 256;
 pub const MAX_MEDIA_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_TOTAL_MEDIA_BYTES: usize = 256 * 1024 * 1024;
@@ -26,7 +28,7 @@ pub const MAX_IMAGE_DIMENSION: u32 = 32_768;
 pub const MAX_IMAGE_PIXELS: u64 = 40_000_000;
 pub const MAX_GIF_BLOCKS: usize = 16_384;
 pub const MAX_GIF_SUBBLOCKS: usize = 262_144;
-const MAX_PNG_WEBP_CHUNKS: usize = 2048;
+pub(super) const MAX_PNG_WEBP_CHUNKS: usize = 2048;
 
 const fn crc32_entry(i: u32) -> u32 {
     let mut c = i;
@@ -229,22 +231,22 @@ pub fn decode_strict_base64(
     Ok(decoded)
 }
 
-fn read_u16_be(bytes: &[u8], off: usize) -> Option<u16> {
+pub(super) fn read_u16_be(bytes: &[u8], off: usize) -> Option<u16> {
     let slice = bytes.get(off..off.checked_add(2)?)?;
     <[u8; 2]>::try_from(slice).ok().map(u16::from_be_bytes)
 }
 
-fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+pub(super) fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
     let slice = bytes.get(off..off.checked_add(2)?)?;
     <[u8; 2]>::try_from(slice).ok().map(u16::from_le_bytes)
 }
 
-fn read_u32_be(bytes: &[u8], off: usize) -> Option<u32> {
+pub(super) fn read_u32_be(bytes: &[u8], off: usize) -> Option<u32> {
     let slice = bytes.get(off..off.checked_add(4)?)?;
     <[u8; 4]>::try_from(slice).ok().map(u32::from_be_bytes)
 }
 
-fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+pub(super) fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
     let slice = bytes.get(off..off.checked_add(4)?)?;
     <[u8; 4]>::try_from(slice).ok().map(u32::from_le_bytes)
 }
@@ -254,458 +256,11 @@ fn read_u64_be(bytes: &[u8], off: usize) -> Option<u64> {
     <[u8; 8]>::try_from(slice).ok().map(u64::from_be_bytes)
 }
 
-fn read_u24_le(bytes: &[u8], off: usize) -> Option<u32> {
+pub(super) fn read_u24_le(bytes: &[u8], off: usize) -> Option<u32> {
     let b0 = u32::from(*bytes.get(off)?);
     let b1 = u32::from(*bytes.get(off.checked_add(1)?)?);
     let b2 = u32::from(*bytes.get(off.checked_add(2)?)?);
     Some(b0 | (b1 << 8) | (b2 << 16))
-}
-
-fn check_dimensions(width: u32, height: u32) -> Result<(u32, u32), GatewayFault> {
-    if width == 0 || height == 0 {
-        return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-    }
-    if width > MAX_IMAGE_DIMENSION
-        || height > MAX_IMAGE_DIMENSION
-        || u64::from(width).saturating_mul(u64::from(height)) > MAX_IMAGE_PIXELS
-    {
-        return Err(GatewayFault::new("IMAGE_DIMENSIONS_TOO_LARGE", 413));
-    }
-    Ok((width, height))
-}
-
-/// Structurally validates image bytes (`image/png`, `image/jpeg`, `image/webp`, `image/gif`)
-/// and returns `(width, height)` without decoding pixels.
-pub fn validate_image_bytes(bytes: &[u8], mime: &str) -> Result<(u32, u32), GatewayFault> {
-    if bytes.is_empty() {
-        return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-    }
-    if bytes.len() > MAX_MEDIA_BYTES {
-        return Err(GatewayFault::new("IMAGE_TOO_LARGE", 413));
-    }
-    let (w, h) = match mime {
-        "image/png" => validate_png(bytes)?,
-        "image/jpeg" => validate_jpeg(bytes)?,
-        "image/webp" => validate_webp(bytes)?,
-        "image/gif" => validate_gif(bytes)?,
-        _ => return Err(GatewayFault::bad_request("UNSUPPORTED_IMAGE_FORMAT")),
-    };
-    check_dimensions(w, h)
-}
-
-fn validate_png(bytes: &[u8]) -> Result<(u32, u32), GatewayFault> {
-    const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
-    if bytes.len() < 57
-        || !bytes.starts_with(PNG_MAGIC)
-        || read_u32_be(bytes, 8) != Some(13)
-        || bytes.get(12..16) != Some(b"IHDR".as_slice())
-    {
-        return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-    }
-    let mut offset = 8usize;
-    let mut ended = false;
-    let mut chunks = 0usize;
-    let mut has_data = false;
-    while offset.saturating_add(12) <= bytes.len() {
-        chunks += 1;
-        if chunks > MAX_PNG_WEBP_CHUNKS {
-            return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-        }
-        let len_u32 = read_u32_be(bytes, offset)
-            .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?;
-        let length = usize::try_from(len_u32)
-            .map_err(|_| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?;
-        let ctype = bytes
-            .get(offset + 4..offset + 8)
-            .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?;
-        if !ctype.iter().all(u8::is_ascii_alphabetic)
-            || length > bytes.len().saturating_sub(offset + 12)
-        {
-            return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-        }
-        if matches!(ctype, b"acTL" | b"fcTL" | b"fdAT") {
-            return Err(GatewayFault::bad_request("UNSUPPORTED_ANIMATED_IMAGE"));
-        }
-        if ctype == b"IHDR" && offset != 8 {
-            return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-        }
-        let crc_end = offset + 8 + length;
-        let crc_slice = bytes
-            .get(offset + 4..crc_end)
-            .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?;
-        let expected_crc = read_u32_be(bytes, crc_end)
-            .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?;
-        if expected_crc != crc32(crc_slice) {
-            return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-        }
-        if ctype == b"IDAT" && length > 0 {
-            has_data = true;
-        }
-        offset = crc_end + 4;
-        if ctype == b"IEND" {
-            if length != 0 || offset != bytes.len() || !has_data {
-                return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-            }
-            ended = true;
-            break;
-        }
-    }
-    if !ended {
-        return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-    }
-    let w =
-        read_u32_be(bytes, 16).ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?;
-    let h =
-        read_u32_be(bytes, 20).ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?;
-    Ok((w, h))
-}
-
-fn validate_jpeg(bytes: &[u8]) -> Result<(u32, u32), GatewayFault> {
-    if bytes.len() < 12
-        || bytes.first() != Some(&0xff)
-        || bytes.get(1) != Some(&0xd8)
-        || bytes.get(bytes.len() - 2) != Some(&0xff)
-        || bytes.last() != Some(&0xd9)
-    {
-        return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-    }
-    let mut offset = 2usize;
-    let mut result: Option<(u32, u32)> = None;
-    while offset.saturating_add(4) <= bytes.len() {
-        if bytes.get(offset) != Some(&0xff) {
-            return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-        }
-        offset += 1;
-        while bytes.get(offset) == Some(&0xff) {
-            offset += 1;
-        }
-        let Some(&marker) = bytes.get(offset) else {
-            return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-        };
-        offset += 1;
-        if marker == 0xd9 {
-            break;
-        }
-        if marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
-            continue;
-        }
-        let seg_len = usize::from(
-            read_u16_be(bytes, offset)
-                .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?,
-        );
-        if seg_len < 2 || seg_len > bytes.len().saturating_sub(offset) {
-            return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-        }
-        if marker == 0xda {
-            let Some(dims) = result else {
-                return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-            };
-            if seg_len < 6 || offset + seg_len >= bytes.len() - 2 {
-                return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-            }
-            return Ok(dims);
-        }
-        if matches!(
-            marker,
-            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
-        ) {
-            let comps = usize::from(
-                *bytes
-                    .get(offset + 7)
-                    .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?,
-            );
-            if result.is_some() || seg_len < 8 || comps == 0 || seg_len != 8 + 3 * comps {
-                return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-            }
-            let h = u32::from(
-                read_u16_be(bytes, offset + 3)
-                    .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?,
-            );
-            let w = u32::from(
-                read_u16_be(bytes, offset + 5)
-                    .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?,
-            );
-            result = Some((w, h));
-        }
-        offset += seg_len;
-    }
-    Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"))
-}
-
-fn validate_webp(bytes: &[u8]) -> Result<(u32, u32), GatewayFault> {
-    if bytes.len() < 26
-        || bytes.get(0..4) != Some(b"RIFF".as_slice())
-        || bytes.get(8..12) != Some(b"WEBP".as_slice())
-    {
-        return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-    }
-    let riff_size = read_u32_le(bytes, 4)
-        .and_then(|s| usize::try_from(s).ok())
-        .and_then(|s| s.checked_add(8))
-        .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?;
-    if riff_size != bytes.len() {
-        return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-    }
-    let mut offset = 12usize;
-    let mut chunks = 0usize;
-    let mut canvas: Option<(u32, u32)> = None;
-    let mut pixels: Option<(u32, u32)> = None;
-    while offset.saturating_add(8) <= bytes.len() {
-        chunks += 1;
-        if chunks > MAX_PNG_WEBP_CHUNKS {
-            return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-        }
-        let kind = bytes
-            .get(offset..offset + 4)
-            .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?;
-        let size = read_u32_le(bytes, offset + 4)
-            .and_then(|s| usize::try_from(s).ok())
-            .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?;
-        let start = offset + 8;
-        let padded = size
-            .checked_add(size & 1)
-            .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?;
-        let next = start
-            .checked_add(padded)
-            .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?;
-        if size > bytes.len().saturating_sub(start) || next > bytes.len() {
-            return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-        }
-        if kind == b"ANIM" || kind == b"ANMF" {
-            return Err(GatewayFault::bad_request("UNSUPPORTED_ANIMATED_IMAGE"));
-        }
-        if kind == b"VP8X" {
-            if offset != 12 || size != 10 {
-                return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-            }
-            let flags = *bytes
-                .get(start)
-                .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?;
-            if (flags & 2) != 0 {
-                return Err(GatewayFault::bad_request("UNSUPPORTED_ANIMATED_IMAGE"));
-            }
-            let cw = read_u24_le(bytes, start + 4)
-                .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?
-                .saturating_add(1);
-            let ch = read_u24_le(bytes, start + 7)
-                .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?
-                .saturating_add(1);
-            canvas = Some((cw, ch));
-        } else if kind == b"VP8 " || kind == b"VP8L" {
-            if pixels.is_some() || (canvas.is_none() && offset != 12) {
-                return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-            }
-            if kind == b"VP8 "
-                && size >= 10
-                && bytes.get(start).is_some_and(|&b| (b & 1) == 0)
-                && bytes.get(start + 3..start + 6) == Some(&[0x9d, 0x01, 0x2a][..])
-            {
-                let pw = u32::from(
-                    read_u16_le(bytes, start + 6)
-                        .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?
-                        & 0x3fff,
-                );
-                let ph = u32::from(
-                    read_u16_le(bytes, start + 8)
-                        .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?
-                        & 0x3fff,
-                );
-                pixels = Some((pw, ph));
-            } else if kind == b"VP8L" && size >= 5 && bytes.get(start) == Some(&0x2f) {
-                let b1 = u32::from(
-                    *bytes
-                        .get(start + 1)
-                        .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?,
-                );
-                let b2 = u32::from(
-                    *bytes
-                        .get(start + 2)
-                        .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?,
-                );
-                let b3 = u32::from(
-                    *bytes
-                        .get(start + 3)
-                        .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?,
-                );
-                let b4 = u32::from(
-                    *bytes
-                        .get(start + 4)
-                        .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?,
-                );
-                let pw = 1 + b1 + ((b2 & 0x3f) << 8);
-                let ph = 1 + (b2 >> 6) + (b3 << 2) + ((b4 & 0x0f) << 10);
-                pixels = Some((pw, ph));
-            } else {
-                return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-            }
-        }
-        offset = next;
-    }
-    let Some(px) = pixels else {
-        return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-    };
-    if offset != bytes.len() || canvas.is_some_and(|c| c != px) {
-        return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-    }
-    Ok(px)
-}
-
-/// Bounded zero-dependency GIF87a/GIF89a structural validator.
-fn validate_gif(bytes: &[u8]) -> Result<(u32, u32), GatewayFault> {
-    if bytes.len() < 26 {
-        return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-    }
-    let header = bytes.get(0..6);
-    if header != Some(b"GIF87a".as_slice()) && header != Some(b"GIF89a".as_slice()) {
-        return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-    }
-    let width = u32::from(
-        read_u16_le(bytes, 6).ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?,
-    );
-    let height = u32::from(
-        read_u16_le(bytes, 8).ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?,
-    );
-    let packed = *bytes
-        .get(10)
-        .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?;
-    if width == 0 || height == 0 {
-        return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-    }
-    let gct_bytes = if (packed & 0x80) != 0 {
-        3usize << usize::from((packed & 0x07) + 1)
-    } else {
-        0
-    };
-    let mut offset = 13usize.saturating_add(gct_bytes);
-    if offset >= bytes.len() {
-        return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-    }
-    let mut blocks = 0usize;
-    let mut sub_blocks = 0usize;
-    let mut frame_count = 0usize;
-    let mut ended = false;
-
-    while offset < bytes.len() {
-        blocks += 1;
-        if blocks > MAX_GIF_BLOCKS {
-            return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-        }
-        let introducer = *bytes
-            .get(offset)
-            .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?;
-        offset += 1;
-        match introducer {
-            0x3b => {
-                if frame_count == 0 || offset != bytes.len() {
-                    return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-                }
-                ended = true;
-                break;
-            }
-            0x2c => {
-                if offset.saturating_add(9) > bytes.len() {
-                    return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-                }
-                let left = u32::from(
-                    read_u16_le(bytes, offset)
-                        .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?,
-                );
-                let top = u32::from(
-                    read_u16_le(bytes, offset + 2)
-                        .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?,
-                );
-                let img_w = u32::from(
-                    read_u16_le(bytes, offset + 4)
-                        .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?,
-                );
-                let img_h = u32::from(
-                    read_u16_le(bytes, offset + 6)
-                        .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?,
-                );
-                let img_packed = *bytes
-                    .get(offset + 8)
-                    .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?;
-                offset += 9;
-                if img_w == 0
-                    || img_h == 0
-                    || left.saturating_add(img_w) > width
-                    || top.saturating_add(img_h) > height
-                {
-                    return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-                }
-                if (img_packed & 0x80) != 0 {
-                    offset = offset.saturating_add(3usize << usize::from((img_packed & 0x07) + 1));
-                }
-                let Some(&min_code_size) = bytes.get(offset) else {
-                    return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-                };
-                offset += 1;
-                if !(2..=8).contains(&min_code_size) {
-                    return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-                }
-                skip_gif_sub_blocks(bytes, &mut offset, &mut sub_blocks, true)?;
-                frame_count += 1;
-            }
-            0x21 => {
-                let Some(&label) = bytes.get(offset) else {
-                    return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-                };
-                offset += 1;
-                if label == 0xf9 {
-                    if offset.saturating_add(6) > bytes.len()
-                        || bytes.get(offset) != Some(&4)
-                        || bytes.get(offset + 5) != Some(&0)
-                    {
-                        return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-                    }
-                    offset += 6;
-                } else {
-                    skip_gif_sub_blocks(bytes, &mut offset, &mut sub_blocks, false)?;
-                }
-            }
-            _ => return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES")),
-        }
-    }
-    if !ended {
-        return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-    }
-    Ok((width, height))
-}
-
-fn skip_gif_sub_blocks(
-    bytes: &[u8],
-    offset: &mut usize,
-    sub_blocks: &mut usize,
-    require_non_empty: bool,
-) -> Result<(), GatewayFault> {
-    let mut has_data = false;
-    while *offset < bytes.len() {
-        *sub_blocks += 1;
-        if *sub_blocks > MAX_GIF_SUBBLOCKS {
-            return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-        }
-        let sub_len = usize::from(
-            *bytes
-                .get(*offset)
-                .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?,
-        );
-        *offset += 1;
-        if sub_len == 0 {
-            if require_non_empty && !has_data {
-                return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-            }
-            return Ok(());
-        }
-        let next = offset
-            .checked_add(sub_len)
-            .ok_or_else(|| GatewayFault::bad_request("INVALID_IMAGE_BYTES"))?;
-        if next > bytes.len() {
-            return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
-        }
-        has_data = true;
-        *offset = next;
-    }
-    Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"))
 }
 
 /// Lightweight, bounded binary container & magic-byte validation for audio (7), video (4),

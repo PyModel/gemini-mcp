@@ -109,6 +109,7 @@ pub struct AccountManager {
     pub callback_port: u16,
     pub token_endpoint: String,
     access_cache: BTreeMap<String, CachedAccessToken>,
+    rotated_refresh_tokens: BTreeMap<String, String>,
     refresh_inflight: BTreeMap<String, (u64, tokio::sync::watch::Receiver<bool>)>,
     next_refresh_id: u64,
     flows: BTreeMap<String, LoginFlow>,
@@ -148,6 +149,7 @@ impl AccountManager {
             callback_port,
             token_endpoint,
             access_cache: BTreeMap::new(),
+            rotated_refresh_tokens: BTreeMap::new(),
             refresh_inflight: BTreeMap::new(),
             next_refresh_id: 1,
             flows: BTreeMap::new(),
@@ -863,9 +865,31 @@ impl AccountManager {
         Ok(())
     }
 
+    /// Returns the most recent refresh token for `id` (preferring an unpersisted rotated token).
+    #[must_use]
+    pub fn latest_refresh_token(&self, id: &str, fallback: &str) -> String {
+        self.rotated_refresh_tokens
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| fallback.to_string())
+    }
+
+    /// Stages a Google-rotated `refresh_token` in RAM until the next store lock flush.
+    pub fn record_rotated_refresh_token(&mut self, id: String, new_rt: String) {
+        if !new_rt.is_empty() {
+            self.rotated_refresh_tokens.insert(id, new_rt);
+        }
+    }
+
+    /// Pops any staged rotated `refresh_token` for persistence into `state.json`.
+    pub fn take_rotated_refresh_token(&mut self, id: &str) -> Option<String> {
+        self.rotated_refresh_tokens.remove(id)
+    }
+
     /// Marks an account `status = "auth_error"` when Google permanently revokes its OAuth token.
     pub fn mark_account_auth_error(&mut self, store: &mut StateStore, id: &str, error_code: &str) {
         self.access_cache.remove(id);
+        self.rotated_refresh_tokens.remove(id);
         let now = now_ms();
         let _ = persist_account_edit(store, id, |acc| {
             acc.insert("status".into(), Value::String("auth_error".into()));
