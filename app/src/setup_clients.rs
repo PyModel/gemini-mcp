@@ -383,8 +383,14 @@ fn build_opencode_write(
             .or_insert_with(|| Value::String("https://opencode.ai/config.json".into()));
     }
 
-    // 1. mcp["gemini-mcp"] (OpenCode standard schema; merge managed keys, reject non-objects)
+    // 1. mcp["gemini-mcp"] (OpenCode standard schema; migrate any legacy mcp.servers["gemini-mcp"])
     let mcp_obj = require_object_field(&mut doc, "mcp")?;
+    if let Some(legacy_servers) = mcp_obj.get_mut("servers").and_then(Value::as_object_mut) {
+        legacy_servers.remove("gemini-mcp");
+        if legacy_servers.is_empty() {
+            mcp_obj.remove("servers");
+        }
+    }
     let srv = require_object_field_in_map(mcp_obj, "gemini-mcp")?;
     srv.insert("type".into(), Value::String("remote".into()));
     srv.insert("url".into(), Value::String(format!("{origin}/mcp")));
@@ -394,9 +400,46 @@ fn build_opencode_write(
         Value::String(format!("Bearer {api_key}")),
     );
 
-    // 2. provider["gemini-mcp"] (preserve user custom models and extra options)
+    // 2. provider["gemini-mcp"] (migrate any legacy providers["gemini-mcp"] and preserve custom models)
+    let legacy_provider = doc
+        .as_object_mut()
+        .and_then(|root| {
+            let removed = root
+                .get_mut("providers")
+                .and_then(Value::as_object_mut)
+                .and_then(|m| m.remove("gemini-mcp"));
+            if root
+                .get("providers")
+                .and_then(Value::as_object)
+                .is_some_and(Map::is_empty)
+            {
+                root.remove("providers");
+            }
+            removed
+        })
+        .and_then(|v| match v {
+            Value::Object(map) => Some(map),
+            _ => None,
+        });
     let providers = require_object_field(&mut doc, "provider")?;
     let prov = require_object_field_in_map(providers, "gemini-mcp")?;
+    if let Some(mut old) = legacy_provider {
+        if let Some(Value::Object(old_models)) = old.remove("models") {
+            let dst_models = require_object_field_in_map(prov, "models")?;
+            for (k, v) in old_models {
+                dst_models.entry(k).or_insert(v);
+            }
+        }
+        if let Some(old_name) = old.remove("name").filter(Value::is_string) {
+            prov.entry("name".to_string()).or_insert(old_name);
+        }
+        if let Some(Value::Object(old_opts)) = old.remove("options") {
+            let dst_opts = require_object_field_in_map(prov, "options")?;
+            for (k, v) in old_opts {
+                dst_opts.entry(k).or_insert(v);
+            }
+        }
+    }
     prov.entry("name".to_string())
         .or_insert_with(|| Value::String("Gemini-mcp (local Rust)".into()));
     prov.insert(

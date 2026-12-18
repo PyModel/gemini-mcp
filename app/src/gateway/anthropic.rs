@@ -173,15 +173,15 @@ impl GatewayApp {
                     );
                     let fc = out.failovers.to_string();
                     let att = out.attempts.to_string();
-                    return Ok(json_response(
-                        200,
-                        &payload,
-                        &[
-                            ("X-Request-Id", out.request_id.as_str()),
-                            ("X-Gemini-Failover-Count", fc.as_str()),
-                            ("X-Gemini-Provider-Attempts", att.as_str()),
-                        ],
-                    ));
+                    let mut hdrs = vec![
+                        ("X-Request-Id", out.request_id.as_str()),
+                        ("X-Gemini-Failover-Count", fc.as_str()),
+                        ("X-Gemini-Provider-Attempts", att.as_str()),
+                    ];
+                    if out.turn.incomplete {
+                        hdrs.push(("X-Gemini-Incomplete", "true"));
+                    }
+                    return Ok(json_response(200, &payload, &hdrs));
                 }
                 Err(e) => {
                     drop(slot);
@@ -369,6 +369,7 @@ impl GatewayApp {
                 declared_schemas: prep.declared_schemas,
                 tool_nonce: prep.tool_nonce,
                 base_user_text: prep.base_user_text,
+                current_user_text: prep.current_user_text,
                 wire_bytes: prep.wire_bytes,
                 media_items: prep.media_items,
                 rpc_url: prep.rpc_url,

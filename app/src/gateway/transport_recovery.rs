@@ -29,10 +29,23 @@ use crate::wire::transport::H2Stream;
 pub(crate) const MAX_SAME_ACCOUNT_TRANSPORT_RETRIES: usize = 2;
 pub(crate) const MAX_OPEN_TRANSPORT_RETRIES: usize = 1;
 pub(crate) const MIN_PARTIAL_DELIVERY_BYTES: usize = 2_048;
-pub(crate) const CONTINUATION_OVERLAP_HOLD_BYTES: usize = 160;
 const CONTINUATION_TAIL_MAX_BYTES: usize = 2_048;
 const CONTINUATION_OVERLAP_WINDOW_BYTES: usize = 256;
 const MIN_OVERLAP_BYTES: usize = 4;
+
+/// Best-effort flush of any staged rotated refresh token without recording a turn success or
+/// cooldown failure (used on incomplete partial delivery paths).
+pub(crate) fn flush_account_rotated_token(
+    store_mu: &Mutex<crate::gateway::state::StateStore>,
+    accounts_mu: &Mutex<AccountManager>,
+    account_id: &str,
+) {
+    if let (Ok(mut store), Ok(mut accts)) = (store_mu.lock(), accounts_mu.lock())
+        && let Err(err) = accts.flush_rotated_refresh_token(&mut store, account_id)
+    {
+        eprintln!("account.rotation_persist_failed {}", err.code);
+    }
+}
 
 /// Returns `true` when `fault` represents a transient upstream transport drop/reset that is
 /// safe to retry on a freshly dialed HTTP/2 connection.
@@ -116,11 +129,22 @@ pub(crate) struct SalvageCheck<'a> {
     pub health: OutputHealth,
 }
 
+/// Returns `true` when `err` carries actual upstream transport-close/reset evidence (excluding
+/// local frame-limit or trailer-drain-limit failures such as `NATIVE_TRAILER_DRAIN_LIMIT`).
+#[must_use]
+fn has_transport_close_evidence(err: &GatewayFault) -> bool {
+    err.is_transport_closed_early()
+        || matches!(
+            err.code.as_str(),
+            "NATIVE_STREAM_CLOSED_EARLY" | "NATIVE_STREAM_RESET"
+        )
+}
+
 /// Returns `true` when an upstream transport close arrived *after* the model already finished
 /// its answer cleanly, so salvaging `final_text` avoids discarding a completed turn.
 #[must_use]
 pub(crate) fn can_salvage_completed_on_close(err: &GatewayFault, check: SalvageCheck<'_>) -> bool {
-    is_transient_transport_fault(err)
+    has_transport_close_evidence(err)
         && check.finished
         && !check.final_text.trim().is_empty()
         && check.health == OutputHealth::Clean
@@ -128,18 +152,19 @@ pub(crate) fn can_salvage_completed_on_close(err: &GatewayFault, check: SalvageC
 
 /// Guards for delivering a verified large partial response when all transport retries exhaust.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PartialCheck {
-    pub text_len: usize,
+pub(crate) struct PartialCheck<'a> {
+    pub final_text: &'a str,
     pub has_response_format: bool,
     pub health: OutputHealth,
 }
 
 /// Returns `true` when an exhausted transport close already delivered a large verified prose
-/// response (`>= MIN_PARTIAL_DELIVERY_BYTES`) that can be finalized cleanly as `incomplete`.
+/// response (`>= MIN_PARTIAL_DELIVERY_BYTES` with visible text) that can finalize as `incomplete`.
 #[must_use]
-pub(crate) fn can_deliver_incomplete_partial(err: &GatewayFault, check: PartialCheck) -> bool {
-    is_transient_transport_fault(err)
-        && check.text_len >= MIN_PARTIAL_DELIVERY_BYTES
+pub(crate) fn can_deliver_incomplete_partial(err: &GatewayFault, check: PartialCheck<'_>) -> bool {
+    has_transport_close_evidence(err)
+        && !check.final_text.trim().is_empty()
+        && check.final_text.len() >= MIN_PARTIAL_DELIVERY_BYTES
         && !check.has_response_format
         && check.health == OutputHealth::Clean
 }
@@ -211,7 +236,7 @@ pub(crate) fn can_deliver_verified_partial(
     can_deliver_incomplete_partial(
         err,
         PartialCheck {
-            text_len: text.len(),
+            final_text: text,
             has_response_format,
             health,
         },
@@ -314,7 +339,8 @@ pub(crate) fn find_continuation_overlap(emitted: &str, continuation: &str) -> us
 }
 
 /// Resolves the live incremental slice of `final_text` during continuation mode, holding until
-/// `CONTINUATION_OVERLAP_HOLD_BYTES` bytes arrive so boundary overlap is stripped cleanly once.
+/// the full candidate overlap window (including leading whitespace ignored by the matcher) is
+/// available so a long repeated suffix is never prematurely committed at offset 0.
 #[must_use]
 pub(crate) fn resolve_continuation_view<'a>(
     prefix: Option<&str>,
@@ -324,7 +350,12 @@ pub(crate) fn resolve_continuation_view<'a>(
     let Some(prefix) = prefix else {
         return final_text;
     };
-    if overlap.is_none() && final_text.len() >= CONTINUATION_OVERLAP_HOLD_BYTES {
+    let trim_start = final_text
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+        .count();
+    let needed = trim_start.saturating_add(prefix.len().min(CONTINUATION_OVERLAP_WINDOW_BYTES));
+    if overlap.is_none() && final_text.len() >= needed {
         *overlap = Some(find_continuation_overlap(prefix, final_text));
     }
     overlap.and_then(|ov| final_text.get(ov..)).unwrap_or("")
@@ -430,7 +461,9 @@ pub(crate) async fn try_reopen_continuation(
     progress_ceiling: Instant,
     deadline: &mut Instant,
 ) -> Option<Option<H2Stream>> {
-    let wait = transport_retry_delay(0, 1, progress_budget, progress_ceiling)?;
+    let Some(wait) = transport_retry_delay(0, 1, progress_budget, progress_ceiling) else {
+        return Some(None);
+    };
     crate::wire::h2_pool::evict_all_for_origin(rc.rpc_url);
     *deadline = refreshed_attempt_deadline(progress_budget, progress_ceiling);
     let Ok(rebuilt) = build_turn_wire(&TurnWireOptions {
@@ -457,8 +490,89 @@ pub(crate) enum UnaryTransportAction {
     ContinueFailure,
 }
 
-/// Handles origin H2 eviction, bounded same-account retry sleep, and verified partial fallback
-/// for a unary turn hit by a transient transport fault.
+/// Rebuilds wire bytes for a same-account streaming retry when the active candidate carries
+/// uploaded image attachments; reuses `default_wire` for text-only requests.
+pub(crate) fn active_candidate_wire(
+    default_wire: &Bytes,
+    base_user_text: &str,
+    uploaded_media: &[NativeAttachment],
+    mode_category: u8,
+    thinking_level: u8,
+    temporary_chat: bool,
+    allow_native_tools: bool,
+) -> Result<Bytes, GatewayFault> {
+    if uploaded_media.is_empty() {
+        return Ok(default_wire.clone());
+    }
+    build_turn_wire(&TurnWireOptions {
+        user_text: base_user_text.to_string(),
+        system_text: None,
+        images: uploaded_media.to_vec(),
+        mode_category,
+        thinking_level,
+        temporary_chat,
+        allow_native_tools,
+        image_generation: false,
+    })
+    .map(Bytes::from)
+    .map_err(|_| GatewayFault::new("PROMPT_TOO_LARGE", 413))
+}
+
+/// Runs a same-account pre-output stream reopen, counting each attempted transport reopen and
+/// consuming any remaining transport retry budget if reopening fails transiently.
+/// Returns `None` if the downstream SSE client disconnected.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared pre-output transport/downgrade reopen loop"
+)]
+pub(crate) async fn reopen_stream_with_retry_budget(
+    rc: &StreamReopenCtx<'_>,
+    candidate: &CandidateAccount,
+    initial_wait: Duration,
+    is_transport_retry: bool,
+    wire_bytes: Bytes,
+    transport_retries: &mut usize,
+    backoff_round: &mut usize,
+    progress_budget: Duration,
+    progress_ceiling: Instant,
+    deadline: &mut Instant,
+) -> Option<Result<H2Stream, GatewayFault>> {
+    let mut wait = initial_wait;
+    loop {
+        if is_transport_retry {
+            *transport_retries += 1;
+            *deadline = refreshed_attempt_deadline(progress_budget, progress_ceiling);
+        }
+        let res =
+            sleep_and_reopen_stream(rc, candidate, wait, wire_bytes.clone(), *deadline).await?;
+        match res {
+            Ok(stream) => {
+                if !is_transport_retry {
+                    *backoff_round += 1;
+                }
+                return Some(Ok(stream));
+            }
+            Err(e) => {
+                if is_transport_retry && is_transient_transport_fault(&e) {
+                    crate::wire::h2_pool::evict_all_for_origin(rc.rpc_url);
+                    if let Some(next_wait) = transport_retry_delay(
+                        *transport_retries,
+                        MAX_SAME_ACCOUNT_TRANSPORT_RETRIES,
+                        progress_budget,
+                        progress_ceiling,
+                    ) {
+                        wait = next_wait;
+                        continue;
+                    }
+                }
+                return Some(Err(e));
+            }
+        }
+    }
+}
+
+/// Handles origin H2 eviction, bounded same-account retry sleep, and verified partial retention
+/// & fallback for a unary turn hit by a transient transport fault.
 #[expect(
     clippy::too_many_arguments,
     reason = "centralized unary transport retry and partial-delivery policy"
@@ -475,7 +589,8 @@ pub(crate) async fn handle_unary_transport_fault(
     tool_open: bool,
     verify_in: &OutputVerifyInput<'_>,
     generic_replies: &GenericReplies,
-    base_user_text: &str,
+    current_user_text: &str,
+    retained_partial: &mut Option<String>,
 ) -> UnaryTransportAction {
     if !is_transient_transport_fault(err) {
         return UnaryTransportAction::ContinueFailure;
@@ -483,6 +598,20 @@ pub(crate) async fn handle_unary_transport_fault(
     crate::wire::h2_pool::evict_all_for_origin(rpc_url);
     if !no_alt_account {
         return UnaryTransportAction::ContinueFailure;
+    }
+    if can_deliver_verified_partial(
+        err,
+        final_text,
+        has_response_format,
+        tool_open,
+        verify_in,
+        generic_replies,
+        current_user_text,
+    ) && retained_partial
+        .as_ref()
+        .is_none_or(|prev| final_text.len() > prev.len())
+    {
+        *retained_partial = Some(final_text.to_string());
     }
     if let Some(wait) = transport_retry_delay(
         *transport_retries,
@@ -494,15 +623,7 @@ pub(crate) async fn handle_unary_transport_fault(
         *transport_retries += 1;
         return UnaryTransportAction::RetryFresh;
     }
-    if can_deliver_verified_partial(
-        err,
-        final_text,
-        has_response_format,
-        tool_open,
-        verify_in,
-        generic_replies,
-        base_user_text,
-    ) {
+    if retained_partial.is_some() {
         return UnaryTransportAction::DeliverPartial;
     }
     UnaryTransportAction::ContinueFailure
@@ -798,10 +919,31 @@ mod tests {
             }
         ));
 
+        let big_ok = "a".repeat(2_048);
+        let big_ws = " ".repeat(2_048);
+        let small = "a".repeat(2_047);
+        let drain_err = GatewayFault::new("NATIVE_TRAILER_DRAIN_LIMIT", 502);
+        let generic_fail = GatewayFault::new("NATIVE_STREAM_FAILED", 502);
+        assert!(!can_salvage_completed_on_close(
+            &drain_err,
+            SalvageCheck {
+                finished: true,
+                final_text: "done",
+                health: OutputHealth::Clean,
+            }
+        ));
+        assert!(!can_salvage_completed_on_close(
+            &generic_fail,
+            SalvageCheck {
+                finished: true,
+                final_text: "done",
+                health: OutputHealth::Clean,
+            }
+        ));
         assert!(can_deliver_incomplete_partial(
             &closed,
             PartialCheck {
-                text_len: 2_048,
+                final_text: &big_ok,
                 has_response_format: false,
                 health: OutputHealth::Clean,
             }
@@ -809,7 +951,7 @@ mod tests {
         assert!(!can_deliver_incomplete_partial(
             &closed,
             PartialCheck {
-                text_len: 2_047,
+                final_text: &big_ws,
                 has_response_format: false,
                 health: OutputHealth::Clean,
             }
@@ -817,7 +959,15 @@ mod tests {
         assert!(!can_deliver_incomplete_partial(
             &closed,
             PartialCheck {
-                text_len: 4_096,
+                final_text: &small,
+                has_response_format: false,
+                health: OutputHealth::Clean,
+            }
+        ));
+        assert!(!can_deliver_incomplete_partial(
+            &closed,
+            PartialCheck {
+                final_text: &big_ok,
                 has_response_format: true,
                 health: OutputHealth::Clean,
             }

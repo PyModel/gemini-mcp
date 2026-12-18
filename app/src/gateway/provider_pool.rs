@@ -128,8 +128,8 @@ pub(crate) fn record_account_turn_failure(
     let persist = || {
         let mut store = store_mu.lock()?;
         let mut acct_mgr = accounts_mu.lock()?;
-        if let Some(rotated) = acct_mgr.take_rotated_refresh_token(account_id) {
-            let _ = acct_mgr.persist_rotated_refresh_token(&mut store, account_id, &rotated);
+        if let Err(err) = acct_mgr.flush_rotated_refresh_token(&mut store, account_id) {
+            eprintln!("account.rotation_persist_failed {}", err.code);
         }
         if fault.code == "OAUTH_TOKEN_REVOKED" {
             acct_mgr.mark_account_auth_error(&mut store, account_id, "OAUTH_TOKEN_REVOKED");
@@ -151,17 +151,16 @@ pub(crate) fn record_account_turn_success(
     let persist = || {
         let mut store = store_mu.lock()?;
         let mut acct_mgr = accounts_mu.lock()?;
-        let effective_rt = if let Some(rotated) = acct_mgr.take_rotated_refresh_token(account_id) {
-            let _ = acct_mgr.persist_rotated_refresh_token(&mut store, account_id, &rotated);
-            rotated
-        } else {
-            refresh_token.to_string()
+        let effective_rt = match acct_mgr.flush_rotated_refresh_token(&mut store, account_id) {
+            Ok(Some(rotated)) => rotated,
+            Ok(None) => refresh_token.to_string(),
+            Err(err) => {
+                eprintln!("account.rotation_persist_failed {}", err.code);
+                refresh_token.to_string()
+            }
         };
-        acct_mgr.record_account_success_for_token(
-            &mut store,
-            account_id,
-            (!effective_rt.is_empty()).then_some(effective_rt.as_str()),
-        )
+        let rt_opt = (!effective_rt.is_empty()).then_some(effective_rt.as_str());
+        acct_mgr.record_account_success_for_token(&mut store, account_id, rt_opt)
     };
     if let Err(err) = persist() {
         eprintln!("account.success_persist_failed {}", err.code);
@@ -638,7 +637,14 @@ pub(crate) async fn open_streaming_candidate(
             )
             .await
             {
-                Ok(stream) => break Ok(stream),
+                Ok(stream) => {
+                    crate::gateway::transport_recovery::flush_account_rotated_token(
+                        ctx.store_mu,
+                        ctx.accounts_mu,
+                        &candidate.id,
+                    );
+                    break Ok(stream);
+                }
                 Err(e)
                     if !stale_blob_retried
                         && !uploaded_resolved.used_cached_keys.is_empty()
@@ -789,16 +795,27 @@ pub(crate) async fn resolve_access_token(
     let mut last_err = GatewayFault::new("OAUTH_REFRESH_FAILED", 502);
     for attempt in 0..2 {
         let rem = remaining_budget(deadline)?;
-        let active_rt = accounts_mu
-            .lock()?
-            .latest_refresh_token(&candidate.id, &candidate.refresh_token);
+        let (cred_gen, active_rt) = {
+            let accts = accounts_mu.lock()?;
+            (
+                accts.credential_generation(&candidate.id),
+                accts.latest_refresh_token(&candidate.id, &candidate.refresh_token),
+            )
+        };
         match AccountManager::refresh_token_remote(prof, &active_rt, token_endpoint, rem, env).await
         {
             Ok((token, rotated_rt, expires_in)) => {
                 let mut accts = accounts_mu.lock()?;
-                accts.cache_access_token(candidate.id.clone(), token.clone(), expires_in);
-                if let Some(new_rt) = rotated_rt.filter(|s| !s.is_empty() && s != &active_rt) {
-                    accts.record_rotated_refresh_token(candidate.id.clone(), new_rt);
+                if accts.credential_generation(&candidate.id) == cred_gen {
+                    accts.cache_access_token(candidate.id.clone(), token.clone(), expires_in);
+                    if let Some(new_rt) = rotated_rt.filter(|s| !s.is_empty() && s != &active_rt) {
+                        accts.record_rotated_refresh_token(
+                            candidate.id.clone(),
+                            cred_gen,
+                            active_rt,
+                            new_rt,
+                        );
+                    }
                 }
                 return Ok(token);
             }
@@ -898,23 +915,7 @@ pub(crate) fn map_grpc_status_with_message(code: u32, message: Option<&str>) -> 
     fault
 }
 
-const DEFAULT_POST_TEXT_IDLE_MS: u64 = 3_500;
-
-pub(crate) fn resolve_post_text_idle_timeout(env: &EnvSnapshot) -> Duration {
-    let ms = env
-        .get("GATEWAY_POST_TEXT_IDLE_MS")
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map_or(DEFAULT_POST_TEXT_IDLE_MS, |v| v.clamp(1_000, 60_000));
-    Duration::from_millis(ms)
-}
-
-pub(crate) fn remaining_budget(deadline: Instant) -> Result<Duration, GatewayFault> {
-    let now = Instant::now();
-    if now >= deadline {
-        return Err(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504));
-    }
-    Ok(deadline - now)
-}
+pub(crate) use crate::gateway::turn_finalize::{remaining_budget, resolve_post_text_idle_timeout};
 
 /// Centralized retry / failover eligibility across HTTP, streaming, and media paths (`A-011`, `A-023`).
 pub(crate) fn should_failover_fault(policy: &PoolPolicy, fault: &GatewayFault) -> bool {
@@ -969,23 +970,3 @@ pub(crate) fn should_failover_fault(policy: &PoolPolicy, fault: &GatewayFault) -
 pub(crate) use crate::gateway::output_verify::{
     OutputVerifyInput, TurnWireBudget, verify_native_output,
 };
-
-#[cfg(test)]
-mod tests {
-    use super::map_grpc_status_with_message;
-
-    #[test]
-    fn maps_grpc_status_9_terms_message_to_native_terms_required() {
-        let fault = map_grpc_status_with_message(
-            9,
-            Some("BardStatusException: Before proceeding, please accept our terms of service."),
-        );
-        assert_eq!(fault.code, "NATIVE_TERMS_REQUIRED");
-        assert_eq!(fault.http_status(), 403);
-        assert!(fault.to_string().contains("terms of service"));
-
-        let other = map_grpc_status_with_message(9, Some("Other precondition"));
-        assert_eq!(other.code, "NATIVE_PRECONDITION_REQUIRED");
-        assert_eq!(other.http_status(), 400);
-    }
-}

@@ -515,17 +515,17 @@ fn extract_model_field12_thoughts(payload: &[u8], out: &mut Vec<String>) {
         return;
     };
     for f1 in sub.iter().filter(|f| f.number == 1 && f.wire == 2) {
-        // Test direct printable UTF-8 first so leading `\n` (`0x0a`) is never misparsed as a tag.
-        if push_printable_thought(f1.payload, out) {
-            continue;
-        }
+        // Recognize the nested `f12.f1.f1` message shape first (e.g. 65-byte strings whose
+        // `0x0a 0x41` prefix is also printable UTF-8), falling back to direct text.
         if let Ok(inner) = parse(f1.payload)
             && let [only] = inner.as_slice()
             && only.number == 1
             && only.wire == 2
+            && push_printable_thought(only.payload, out)
         {
-            let _ = push_printable_thought(only.payload, out);
+            continue;
         }
+        let _ = push_printable_thought(f1.payload, out);
     }
 }
 

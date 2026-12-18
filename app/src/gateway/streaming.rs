@@ -272,6 +272,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
             declared_schemas: prep.declared_schemas,
             tool_nonce: prep.tool_nonce,
             base_user_text: prep.base_user_text,
+            current_user_text: prep.current_user_text,
             wire_bytes: prep.wire_bytes,
             media_items: prep.media_items,
             rpc_url: prep.rpc_url,

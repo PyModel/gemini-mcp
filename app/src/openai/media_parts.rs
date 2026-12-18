@@ -69,9 +69,13 @@ pub fn decode_inline_image_data_url(raw: &str) -> Result<ValidatedReferenceImage
     if !is_supported_image_mime(mime) {
         return Err(GatewayFault::bad_request("INVALID_IMAGE_DATA_URL"));
     }
-    let mut bytes = decode_strict_base64(b64, "INVALID_IMAGE_DATA_URL", "IMAGE_TOO_LARGE")?;
-    let (width, height, trimmed_len) = validate_and_trim_image_bytes(&bytes, mime)?;
-    bytes.truncate(trimmed_len);
+    let decoded = decode_strict_base64(b64, "INVALID_IMAGE_DATA_URL", "IMAGE_TOO_LARGE")?;
+    let (width, height, trimmed_len) = validate_and_trim_image_bytes(&decoded, mime)?;
+    let bytes = if trimmed_len < decoded.len() {
+        decoded.get(..trimmed_len).unwrap_or_default().to_vec()
+    } else {
+        decoded
+    };
     Ok(ValidatedReferenceImage {
         mime_type: mime.to_string(),
         bytes,
@@ -472,11 +476,11 @@ pub fn validate_responses_media_parts(
             continue;
         };
         let etype = eo.get("type").and_then(Value::as_str).unwrap_or("");
-        if etype == "reasoning" {
+        if matches!(etype, "reasoning" | "function_call" | "custom_tool_call") {
             continue;
         }
         if etype == "input_text" {
-            if eo.get("text").is_some_and(|t| !t.is_string()) {
+            if !eo.get("text").is_some_and(Value::is_string) {
                 return Err(GatewayFault::bad_request("INVALID_JSON"));
             }
             continue;
@@ -488,23 +492,23 @@ pub fn validate_responses_media_parts(
             validate_part(eo, "user", false, true)?;
             continue;
         }
-        let is_tool_out = matches!(etype, "function_call_output" | "custom_tool_call_output");
-        let role = match eo.get("role").and_then(Value::as_str) {
-            Some(r) => r,
-            None if is_tool_out || matches!(etype, "function_call" | "custom_tool_call") => "user",
-            None => return Err(GatewayFault::bad_request("UNSUPPORTED_ROLE")),
+        if matches!(etype, "function_call_output" | "custom_tool_call_output") {
+            if let Some(parts) = eo.get("output").and_then(Value::as_array) {
+                for p in parts {
+                    if let Some(po) = p.as_object() {
+                        validate_part(po, "user", true, false)?;
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(role) = eo.get("role").and_then(Value::as_str) else {
+            return Err(GatewayFault::bad_request("UNSUPPORTED_ROLE"));
         };
         if let Some(parts) = eo.get("content").and_then(Value::as_array) {
             for p in parts {
                 if let Some(po) = p.as_object() {
                     validate_part(po, role, false, false)?;
-                }
-            }
-        }
-        if let Some(parts) = eo.get("output").and_then(Value::as_array) {
-            for p in parts {
-                if let Some(po) = p.as_object() {
-                    validate_part(po, role, is_tool_out, false)?;
                 }
             }
         }

@@ -577,6 +577,8 @@ pub(crate) fn build_anthropic_message_json(
         ("tool_use", Value::Null)
     } else if let Some(ref seq) = turn.matched_stop_sequence {
         ("stop_sequence", Value::String(seq.clone()))
+    } else if turn.incomplete {
+        ("max_tokens", Value::Null)
     } else {
         ("end_turn", Value::Null)
     };
@@ -662,6 +664,8 @@ pub(crate) async fn finish_anthropic_stream(
         ("tool_use", Value::Null)
     } else if let Some(ref seq) = turn.matched_stop_sequence {
         ("stop_sequence", Value::String(seq.clone()))
+    } else if turn.incomplete {
+        ("max_tokens", Value::Null)
     } else {
         ("end_turn", Value::Null)
     };

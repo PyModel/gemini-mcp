@@ -91,75 +91,119 @@ fn has_ascii_word(haystack: &str, word: &str) -> bool {
     false
 }
 
+const ASYNC_DEEP_THINK_WORDS: [&str; 17] = [
+    "I'm",
+    "on",
+    "it.",
+    "Responses",
+    "with",
+    "Deep",
+    "Think",
+    "can",
+    "take",
+    "some",
+    "time,",
+    "so",
+    "check",
+    "back",
+    "in",
+    "a",
+    "bit.",
+];
+const ASYNC_CHIP_HTTPS: &str = "https://googleusercontent.com/agentic_processing_chip/";
+const ASYNC_CHIP_HTTP: &str = "http://googleusercontent.com/agentic_processing_chip/";
+
+/// Returns `true` while streamed `text` (with nothing emitted yet) could still complete into
+/// Gemini's async Deep Think deferral placeholder, so live deltas must be held until divergence.
+#[must_use]
+pub(crate) fn holds_async_deep_think_prefix(emitted: &str, text: &str) -> bool {
+    if !emitted.is_empty() || text.len() > 512 {
+        return false;
+    }
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let ends_ws = trimmed.chars().last().is_some_and(char::is_whitespace);
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() > ASYNC_DEEP_THINK_WORDS.len() + 1 {
+        return false;
+    }
+    let word_count = tokens.len().min(ASYNC_DEEP_THINK_WORDS.len());
+    for (idx, (&got, &want)) in tokens
+        .iter()
+        .take(word_count)
+        .zip(ASYNC_DEEP_THINK_WORDS.iter())
+        .enumerate()
+    {
+        let is_last = idx + 1 == tokens.len() && !ends_ws;
+        if is_last {
+            if got.len() > want.len()
+                || !want
+                    .get(..got.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(got))
+            {
+                return false;
+            }
+        } else if !got.eq_ignore_ascii_case(want) {
+            return false;
+        }
+    }
+    if tokens.len() <= ASYNC_DEEP_THINK_WORDS.len() {
+        return true;
+    }
+    let Some(&url) = tokens.get(ASYNC_DEEP_THINK_WORDS.len()) else {
+        return false;
+    };
+    for prefix in [ASYNC_CHIP_HTTPS, ASYNC_CHIP_HTTP] {
+        if url.len() <= prefix.len() {
+            if !ends_ws
+                && prefix
+                    .get(..url.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(url))
+            {
+                return true;
+            }
+        } else if url
+            .get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+            && url
+                .get(prefix.len()..)
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` when `text` is Gemini's async Deep Think deferral placeholder
 /// (`I'm on it. Responses with Deep Think can take some time, so check back in a bit. https://googleusercontent.com/agentic_processing_chip/<digits>`).
 #[must_use]
 pub(crate) fn is_async_deep_think_placeholder(text: &str) -> bool {
-    const PREFIX: [&str; 16] = [
-        "I'm",
-        "on",
-        "it.",
-        "Responses",
-        "with",
-        "Deep",
-        "Think",
-        "can",
-        "take",
-        "some",
-        "time,",
-        "so",
-        "check",
-        "back",
-        "in",
-        "a",
-    ];
-    const CHIP_PREFIX: &str = "googleusercontent.com/agentic_processing_chip/";
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.len() > 512 {
         return false;
     }
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    if tokens.len() != PREFIX.len() + 2 {
+    if tokens.len() != ASYNC_DEEP_THINK_WORDS.len() + 1 {
         return false;
     }
-    for (got, want) in tokens.iter().zip(PREFIX.iter()) {
+    for (got, want) in tokens.iter().zip(ASYNC_DEEP_THINK_WORDS.iter()) {
         if !got.eq_ignore_ascii_case(want) {
             return false;
         }
     }
-    if !tokens
-        .get(PREFIX.len())
-        .is_some_and(|t| t.eq_ignore_ascii_case("bit."))
-    {
-        return false;
-    }
-    let Some(&url) = tokens.get(PREFIX.len() + 1) else {
+    let Some(&url) = tokens.get(ASYNC_DEEP_THINK_WORDS.len()) else {
         return false;
     };
-    let rest = url
-        .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-        .then(|| url.get(8..))
-        .flatten()
-        .or_else(|| {
-            url.get(..7)
-                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-                .then(|| url.get(7..))
-                .flatten()
-        });
-    let Some(rest) = rest else {
-        return false;
-    };
-    let Some(head) = rest.get(..CHIP_PREFIX.len()) else {
-        return false;
-    };
-    if !head.eq_ignore_ascii_case(CHIP_PREFIX) {
-        return false;
-    }
-    let Some(digits) = rest.get(CHIP_PREFIX.len()..) else {
-        return false;
-    };
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    [ASYNC_CHIP_HTTPS, ASYNC_CHIP_HTTP].iter().any(|prefix| {
+        url.get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+            && url
+                .get(prefix.len()..)
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// Verifies upstream output integrity: refusal signals, downgrade/quota codes, resolved mode
@@ -226,5 +270,18 @@ mod tests {
         ));
         assert!(has_ascii_word("Generated by Gemini Hydrogen", "hydrogen"));
         assert!(!has_ascii_word("carbonated beverage", "carbon"));
+        assert!(holds_async_deep_think_prefix(
+            "",
+            "I'm on it. Responses with Deep Think"
+        ));
+        assert!(holds_async_deep_think_prefix(
+            "",
+            "I'm on it. Responses with Deep Think can take some time, so check back in a bit. https://googleusercontent.com/agentic_"
+        ));
+        assert!(!holds_async_deep_think_prefix(
+            "",
+            "I'm on it. Here is your actual answer."
+        ));
+        assert!(!holds_async_deep_think_prefix("sent", "I'm on it."));
     }
 }

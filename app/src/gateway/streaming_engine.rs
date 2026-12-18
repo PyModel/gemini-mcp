@@ -11,45 +11,35 @@
 //! - Mid-stream tool-drift recovery / splicing (`G-02`), account failover, cached-blob eviction,
 //!   and single-account downgrade backoff (`A-013`, `A-023`).
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use bytes::{Bytes, BytesMut};
 use serde_json::Value;
-use url::Url;
 
-use crate::gateway::accounts::AccountManager;
-use crate::gateway::api_auth::UsageCredit;
-use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::generate_timeouts::ProgressDeadline;
-use crate::gateway::generic_replies::GenericReplies;
-use crate::gateway::media_upload::ExtractedMediaItem;
-use crate::gateway::pool::AccountPool;
+use crate::gateway::output_verify::holds_async_deep_think_prefix;
 use crate::gateway::provider::{
-    CANDIDATE_FINISH_IDLE_TIMEOUT, CandidateAccount, OpenedCandidateStream, OutputVerifyInput,
-    StreamOpenContext, StreamOpenFailure, TERMINAL_TRAILER_DRAIN_TIMEOUT, TurnWireBudget,
-    extract_grpc_message, extract_grpc_status_strict, finalize_turn_result,
-    map_grpc_status_with_message, mark_account_model_verified, open_streaming_candidate,
-    record_account_turn_failure, record_account_turn_success, remaining_budget,
-    should_failover_fault, verify_native_output,
+    CANDIDATE_FINISH_IDLE_TIMEOUT, OpenedCandidateStream, OutputVerifyInput, StreamOpenContext,
+    StreamOpenFailure, TERMINAL_TRAILER_DRAIN_TIMEOUT, TurnWireBudget, extract_grpc_message,
+    extract_grpc_status_strict, finalize_turn_result, map_grpc_status_with_message,
+    mark_account_model_verified, open_streaming_candidate, record_account_turn_failure,
+    record_account_turn_success, remaining_budget, should_failover_fault, verify_native_output,
 };
-use crate::gateway::state::StateStore;
 use crate::gateway::streaming_format::{
-    AbortTelemetryGuard, OwnedActiveGuard, SseSender, ThoughtAccumulator, next_chunk_or_disconnect,
-    safe_tool_raw_prefix_end,
+    AbortTelemetryGuard, ThoughtAccumulator, next_chunk_or_disconnect, safe_tool_raw_prefix_end,
 };
-pub(crate) use crate::gateway::streaming_protocol::StreamProtocol;
-use crate::gateway::telemetry::{ModelInFlightGuard, TelemetryStore};
+pub(crate) use crate::gateway::streaming_protocol::{StreamEngineContext, StreamProtocol};
+use crate::gateway::telemetry::ModelInFlightGuard;
 use crate::gateway::transport_recovery::{
-    StreamReopenCtx, can_deliver_verified_partial, combine_continuation_text,
-    is_transient_transport_fault, pre_output_reopen_plan, record_stream_telemetry,
-    refreshed_attempt_deadline, reopen_stream_with_prompt, resolve_continuation_view,
-    salvage_or_verify_output, sleep_and_reopen_stream, try_reopen_continuation,
+    StreamReopenCtx, active_candidate_wire, can_deliver_verified_partial,
+    combine_continuation_text, flush_account_rotated_token, is_transient_transport_fault,
+    pre_output_reopen_plan, record_stream_telemetry, refreshed_attempt_deadline,
+    reopen_stream_with_prompt, reopen_stream_with_retry_budget, resolve_continuation_view,
+    salvage_or_verify_output, try_reopen_continuation,
 };
-use crate::openai::contract::{NormalizedChatRequest, ToolChoice};
+use crate::openai::contract::ToolChoice;
 use crate::openai::stop_filter::StopSequenceFilter;
 use crate::openai::text_filter::StreamingTextFilter;
 use crate::openai::tool_nonce::{
@@ -61,50 +51,11 @@ use crate::openai::tool_nonce::{
 use crate::openai::tool_repair::{
     build_tool_malformed_retry_prompt, has_unclosed_tool_envelope, is_recoverable_tool_fault,
 };
-use crate::wire::oauth::OAuthProfile;
 use crate::wire::protobuf::MAX_MESSAGE_BYTES;
 use crate::wire::robin::{decode_grpc_frames_bytes, decode_process_query_frame};
 use crate::wire::transport::H2ChunkPoll;
 
 const PRE_COMMIT_TOOL_BUFFER_BYTES: usize = 320;
-
-pub(crate) struct StreamEngineContext {
-    pub request_id: String,
-    pub telemetry_path: String,
-    pub store_mu: Arc<Mutex<StateStore>>,
-    pub accounts_mu: Arc<Mutex<AccountManager>>,
-    pub telemetry_mu: Arc<Mutex<TelemetryStore>>,
-    pub total_errors: Arc<AtomicU64>,
-    pub pool: AccountPool,
-    pub token_endpoint: String,
-    pub allow_insecure_test_downloads: bool,
-    pub env: EnvSnapshot,
-    pub started: Instant,
-    pub deadline: Instant,
-    pub progress_budget: Duration,
-    pub progress_ceiling: Instant,
-    pub grpc_timeout: Duration,
-    pub generic_replies: GenericReplies,
-    pub credit: UsageCredit,
-    pub post_text_idle: Duration,
-    pub keepalive_interval: Duration,
-    pub sse: SseSender,
-    pub active_guard: OwnedActiveGuard,
-    pub normalized: NormalizedChatRequest,
-    pub declared_schemas: BTreeMap<String, Value>,
-    pub tool_nonce: Option<String>,
-    pub base_user_text: String,
-    pub wire_bytes: Bytes,
-    pub media_items: Vec<ExtractedMediaItem>,
-    pub rpc_url: Url,
-    pub profile: Option<OAuthProfile>,
-    pub prompt_chars: usize,
-    pub downgrade_backoff_retries: u64,
-    pub selected_candidates: Vec<CandidateAccount>,
-    pub opened: OpenedCandidateStream,
-    pub allow_native_tools: bool,
-    pub temporary_chat: bool,
-}
 
 pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: StreamProtocol) {
     tokio::spawn(async move {
@@ -134,6 +85,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             declared_schemas,
             tool_nonce,
             base_user_text,
+            current_user_text,
             wire_bytes,
             media_items,
             rpc_url,
@@ -216,6 +168,9 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             let mut raw_emitted = String::new();
             let mut text_filter = StreamingTextFilter::new(can_stream_deltas);
             let mut stop_filter = StopSequenceFilter::new(&normalized.stop_sequences);
+            if let Some(ref prefix) = continuation_prefix {
+                stop_filter.seed_boundary_tail(prefix);
+            }
             let mut stop_matched = false;
             let mut prefix_broken = false;
             let mut code_exec_checked_len = 0usize;
@@ -390,7 +345,11 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                                     || !emitted_text.is_empty()
                                                     || tool_end >= PRE_COMMIT_TOOL_BUFFER_BYTES)
                                                     && !generic_replies
-                                                        .holds(&emitted_text, stream_view);
+                                                        .holds(&emitted_text, stream_view)
+                                                    && !holds_async_deep_think_prefix(
+                                                        &emitted_text,
+                                                        stream_view,
+                                                    );
                                                 if ready_to_commit
                                                     && tool_end > raw_emitted.len()
                                                     && let Some(raw_prefix) =
@@ -555,14 +514,14 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                 tool_open,
                 &verify_in,
                 &generic_replies,
-                &base_user_text,
+                &current_user_text,
             );
 
             // A-009: an empty or canned generic answer is an upstream failure, not content.
             if stream_err.is_none() && !saw_code_exec {
                 stream_err = generic_replies.finished_text_fault_for_prompt(
                     &final_text,
-                    Some(&base_user_text),
+                    Some(&current_user_text),
                     Some(telemetry_mu.as_ref()),
                 );
             }
@@ -803,17 +762,36 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                     downgrade_backoff_retries,
                     deadline,
                 ) {
-                    if is_tr {
-                        deadline = refreshed_attempt_deadline(progress_budget, progress_ceiling);
-                    } else {
+                    if !is_tr {
                         record_account_turn_failure(&store_mu, &accounts_mu, &account_id, err);
                     }
-                    let Some(reopen_res) = sleep_and_reopen_stream(
+                    let reopen_wire = match active_candidate_wire(
+                        &wire_bytes,
+                        &base_user_text,
+                        &uploaded_media,
+                        normalized.model.mode_category,
+                        normalized.thinking_level,
+                        temporary_chat,
+                        allow_native_tools,
+                    ) {
+                        Ok(w) => w,
+                        Err(e) => {
+                            stream_err = Some(e);
+                            failure_recorded = false;
+                            break;
+                        }
+                    };
+                    let Some(reopen_res) = reopen_stream_with_retry_budget(
                         &reopen_ctx,
                         &active_candidate,
                         wait,
-                        wire_bytes.clone(),
-                        deadline,
+                        is_tr,
+                        reopen_wire,
+                        &mut transport_retries,
+                        &mut backoff_round,
+                        progress_budget,
+                        progress_ceiling,
+                        &mut deadline,
                     )
                     .await
                     else {
@@ -823,9 +801,6 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                         Ok(reopened) => {
                             if is_tr {
                                 suppress_retry_thoughts = any_thought_emitted;
-                                transport_retries += 1;
-                            } else {
-                                backoff_round += 1;
                             }
                             h2_stream = reopened;
                             continue;
@@ -882,7 +857,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                     tool_open,
                     &verify_in,
                     &generic_replies,
-                    &base_user_text,
+                    &current_user_text,
                 ) {
                     stream_err = None;
                     completed = false;
@@ -932,13 +907,17 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             }),
         };
 
-        if result.is_ok() && !partial_fallback {
-            record_account_turn_success(
-                &store_mu,
-                &accounts_mu,
-                &account_id,
-                &active_candidate.refresh_token,
-            );
+        if result.is_ok() {
+            if partial_fallback {
+                flush_account_rotated_token(&store_mu, &accounts_mu, &account_id);
+            } else {
+                record_account_turn_success(
+                    &store_mu,
+                    &accounts_mu,
+                    &account_id,
+                    &active_candidate.refresh_token,
+                );
+            }
         }
         // A-009 / A-029: only mark model verified when explicitly completed (not purely idle timeout).
         if result.is_ok() && completed && !idle_completed && !effective_final.is_empty() {

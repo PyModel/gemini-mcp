@@ -98,9 +98,40 @@ async fn spawn_mock_oauth(handler: OAuthHandler) -> SocketAddr {
             let idx = calls.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buf = vec![0u8; 8192];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                const MAX_REQ_BYTES: usize = 64 * 1024;
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 2048];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+                while raw.len() < MAX_REQ_BYTES {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    let take = n.min(MAX_REQ_BYTES - raw.len());
+                    raw.extend_from_slice(&chunk[..take]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let hdrs = String::from_utf8_lossy(&raw[..end]);
+                        for line in hdrs.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                                && let Ok(len) = v.trim().parse::<usize>()
+                            {
+                                content_len = len;
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len().saturating_sub(end) >= content_len
+                    {
+                        break;
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&raw).to_string();
                 let (status, body) = h(idx, &req_str);
                 let resp = format!(
                     "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

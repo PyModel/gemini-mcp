@@ -291,14 +291,23 @@ pub fn extract_media_items_with_limits(
     if let Some(input) = body.get("input").and_then(Value::as_array) {
         for entry in input {
             let etype = entry.get("type").and_then(Value::as_str).unwrap_or("");
-            if matches!(etype, "input_image" | "input_file") {
+            if matches!(
+                etype,
+                "reasoning" | "input_text" | "function_call" | "custom_tool_call"
+            ) {
+                continue;
+            }
+            if matches!(etype, "input_image" | "input_file" | "image_url" | "file") {
                 visit_parts(std::slice::from_ref(entry))?;
                 continue;
             }
-            if let Some(parts) = entry.get("content").and_then(Value::as_array) {
-                visit_parts(parts)?;
+            if matches!(etype, "function_call_output" | "custom_tool_call_output") {
+                if let Some(parts) = entry.get("output").and_then(Value::as_array) {
+                    visit_parts(parts)?;
+                }
+                continue;
             }
-            if let Some(parts) = entry.get("output").and_then(Value::as_array) {
+            if let Some(parts) = entry.get("content").and_then(Value::as_array) {
                 visit_parts(parts)?;
             }
         }

@@ -679,7 +679,7 @@ fn remove_pi(home: &Path) -> Result<Vec<PathBuf>, GatewayFault> {
                 let txt = serde_json::to_string_pretty(&Value::Object(doc))
                     .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?
                     + "\n";
-                atomic_write_text(&p, &txt, false)?;
+                atomic_write_text(&p, &txt, true)?;
                 out.push(p);
             }
         }
@@ -718,7 +718,7 @@ fn remove_opencode(home: &Path) -> Result<Option<PathBuf>, GatewayFault> {
         let txt = serde_json::to_string_pretty(&Value::Object(doc))
             .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?
             + "\n";
-        atomic_write_text(&p, &txt, false)?;
+        atomic_write_text(&p, &txt, true)?;
         return Ok(Some(p));
     }
     Ok(None)

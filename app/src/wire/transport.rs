@@ -268,7 +268,7 @@ impl H2Stream {
                 Ok(Some(Ok(chunk))) => {
                     drained = drained.saturating_add(chunk.len());
                     if drained > MAX_DRAIN_BYTES {
-                        return Err(GatewayFault::new("NATIVE_STREAM_FAILED", 502));
+                        return Err(GatewayFault::new("NATIVE_TRAILER_DRAIN_LIMIT", 502));
                     }
                     self.body
                         .flow_control()

@@ -249,8 +249,11 @@ pub async fn fetch_remote_media_ssrf_safe(
             .filter(|m| is_supported_image_mime(m))
             .ok_or_else(|| GatewayFault::bad_request("UNSUPPORTED_IMAGE_FORMAT"))?;
         let (_, _, trimmed_len) = validate_and_trim_image_bytes(&resp.body, &resolved)?;
-        let mut body = resp.body;
-        body.truncate(trimmed_len);
+        let body = if trimmed_len < resp.body.len() {
+            resp.body.get(..trimmed_len).unwrap_or_default().to_vec()
+        } else {
+            resp.body
+        };
         return Ok((body, Some(resolved)));
     }
     Err(GatewayFault::new("MEDIA_FETCH_FAILED", 502))

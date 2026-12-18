@@ -47,9 +47,12 @@ pub fn validate_and_trim_image_bytes(
 }
 
 /// Structurally validates image bytes (`image/png`, `image/jpeg`, `image/webp`, `image/gif`)
-/// and returns `(width, height)` without decoding pixels.
+/// strictly with no trailing bytes and returns `(width, height)` without decoding pixels.
 pub fn validate_image_bytes(bytes: &[u8], mime: &str) -> Result<(u32, u32), GatewayFault> {
-    let (w, h, _) = validate_and_trim_image_bytes(bytes, mime)?;
+    let (w, h, end) = validate_and_trim_image_bytes(bytes, mime)?;
+    if end != bytes.len() {
+        return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
+    }
     Ok((w, h))
 }
 
@@ -162,12 +165,13 @@ fn validate_jpeg(bytes: &[u8]) -> Result<(u32, u32, usize), GatewayFault> {
             if result.is_none() || seg_len < 6 {
                 return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
             }
-            saw_sos = true;
             offset += seg_len;
             // Scan entropy-coded scan stream until the next non-stuffed, non-restart marker.
             let mut found_next_marker = false;
+            let mut has_scan_data = false;
             while offset < bytes.len() {
                 if bytes.get(offset) != Some(&0xff) {
+                    has_scan_data = true;
                     offset += 1;
                     continue;
                 }
@@ -179,7 +183,12 @@ fn validate_jpeg(bytes: &[u8]) -> Result<(u32, u32, usize), GatewayFault> {
                 let Some(&m) = bytes.get(offset) else {
                     return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
                 };
-                if m == 0x00 || (0xd0..=0xd7).contains(&m) {
+                if m == 0x00 {
+                    has_scan_data = true;
+                    offset += 1;
+                    continue;
+                }
+                if (0xd0..=0xd7).contains(&m) {
                     offset += 1;
                     continue;
                 }
@@ -187,8 +196,11 @@ fn validate_jpeg(bytes: &[u8]) -> Result<(u32, u32, usize), GatewayFault> {
                 found_next_marker = true;
                 break;
             }
-            if !found_next_marker {
+            if !found_next_marker || (!saw_sos && !has_scan_data) {
                 return Err(GatewayFault::bad_request("INVALID_IMAGE_BYTES"));
+            }
+            if has_scan_data {
+                saw_sos = true;
             }
             continue;
         }

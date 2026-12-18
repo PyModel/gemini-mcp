@@ -21,6 +21,9 @@ const CALLER_RESULT_MARKER: &str = "[Caller tool result]";
 pub struct FlattenedPrompt {
     pub system_text: String,
     pub user_text: String,
+    /// Trailing user-message content (cleared after any assistant or tool turn) used to
+    /// distinguish an explicit user quotation of a canned outage sentence from history.
+    pub current_user_text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -158,6 +161,7 @@ pub fn flatten_messages(
     }
     let mut system_text = String::with_capacity(est_sys.min(MAX_PROMPT_CHARS + 1024));
     let mut user_text = String::with_capacity(est_user.min(MAX_PROMPT_CHARS + 1024));
+    let mut current_user_text = String::new();
     user_text.push_str("[Conversation]\n");
     let mut has_transcript = false;
     let mut media_idx = 0usize;
@@ -189,9 +193,14 @@ pub fn flatten_messages(
                 }
                 user_text.push_str("[User]\n");
                 user_text.push_str(content);
+                if !current_user_text.is_empty() {
+                    current_user_text.push('\n');
+                }
+                current_user_text.push_str(content);
                 has_transcript = true;
             }
             "assistant" => {
+                current_user_text.clear();
                 if has_transcript {
                     user_text.push_str("\n\n");
                 }
@@ -203,6 +212,20 @@ pub fn flatten_messages(
                     let mut summaries = Vec::with_capacity(calls.len());
                     for call in calls {
                         let id = call.get("id").and_then(Value::as_str).unwrap_or("");
+                        if call.get("type").and_then(Value::as_str) == Some("custom") {
+                            let name = call
+                                .get("custom")
+                                .and_then(|c| c.get("name"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let input = call
+                                .get("custom")
+                                .and_then(|c| c.get("input"))
+                                .cloned()
+                                .unwrap_or_else(|| Value::String(String::new()));
+                            summaries.push(json!({ "id": id, "name": name, "input": input }));
+                            continue;
+                        }
                         let name = call
                             .get("function")
                             .and_then(|f| f.get("name"))
@@ -224,6 +247,7 @@ pub fn flatten_messages(
                 has_transcript = true;
             }
             "tool" => {
+                current_user_text.clear();
                 if has_transcript {
                     user_text.push_str("\n\n");
                 }
@@ -257,6 +281,7 @@ pub fn flatten_messages(
     Ok(FlattenedPrompt {
         system_text,
         user_text,
+        current_user_text,
     })
 }
 
@@ -777,17 +802,29 @@ pub fn build_turn_messages(raw_body: &Value) -> Vec<Value> {
                             .and_then(Value::as_str)
                             .unwrap_or("");
                         let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-                        let raw_args = item.get("arguments").or_else(|| item.get("input"));
-                        let args = match raw_args {
-                            Some(Value::String(s)) => s.clone(),
-                            Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
-                            None => "{}".into(),
+                        let call_obj = if etype == Some("custom_tool_call") {
+                            let input_val = item
+                                .get("input")
+                                .or_else(|| item.get("arguments"))
+                                .cloned()
+                                .unwrap_or_else(|| Value::String(String::new()));
+                            json!({
+                                "id": call_id,
+                                "type": "custom",
+                                "custom": { "name": name, "input": input_val }
+                            })
+                        } else {
+                            let args = match item.get("arguments") {
+                                Some(Value::String(s)) => s.clone(),
+                                Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+                                None => "{}".into(),
+                            };
+                            json!({
+                                "id": call_id,
+                                "type": "function",
+                                "function": { "name": name, "arguments": args }
+                            })
                         };
-                        let call_obj = json!({
-                            "id": call_id,
-                            "type": "function",
-                            "function": { "name": name, "arguments": args }
-                        });
                         if let Some(last) = out.last_mut().and_then(Value::as_object_mut)
                             && last.get("role").and_then(Value::as_str) == Some("assistant")
                             && last.get("content").and_then(Value::as_str) == Some("")

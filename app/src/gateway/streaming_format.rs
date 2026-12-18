@@ -766,12 +766,7 @@ pub(crate) async fn emit_text_delta(
                 "type": "message",
                 "status": "in_progress",
                 "role": "assistant",
-                "content": [{
-                    "type": "output_text",
-                    "text": "",
-                    "annotations": [],
-                    "logprobs": []
-                }]
+                "content": []
             }),
         );
         let ev = format_responses_event("response.output_item.added", resp_seq, added);

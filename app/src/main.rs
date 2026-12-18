@@ -87,8 +87,15 @@ async fn main() {
     let actual_port = listener
         .local_addr()
         .map_or(runtime.listen_port(), |a| a.port());
-    let listener = LimitedListener::new(listener, 128).tap_io(|io| {
-        let _ = io.stream.set_nodelay(true);
+    let header_timeout = gateway::http::resolve_header_read_timeout(&runtime.env);
+    let listener = gateway::http::LimitedListener::with_timeouts(
+        listener,
+        128,
+        header_timeout,
+        gateway::http::DEFAULT_KEEPALIVE_IDLE_TIMEOUT,
+    )
+    .tap_io(|io| {
+        let _ = io.set_nodelay(true);
     });
     runtime.set_listen_port(actual_port);
 
@@ -256,88 +263,5 @@ impl OsSignals {
         {
             tokio::signal::ctrl_c().await
         }
-    }
-}
-
-struct PermittedStream {
-    stream: tokio::net::TcpStream,
-    _permit: tokio::sync::OwnedSemaphorePermit,
-}
-
-impl tokio::io::AsyncRead for PermittedStream {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
-    }
-}
-
-impl tokio::io::AsyncWrite for PermittedStream {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
-    }
-}
-
-struct LimitedListener {
-    inner: tokio::net::TcpListener,
-    permits: Arc<tokio::sync::Semaphore>,
-}
-
-impl LimitedListener {
-    fn new(inner: tokio::net::TcpListener, max_connections: usize) -> Self {
-        Self {
-            inner,
-            permits: Arc::new(tokio::sync::Semaphore::new(max_connections.max(1))),
-        }
-    }
-}
-
-impl axum::serve::Listener for LimitedListener {
-    type Io = PermittedStream;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            let Ok(permit) = Arc::clone(&self.permits).acquire_owned().await else {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            };
-            if let Ok((stream, addr)) = self.inner.accept().await {
-                let _ = stream.set_nodelay(true);
-                return (
-                    PermittedStream {
-                        stream,
-                        _permit: permit,
-                    },
-                    addr,
-                );
-            }
-            drop(permit);
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.inner.local_addr()
     }
 }

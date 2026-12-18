@@ -353,9 +353,15 @@ pub fn build_responses_sse_body(result: &TurnResult) -> String {
 
     if let Some(items) = response.get("output").and_then(Value::as_array) {
         for (idx, item) in items.iter().enumerate() {
+            let mut added_item = item.clone();
+            if added_item.get("type").and_then(Value::as_str) == Some("message")
+                && let Some(obj) = added_item.as_object_mut()
+            {
+                obj.insert("content".into(), Value::Array(Vec::new()));
+            }
             let mut added = Map::new();
             added.insert("output_index".into(), Value::from(idx));
-            added.insert("item".into(), item.clone());
+            added.insert("item".into(), added_item);
             emit("response.output_item.added", added);
 
             if item.get("type").and_then(Value::as_str) == Some("message")
@@ -528,7 +534,7 @@ pub fn format_responses_terminal_sse(
                     "type": "message",
                     "status": "in_progress",
                     "role": "assistant",
-                    "content": [{ "type": "output_text", "text": "", "annotations": [], "logprobs": [] }]
+                    "content": []
                 }),
             );
             frames.push(format_responses_event(
