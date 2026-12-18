@@ -345,14 +345,23 @@ pub fn build_responses_sse_body(result: &TurnResult) -> String {
         o.insert("output".into(), Value::Array(Vec::new()));
     }
     let mut m = Map::new();
-    m.insert("response".into(), created_resp);
+    m.insert("response".into(), created_resp.clone());
     emit("response.created", m);
+    let mut in_prog = Map::new();
+    in_prog.insert("response".into(), created_resp);
+    emit("response.in_progress", in_prog);
 
     if let Some(items) = response.get("output").and_then(Value::as_array) {
         for (idx, item) in items.iter().enumerate() {
+            let mut added_item = item.clone();
+            if added_item.get("type").and_then(Value::as_str) == Some("message")
+                && let Some(obj) = added_item.as_object_mut()
+            {
+                obj.insert("content".into(), Value::Array(Vec::new()));
+            }
             let mut added = Map::new();
             added.insert("output_index".into(), Value::from(idx));
-            added.insert("item".into(), item.clone());
+            added.insert("item".into(), added_item);
             emit("response.output_item.added", added);
 
             if item.get("type").and_then(Value::as_str) == Some("message")
@@ -367,6 +376,16 @@ pub fn build_responses_sse_body(result: &TurnResult) -> String {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                let mut part_added = Map::new();
+                part_added.insert("item_id".into(), Value::String(item_id.clone()));
+                part_added.insert("output_index".into(), Value::from(idx));
+                part_added.insert("content_index".into(), Value::from(0));
+                part_added.insert(
+                    "part".into(),
+                    json!({ "type": "output_text", "text": "", "annotations": [], "logprobs": [] }),
+                );
+                emit("response.content_part.added", part_added);
+
                 let mut delta = Map::new();
                 delta.insert("item_id".into(), Value::String(item_id.clone()));
                 delta.insert("output_index".into(), Value::from(idx));
@@ -374,7 +393,7 @@ pub fn build_responses_sse_body(result: &TurnResult) -> String {
                 delta.insert("delta".into(), Value::String(text.into()));
                 emit("response.output_text.delta", delta);
 
-                if !result.incomplete
+                let anns_for_part = if !result.incomplete
                     && let Some(anns) = item
                         .get("content")
                         .and_then(|c| c.get(0))
@@ -390,17 +409,40 @@ pub fn build_responses_sse_body(result: &TurnResult) -> String {
                         a_ev.insert("annotation".into(), ann.clone());
                         emit("response.output_text.annotation.added", a_ev);
                     }
-                }
+                    anns.clone()
+                } else {
+                    Vec::new()
+                };
 
                 let mut done = Map::new();
-                done.insert("item_id".into(), Value::String(item_id));
+                done.insert("item_id".into(), Value::String(item_id.clone()));
                 done.insert("output_index".into(), Value::from(idx));
                 done.insert("content_index".into(), Value::from(0));
                 done.insert("text".into(), Value::String(text.into()));
                 emit("response.output_text.done", done);
+
+                let mut part_done = Map::new();
+                part_done.insert("item_id".into(), Value::String(item_id));
+                part_done.insert("output_index".into(), Value::from(idx));
+                part_done.insert("content_index".into(), Value::from(0));
+                part_done.insert(
+                    "part".into(),
+                    json!({
+                        "type": "output_text",
+                        "text": text,
+                        "annotations": anns_for_part,
+                        "logprobs": []
+                    }),
+                );
+                emit("response.content_part.done", part_done);
             } else if item.get("type").and_then(Value::as_str) == Some("function_call") {
                 let item_id = item
                     .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let fn_name = item
+                    .get("name")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
@@ -418,6 +460,7 @@ pub fn build_responses_sse_body(result: &TurnResult) -> String {
                 let mut arg_done = Map::new();
                 arg_done.insert("item_id".into(), Value::String(item_id));
                 arg_done.insert("output_index".into(), Value::from(idx));
+                arg_done.insert("name".into(), Value::String(fn_name));
                 arg_done.insert("arguments".into(), Value::String(args));
                 emit("response.function_call_arguments.done", arg_done);
             }
@@ -491,13 +534,26 @@ pub fn format_responses_terminal_sse(
                     "type": "message",
                     "status": "in_progress",
                     "role": "assistant",
-                    "content": [{ "type": "output_text", "text": "", "annotations": [], "logprobs": [] }]
+                    "content": []
                 }),
             );
             frames.push(format_responses_event(
                 "response.output_item.added",
                 seq,
                 added,
+            ));
+            let mut part_added = Map::new();
+            part_added.insert("item_id".into(), Value::String(msg_item_id.to_string()));
+            part_added.insert("output_index".into(), Value::from(0));
+            part_added.insert("content_index".into(), Value::from(0));
+            part_added.insert(
+                "part".into(),
+                json!({ "type": "output_text", "text": "", "annotations": [], "logprobs": [] }),
+            );
+            frames.push(format_responses_event(
+                "response.content_part.added",
+                seq,
+                part_added,
             ));
         }
         if !unsent_text.is_empty() {
@@ -538,6 +594,20 @@ pub fn format_responses_terminal_sse(
             done,
         ));
 
+        let mut part_done = Map::new();
+        part_done.insert("item_id".into(), Value::String(msg_item_id.to_string()));
+        part_done.insert("output_index".into(), Value::from(0));
+        part_done.insert("content_index".into(), Value::from(0));
+        part_done.insert(
+            "part".into(),
+            json!({ "type": "output_text", "text": turn.content, "annotations": anns, "logprobs": [] }),
+        );
+        frames.push(format_responses_event(
+            "response.content_part.done",
+            seq,
+            part_done,
+        ));
+
         let mut item_done = Map::new();
         item_done.insert("output_index".into(), Value::from(0));
         item_done.insert(
@@ -571,6 +641,11 @@ pub fn format_responses_terminal_sse(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let fn_name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let args = item
                 .get("arguments")
                 .and_then(Value::as_str)
@@ -598,6 +673,7 @@ pub fn format_responses_terminal_sse(
             let mut arg_done = Map::new();
             arg_done.insert("item_id".into(), Value::String(fc_id));
             arg_done.insert("output_index".into(), Value::from(idx));
+            arg_done.insert("name".into(), Value::String(fn_name));
             arg_done.insert("arguments".into(), Value::String(args));
             frames.push(format_responses_event(
                 "response.function_call_arguments.done",

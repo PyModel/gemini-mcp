@@ -67,6 +67,18 @@ impl Default for H2Keepalive {
     }
 }
 
+impl H2Keepalive {
+    /// Parses `GATEWAY_HTTP2_PING_INTERVAL_MS` (`0` disables PING; `1000..=300000` ms).
+    pub fn from_env(env: &EnvSnapshot) -> Result<Self, GatewayFault> {
+        let ping_interval = crate::gateway::environment::parse_http2_ping_interval_ms(env)?
+            .unwrap_or(PING_INTERVAL);
+        Ok(Self {
+            ping_interval,
+            stall_watchdog: STALL_WATCHDOG,
+        })
+    }
+}
+
 fn build_tls_config(alpn: Vec<Vec<u8>>) -> Result<Arc<ClientConfig>, GatewayFault> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -256,7 +268,7 @@ impl H2Stream {
                 Ok(Some(Ok(chunk))) => {
                     drained = drained.saturating_add(chunk.len());
                     if drained > MAX_DRAIN_BYTES {
-                        return Err(GatewayFault::new("NATIVE_STREAM_FAILED", 502));
+                        return Err(GatewayFault::new("NATIVE_TRAILER_DRAIN_LIMIT", 502));
                     }
                     self.body
                         .flow_control()
@@ -322,10 +334,16 @@ pub async fn open_h2_stream_with_method(
     } else {
         resolve_proxy_for_url(target, env)
     };
-    let use_pool = keepalive == H2Keepalive::default();
+    let env_keepalive = H2Keepalive::from_env(env)?;
+    let keepalive = if keepalive == H2Keepalive::default() {
+        env_keepalive
+    } else {
+        keepalive
+    };
+    let use_pool = keepalive == env_keepalive;
 
     if use_pool {
-        let pool_key = H2PoolKey::new(target.scheme(), &bare_host, port, proxy.as_ref());
+        let pool_key = H2PoolKey::new(target.scheme(), &bare_host, port, proxy.as_ref(), keepalive);
         let mut stale_retries = 0u8;
         let mut joined_cold_dial = false;
         loop {
@@ -909,17 +927,24 @@ where
             return;
         };
         let keepalive_loop = async {
+            if keepalive.ping_interval.is_zero() {
+                std::future::pending::<()>().await;
+                return;
+            }
+            let ping_ms = u64::try_from(keepalive.ping_interval.as_millis()).unwrap_or(u64::MAX);
             loop {
-                tokio::time::sleep(keepalive.ping_interval).await;
+                let now_ms = u64::try_from(opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let elapsed = now_ms.saturating_sub(last_inbound_ka.load(Ordering::Relaxed));
+                if elapsed < ping_ms {
+                    tokio::time::sleep(Duration::from_millis(ping_ms - elapsed)).await;
+                    continue;
+                }
                 let before_ms = last_inbound_ka.load(Ordering::Relaxed);
-                let pong =
-                    tokio::time::timeout(keepalive.stall_watchdog, pp.ping(h2::Ping::opaque()))
-                        .await;
-                match pong {
-                    Ok(Ok(_)) => {}
-                    Err(_) if last_inbound_ka.load(Ordering::Relaxed) != before_ms => {
-                        // Inbound DATA arrived during PING wait; re-arm instead of dropping active stream.
-                    }
+                match tokio::time::timeout(keepalive.stall_watchdog, pp.ping(h2::Ping::opaque()))
+                    .await
+                {
+                    Ok(Ok(_)) => tokio::time::sleep(keepalive.ping_interval).await,
+                    Err(_) if last_inbound_ka.load(Ordering::Relaxed) != before_ms => {}
                     _ => break,
                 }
             }

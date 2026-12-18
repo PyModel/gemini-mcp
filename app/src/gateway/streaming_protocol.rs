@@ -1,24 +1,79 @@
 //! Protocol-specific SSE framing adapters (`OpenAI` Chat Completions, `OpenAI` Responses,
 //! Anthropic Messages, and Gemini / Vertex AI SSE) consumed by [`crate::gateway::streaming_engine`].
 
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
 use bytes::Bytes;
 use serde_json::{Map, Value, json};
+use url::Url;
 
+use crate::gateway::accounts::AccountManager;
 use crate::gateway::anthropic_codec::{
-    ActiveBlock, anthropic_error_type, emit_anthropic_text, emit_anthropic_thinking,
-    finish_anthropic_stream, format_anthropic_sse,
+    ActiveBlock, ActiveBlockKind, anthropic_error_type, emit_anthropic_text,
+    emit_anthropic_thinking, finish_anthropic_stream, format_anthropic_sse,
 };
+use crate::gateway::api_auth::UsageCredit;
+use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
-use crate::gateway::state::TokenTally;
+use crate::gateway::generic_replies::GenericReplies;
+use crate::gateway::media_upload::ExtractedMediaItem;
+use crate::gateway::pool::AccountPool;
+use crate::gateway::provider::{CandidateAccount, OpenedCandidateStream};
+use crate::gateway::state::{StateStore, TokenTally};
 use crate::gateway::streaming_format::{
-    SseSender, compute_unsent_suffix, emit_chat_terminal_sse, emit_text_delta,
+    OwnedActiveGuard, SseSender, compute_unsent_suffix, emit_chat_terminal_sse, emit_text_delta,
     format_chat_reasoning_chunk, format_chat_role_chunk, format_stream_error_event,
 };
+use crate::gateway::telemetry::TelemetryStore;
 use crate::gateway::vertex_codec::vertex_error_json;
+use crate::openai::contract::NormalizedChatRequest;
 use crate::openai::response::{TurnResult, format_responses_event, format_responses_terminal_sse};
+use crate::wire::oauth::OAuthProfile;
 
 pub(crate) const SSE_KEEPALIVE_FRAME: &[u8] = b": keepalive\n\n";
 pub(crate) const ANTHROPIC_PING_FRAME: &[u8] = b"event: ping\ndata: {\"type\":\"ping\"}\n\n";
+
+pub(crate) struct StreamEngineContext {
+    pub request_id: String,
+    pub telemetry_path: String,
+    pub store_mu: Arc<Mutex<StateStore>>,
+    pub accounts_mu: Arc<Mutex<AccountManager>>,
+    pub telemetry_mu: Arc<Mutex<TelemetryStore>>,
+    pub total_errors: Arc<AtomicU64>,
+    pub pool: AccountPool,
+    pub token_endpoint: String,
+    pub allow_insecure_test_downloads: bool,
+    pub env: EnvSnapshot,
+    pub started: Instant,
+    pub deadline: Instant,
+    pub progress_budget: Duration,
+    pub progress_ceiling: Instant,
+    pub grpc_timeout: Duration,
+    pub generic_replies: GenericReplies,
+    pub credit: UsageCredit,
+    pub post_text_idle: Duration,
+    pub keepalive_interval: Duration,
+    pub sse: SseSender,
+    pub active_guard: OwnedActiveGuard,
+    pub normalized: NormalizedChatRequest,
+    pub declared_schemas: BTreeMap<String, Value>,
+    pub tool_nonce: Option<String>,
+    pub base_user_text: String,
+    pub current_user_text: String,
+    pub wire_bytes: Bytes,
+    pub media_items: Vec<ExtractedMediaItem>,
+    pub rpc_url: Url,
+    pub profile: Option<OAuthProfile>,
+    pub prompt_chars: usize,
+    pub downgrade_backoff_retries: u64,
+    pub selected_candidates: Vec<CandidateAccount>,
+    pub opened: OpenedCandidateStream,
+    pub allow_native_tools: bool,
+    pub temporary_chat: bool,
+}
 
 /// Protocol-specific framing adapter driven by `spawn_streaming_engine`.
 pub(crate) enum StreamProtocol {
@@ -72,7 +127,13 @@ impl StreamProtocol {
 
     pub(crate) const fn can_failover_before_output(&self) -> bool {
         match self {
-            Self::Anthropic { active_block, .. } => active_block.is_none(),
+            Self::Anthropic { active_block, .. } => matches!(
+                active_block,
+                None | Some(ActiveBlock {
+                    kind: ActiveBlockKind::Thinking,
+                    ..
+                })
+            ),
             Self::OpenAiChat { .. } | Self::OpenAiResponses { .. } | Self::Vertex { .. } => true,
         }
     }
@@ -134,24 +195,28 @@ impl StreamProtocol {
                 resp_seq,
                 ..
             } => {
+                let resp_obj = json!({
+                    "id": resp_id,
+                    "object": "response",
+                    "created_at": created,
+                    "status": "in_progress",
+                    "error": Value::Null,
+                    "incomplete_details": Value::Null,
+                    "model": model_id,
+                    "output": [],
+                    "usage": Value::Null,
+                    "parallel_tool_calls": parallel_tool_calls,
+                });
                 let mut created_ev = Map::new();
-                created_ev.insert(
-                    "response".into(),
-                    json!({
-                        "id": resp_id,
-                        "object": "response",
-                        "created_at": created,
-                        "status": "in_progress",
-                        "error": Value::Null,
-                        "incomplete_details": Value::Null,
-                        "model": model_id,
-                        "output": [],
-                        "usage": Value::Null,
-                        "parallel_tool_calls": parallel_tool_calls,
-                    }),
-                );
+                created_ev.insert("response".into(), resp_obj.clone());
                 let evt = format_responses_event("response.created", resp_seq, created_ev);
-                sse.send(Bytes::from(evt)).await
+                if !sse.send(Bytes::from(evt)).await {
+                    return false;
+                }
+                let mut in_prog_ev = Map::new();
+                in_prog_ev.insert("response".into(), resp_obj);
+                let prog_evt = format_responses_event("response.in_progress", resp_seq, in_prog_ev);
+                sse.send(Bytes::from(prog_evt)).await
             }
             Self::Anthropic {
                 msg_id,
@@ -514,11 +579,12 @@ impl StreamProtocol {
                     .and_then(|u| u.get("completion_tokens").and_then(Value::as_u64))
                     .unwrap_or(1)
                     .max(1);
+                let finish_reason = if turn.incomplete { "OTHER" } else { "STOP" };
                 let final_ev = json!({
                     "candidates": [{
                         "index": 0,
                         "content": { "role": "model", "parts": final_parts },
-                        "finishReason": "STOP"
+                        "finishReason": finish_reason
                     }],
                     "usageMetadata": {
                         "promptTokenCount": input_tokens,

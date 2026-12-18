@@ -148,7 +148,10 @@ pub fn build_chat_cli_payload_with_media(
         let trimmed = raw_img.trim();
         let (item_len, data_url) = if trimmed.starts_with("data:") {
             let v = decode_inline_image_data_url(trimmed)?;
-            (v.bytes.len(), trimmed.to_string())
+            (
+                v.bytes.len(),
+                format!("data:{};base64,{}", v.mime_type, STANDARD.encode(&v.bytes)),
+            )
         } else {
             let bytes = read_local_file_safe(Path::new(trimmed))?;
             let mime = sniff_mime_type(&bytes)
@@ -378,6 +381,16 @@ pub async fn run_chat_cmd(
         write_cli_output(parsed)?;
         return Ok(CliOutcome::ExitFailed);
     }
+    let incomplete = parsed.get("status").and_then(Value::as_str) == Some("incomplete")
+        || parsed.get("incomplete").and_then(Value::as_bool) == Some(true)
+        || parsed
+            .get("incomplete_details")
+            .is_some_and(|v| !v.is_null())
+        || resp
+            .headers
+            .get("x-gemini-incomplete")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
     if json_mode {
         write_cli_output(parsed)?;
     } else {
@@ -386,6 +399,13 @@ pub async fn run_chat_cmd(
             .and_then(Value::as_str)
             .unwrap_or("");
         write_cli_output(text)?;
+        if incomplete {
+            eprintln!("warning: response is incomplete due to upstream interruption");
+        }
     }
-    Ok(CliOutcome::ExitOk)
+    Ok(if incomplete {
+        CliOutcome::ExitFailed
+    } else {
+        CliOutcome::ExitOk
+    })
 }

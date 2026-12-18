@@ -595,11 +595,12 @@ pub(crate) fn build_vertex_generate_json(
         .and_then(|u| u.get("completion_tokens").and_then(Value::as_u64))
         .unwrap_or(1)
         .max(1);
+    let finish_reason = if turn.incomplete { "OTHER" } else { "STOP" };
     json!({
         "candidates": [{
             "index": 0,
             "content": { "role": "model", "parts": parts },
-            "finishReason": "STOP"
+            "finishReason": finish_reason
         }],
         "usageMetadata": {
             "promptTokenCount": input_tokens,

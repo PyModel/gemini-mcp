@@ -61,29 +61,10 @@ pub const VIDEO_GENERATION_CAPABILITIES: [u64; 21] = [
 ];
 pub const MAX_NATIVE_IMAGE_ATTACHMENTS: usize = 256;
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct DecodedSubscription {
-    pub tier: String,
-    pub policy: Option<String>,
-    pub native_tier: Option<u64>,
-    pub native_tier_name: Option<&'static str>,
-    pub is_forced: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct DecodedUsageRow {
-    pub label: String,
-    pub used_percent: f64,
-    pub window_refresh_secs: Option<u64>,
-    pub remaining: Option<u64>,
-    pub max_units: Option<u64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct DecodedUsageInfo {
-    pub plan_tier: Option<String>,
-    pub rows: Vec<DecodedUsageRow>,
-}
+pub use crate::wire::robin_meta::{
+    DecodedSubscription, DecodedUsageInfo, DecodedUsageRow, build_usage_info_wire,
+    build_user_status_wire, decode_usage_info, decode_user_status,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct RequestMetadataOptions {
@@ -126,6 +107,7 @@ pub struct DecodedGenerateFrame {
     pub thoughts: Vec<String>,
     pub completed: bool,
     pub candidate_finished: bool,
+    pub refused: bool,
     pub fallback: Option<u64>,
     pub attribution: Option<String>,
     pub downgrade_reason: Option<u64>,
@@ -398,16 +380,31 @@ pub fn decode_process_query_frame(
         return Ok(None);
     };
     let fields = parse(client.payload)?;
+    let mut attribution: Option<String> = None;
+    for f in fields.iter().filter(|f| f.number == 30 && f.wire == 2) {
+        if f.payload.len() > 4096 {
+            return Err(ProtoError::new("Attribution exceeds 4096 bytes"));
+        }
+        let text = std::str::from_utf8(f.payload)
+            .map_err(|_| ProtoError::new("Invalid UTF-8 attribution"))?;
+        if !text.is_empty() {
+            if let Some(prev) = attribution.as_deref() {
+                if prev != text {
+                    return Err(ProtoError::new("Conflicting attribution fields"));
+                }
+            } else {
+                attribution = Some(text.to_string());
+            }
+        }
+    }
     let mut out = DecodedGenerateFrame {
         completed: has_done_marker || decode_scalar_from_fields(&fields, 9)? == Some(1),
         candidate_finished: false,
-        fallback: decode_scalar_from_fields(&fields, 11)?,
-        attribution: fields
+        refused: fields
             .iter()
-            .find(|f| f.number == 30 && f.wire == 2)
-            .and_then(|f| std::str::from_utf8(f.payload).ok())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
+            .any(|f| matches!(f.number, 13 | 17) && f.wire == 2),
+        fallback: decode_scalar_from_fields(&fields, 11)?,
+        attribution,
         downgrade_reason: decode_scalar_from_fields(&fields, 31)?,
         resolved_mode_category: decode_scalar_from_fields(&fields, 41)?,
         thinking_level: decode_scalar_from_fields(&fields, 42)?,
@@ -457,12 +454,18 @@ pub fn decode_process_query_frame(
         {
             out.text = Some(txt.to_string());
         }
-        // G-04: decode ROBIN thought summary / reasoning text (`ModelResponse.37`, direct UTF-8 or nested sub-fields 1/2).
+        // G-04: decode ROBIN thought summary / reasoning text (`ModelResponse.37` and `ModelResponse.12`).
         for th in model_fields
             .iter()
             .filter(|f| f.number == 37 && f.wire == 2)
         {
             extract_thought_field(th.payload, &mut out.thoughts);
+        }
+        for f12 in model_fields
+            .iter()
+            .filter(|f| f.number == 12 && f.wire == 2)
+        {
+            extract_model_field12_thoughts(f12.payload, &mut out.thoughts);
         }
         // Extract generated image URLs: ModelResponse.5 -> Node.1 -> ImageBlock.21 -> GeneratedImage.1 -> url(1)
         for tree in model_fields.iter().filter(|f| f.number == 5 && f.wire == 2) {
@@ -490,6 +493,40 @@ pub fn decode_process_query_frame(
         }
     }
     Ok(Some(out))
+}
+
+fn push_printable_thought(payload: &[u8], out: &mut Vec<String>) -> bool {
+    if let Ok(s) = std::str::from_utf8(payload)
+        && !s.trim().is_empty()
+        && !s
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        if !out.iter().any(|existing| existing == s) {
+            out.push(s.to_string());
+        }
+        return true;
+    }
+    false
+}
+
+fn extract_model_field12_thoughts(payload: &[u8], out: &mut Vec<String>) {
+    let Ok(sub) = parse(payload) else {
+        return;
+    };
+    for f1 in sub.iter().filter(|f| f.number == 1 && f.wire == 2) {
+        // Recognize the nested `f12.f1.f1` message shape first (e.g. 65-byte strings whose
+        // `0x0a 0x41` prefix is also printable UTF-8), falling back to direct text.
+        if let Ok(inner) = parse(f1.payload)
+            && let [only] = inner.as_slice()
+            && only.number == 1
+            && only.wire == 2
+            && push_printable_thought(only.payload, out)
+        {
+            continue;
+        }
+        let _ = push_printable_thought(f1.payload, out);
+    }
 }
 
 fn extract_thought_field(payload: &[u8], out: &mut Vec<String>) {
@@ -589,7 +626,7 @@ pub fn decode_grpc_frames_bytes(buf: &mut BytesMut) -> Result<Vec<Bytes>, ProtoE
     Ok(frames)
 }
 
-fn decode_scalar_from_fields(
+pub(super) fn decode_scalar_from_fields(
     fields: &[crate::wire::protobuf::WireField<'_>],
     number: u32,
 ) -> Result<Option<u64>, ProtoError> {
@@ -617,153 +654,6 @@ fn decode_scalar_from_fields(
 pub fn decode_scalar_field(data: &[u8], number: u32) -> Result<Option<u64>, ProtoError> {
     let fields = parse(data)?;
     decode_scalar_from_fields(&fields, number)
-}
-
-/// Builds a gRPC `GetUserStatus` request payload (requesting capability `529` for subscription tier).
-pub fn build_user_status_wire() -> Result<Vec<u8>, ProtoError> {
-    let meta = build_request_metadata(&RequestMetadataOptions {
-        client_type: 21,
-        language_code: Some("en".into()),
-        interface_language_code: Some("en".into()),
-        ui_source: Some(1),
-        subscription_tier_capability: true,
-        ..Default::default()
-    })?;
-    let body = length_delimited(1, &meta)?;
-    encode_grpc_frame(&body)
-}
-
-/// Builds a gRPC `GetUsageInfo` request payload (empty framed protobuf).
-pub fn build_usage_info_wire() -> Result<Vec<u8>, ProtoError> {
-    encode_grpc_frame(&[])
-}
-
-fn native_tier_name(code: u64) -> Option<&'static str> {
-    match code {
-        0 => Some("TIER_UNSPECIFIED"),
-        1 => Some("BASIC_USER"),
-        2 => Some("TIER1"),
-        3 => Some("TIER2"),
-        4 => Some("LITE_USER"),
-        5 => Some("TIER_NEON"),
-        _ => None,
-    }
-}
-
-fn map_plan_tier(code: u64, policy: Option<&str>) -> String {
-    if let Some(p) = policy {
-        let lc = p.to_ascii_lowercase();
-        if lc.contains("ultra") && lc.contains("neon") && matches!(code, 0 | 3 | 5) {
-            return "ultra_neon".into();
-        }
-    }
-    match code {
-        1 => return "free".into(),
-        2 => return "pro".into(),
-        3 => return "ultra".into(),
-        4 => return "plus".into(),
-        5 => return "ultra_neon".into(),
-        _ => {}
-    }
-    if let Some(p) = policy {
-        let lc = p.to_ascii_lowercase();
-        if lc.contains("ultra") && lc.contains("neon") {
-            return "ultra_neon".into();
-        }
-        if lc.contains("ultra") {
-            return "ultra".into();
-        }
-        if lc.contains("pro") {
-            return "pro".into();
-        }
-        if lc.contains("plus") {
-            return "plus".into();
-        }
-    }
-    "unknown".into()
-}
-
-/// Decodes a `GetUserStatus` protobuf response into the normalized subscription tier.
-pub fn decode_user_status(bytes: &[u8]) -> Result<DecodedSubscription, ProtoError> {
-    let fields = parse(bytes)?;
-    let tier_code = decode_scalar_from_fields(&fields, 21)?;
-    let is_forced = decode_scalar_from_fields(&fields, 29)?.is_some_and(|v| v != 0);
-    let mut policy = None;
-    for f in fields.iter().filter(|f| f.number == 34 && f.wire == 2) {
-        if let Ok(sub) = parse(f.payload)
-            && let Some(p) = sub.iter().find(|sf| sf.number == 1 && sf.wire == 2)
-            && let Ok(s) = std::str::from_utf8(p.payload)
-            && !s.is_empty()
-        {
-            policy = Some(s.to_string());
-            break;
-        }
-    }
-    let code = tier_code.unwrap_or(0);
-    let tier = map_plan_tier(code, policy.as_deref());
-    Ok(DecodedSubscription {
-        tier,
-        policy,
-        native_tier: tier_code,
-        native_tier_name: tier_code.and_then(native_tier_name),
-        is_forced,
-    })
-}
-
-/// Decodes a `GetUsageInfo` protobuf response into live usage percentage & refresh-window rows.
-pub fn decode_usage_info(bytes: &[u8]) -> Result<DecodedUsageInfo, ProtoError> {
-    let fields = parse(bytes)?;
-    let plan_tier = decode_scalar_from_fields(&fields, 2)?
-        .map(|code| map_plan_tier(code, None))
-        .filter(|t| t != "unknown");
-    let mut rows = Vec::new();
-    for entry in fields.iter().filter(|f| f.number == 3 && f.wire == 2) {
-        let Ok(ef) = parse(entry.payload) else {
-            continue;
-        };
-        let Some(window) = ef.iter().find(|f| f.number == 2 && f.wire == 2) else {
-            continue;
-        };
-        let Ok(wf) = parse(window.payload) else {
-            continue;
-        };
-        let label = wf
-            .iter()
-            .find(|f| f.number == 3 && f.wire == 2)
-            .and_then(|f| std::str::from_utf8(f.payload).ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let used_frac = wf
-            .iter()
-            .filter(|f| f.number == 2 && f.wire == 5)
-            .find_map(|f| <[u8; 4]>::try_from(f.payload).ok())
-            .map(|arr| f64::from(f32::from_le_bytes(arr)))
-            .filter(|v| v.is_finite() && *v >= 0.0);
-        let refresh_secs = wf
-            .iter()
-            .find(|f| f.number == 1 && f.wire == 2)
-            .and_then(|f| parse(f.payload).ok())
-            .and_then(|tf| decode_scalar_from_fields(&tf, 1).ok().flatten());
-        let remaining = decode_scalar_from_fields(&wf, 5).ok().flatten();
-        let max_units = decode_scalar_from_fields(&wf, 6).ok().flatten();
-        if let (Some(label), Some(frac)) = (label, used_frac) {
-            let pct = ((frac * 1000.0).round() / 10.0).clamp(0.0, 100.0);
-            rows.push(DecodedUsageRow {
-                label,
-                used_percent: pct,
-                window_refresh_secs: refresh_secs,
-                remaining,
-                max_units,
-            });
-        }
-    }
-    rows.sort_by_key(|r| match r.label.to_ascii_lowercase().as_str() {
-        "current usage" => 0u8,
-        "weekly limit" => 1u8,
-        _ => 2u8,
-    });
-    Ok(DecodedUsageInfo { plan_tier, rows })
 }
 
 #[cfg(test)]

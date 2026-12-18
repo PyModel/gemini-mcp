@@ -109,13 +109,8 @@ pub(crate) async fn start_streaming_chat_or_responses(
         }
         let tokens = TokenTally::turn(&out.turn);
         credit.record(&store_mu, normalized.model.id, tokens);
-        return build_buffered_sse_response(
-            &route,
-            normalized.model.mode_category,
-            usage_mode,
-            &out,
-        )
-        .map_err(|e| TurnExecutionError::new(e, out.request_id, out.attempts));
+        return build_buffered_sse_response(&route, &normalized, usage_mode, &out)
+            .map_err(|e| TurnExecutionError::new(e, out.request_id, out.attempts));
     }
 
     let prep = prepare_chat_turn(
@@ -187,7 +182,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
 
     let request_id = prep.request_id;
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-    let response = Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "text/event-stream; charset=utf-8")
         .header("Cache-Control", "no-cache")
@@ -203,7 +198,11 @@ pub(crate) async fn start_streaming_chat_or_responses(
             "X-Gemini-Failover-Count",
             opened.failover_events.len().to_string(),
         )
-        .header("X-Gemini-Provider-Attempts", opened.attempts.to_string())
+        .header("X-Gemini-Provider-Attempts", opened.attempts.to_string());
+    for (k, v) in crate::openai::contract_compat::build_disclosure_headers(&normalized, false) {
+        builder = builder.header(k, v);
+    }
+    let response = builder
         .body(Body::from_stream(ChannelByteStream(rx)))
         .map_err(|_| {
             TurnExecutionError::new(
@@ -273,6 +272,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
             declared_schemas: prep.declared_schemas,
             tool_nonce: prep.tool_nonce,
             base_user_text: prep.base_user_text,
+            current_user_text: prep.current_user_text,
             wire_bytes: prep.wire_bytes,
             media_items: prep.media_items,
             rpc_url: prep.rpc_url,

@@ -6,13 +6,16 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use url::Url;
 
 use crate::gateway::account_meta::QuotaRefreshJob;
 pub use crate::gateway::accounts_loopback::{
     LoginSideEffects, complete_login_flow_remote, fetch_google_identity, record_login_side_effects,
     start_login_with_loopback, start_login_with_loopback_opts,
+};
+pub(super) use crate::gateway::accounts_loopback::{
+    clear_failure_state, persist_account_edit, require_account,
 };
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
@@ -104,11 +107,20 @@ impl LoginFlow {
     }
 }
 
+#[derive(Debug, Clone)]
+struct StagedRotation {
+    generation: u64,
+    source_rt: String,
+    new_rt: String,
+}
+
 pub struct AccountManager {
     pub callback_host: String,
     pub callback_port: u16,
     pub token_endpoint: String,
     access_cache: BTreeMap<String, CachedAccessToken>,
+    rotated_refresh_tokens: BTreeMap<String, StagedRotation>,
+    credential_generations: BTreeMap<String, u64>,
     refresh_inflight: BTreeMap<String, (u64, tokio::sync::watch::Receiver<bool>)>,
     next_refresh_id: u64,
     flows: BTreeMap<String, LoginFlow>,
@@ -148,6 +160,8 @@ impl AccountManager {
             callback_port,
             token_endpoint,
             access_cache: BTreeMap::new(),
+            rotated_refresh_tokens: BTreeMap::new(),
+            credential_generations: BTreeMap::new(),
             refresh_inflight: BTreeMap::new(),
             next_refresh_id: 1,
             flows: BTreeMap::new(),
@@ -583,6 +597,13 @@ impl AccountManager {
             self.fail_flow_with_code(flow_id, Some(&err.code), abort_listener);
             return Err(err);
         }
+        // Only retire staged rotations and advance credential generation after reconnect saves cleanly.
+        let gen_entry = self
+            .credential_generations
+            .entry(account_id.clone())
+            .or_insert(0);
+        *gen_entry = gen_entry.saturating_add(1);
+        self.rotated_refresh_tokens.remove(&account_id);
         let ttl_ms = expires_in_secs
             .clamp(1, 31_536_000)
             .saturating_mul(1000)
@@ -863,9 +884,84 @@ impl AccountManager {
         Ok(())
     }
 
+    /// Returns the account's current credential generation (incremented on successful reconnect).
+    #[must_use]
+    pub fn credential_generation(&self, id: &str) -> u64 {
+        self.credential_generations.get(id).copied().unwrap_or(0)
+    }
+
+    /// Returns the most recent refresh token for `id` (preferring an unpersisted rotated token
+    /// matching the current credential generation).
+    #[must_use]
+    pub fn latest_refresh_token(&self, id: &str, fallback: &str) -> String {
+        let cur_gen = self.credential_generation(id);
+        self.rotated_refresh_tokens
+            .get(id)
+            .filter(|s| s.generation == cur_gen)
+            .map_or_else(|| fallback.to_string(), |s| s.new_rt.clone())
+    }
+
+    /// Stages a Google-rotated `refresh_token` in RAM if its originating credential generation
+    /// is still current.
+    pub fn record_rotated_refresh_token(
+        &mut self,
+        id: String,
+        generation: u64,
+        source_rt: String,
+        new_rt: String,
+    ) {
+        if !new_rt.is_empty() && self.credential_generation(&id) == generation {
+            self.rotated_refresh_tokens.insert(
+                id,
+                StagedRotation {
+                    generation,
+                    source_rt,
+                    new_rt,
+                },
+            );
+        }
+    }
+
+    /// Atomically flushes a staged rotated `refresh_token` into `state.json` if it still matches
+    /// the current credential generation and persisted token. Retains the staged token on save
+    /// error so a later flush retries it.
+    pub fn flush_rotated_refresh_token(
+        &mut self,
+        store: &mut StateStore,
+        id: &str,
+    ) -> Result<Option<String>, GatewayFault> {
+        let Some(staged) = self.rotated_refresh_tokens.get(id).cloned() else {
+            return Ok(None);
+        };
+        if self.credential_generation(id) != staged.generation {
+            self.rotated_refresh_tokens.remove(id);
+            return Ok(None);
+        }
+        let cur_stored = store
+            .data
+            .accounts
+            .iter()
+            .find(|a| a.get("id").and_then(Value::as_str) == Some(id))
+            .and_then(|a| a.get("refreshToken").and_then(Value::as_str));
+        if cur_stored.is_some_and(|cur| cur != staged.source_rt && cur != staged.new_rt) {
+            self.rotated_refresh_tokens.remove(id);
+            return Ok(None);
+        }
+        self.persist_rotated_refresh_token(store, id, &staged.new_rt)?;
+        if self
+            .rotated_refresh_tokens
+            .get(id)
+            .is_some_and(|c| c.generation == staged.generation && c.new_rt == staged.new_rt)
+        {
+            self.rotated_refresh_tokens.remove(id);
+        }
+        Ok(Some(staged.new_rt))
+    }
+
     /// Marks an account `status = "auth_error"` when Google permanently revokes its OAuth token.
     pub fn mark_account_auth_error(&mut self, store: &mut StateStore, id: &str, error_code: &str) {
         self.access_cache.remove(id);
+        self.rotated_refresh_tokens.remove(id);
         let now = now_ms();
         let _ = persist_account_edit(store, id, |acc| {
             acc.insert("status".into(), Value::String("auth_error".into()));
@@ -892,52 +988,6 @@ impl AccountManager {
     ) -> Result<(String, String), GatewayFault> {
         fetch_google_identity(access_token, env).await
     }
-}
-
-/// Edits the persisted account `id` and restores its previous value if `state.json` cannot be saved.
-/// Returns `Ok(false)` when no account has that id.
-pub(super) fn persist_account_edit(
-    store: &mut StateStore,
-    id: &str,
-    edit: impl FnOnce(&mut Map<String, Value>),
-) -> Result<bool, GatewayFault> {
-    let Some(idx) = store
-        .data
-        .accounts
-        .iter()
-        .position(|a| a.get("id").and_then(Value::as_str) == Some(id))
-    else {
-        return Ok(false);
-    };
-    let Some(slot) = store.data.accounts.get_mut(idx) else {
-        return Ok(false);
-    };
-    let prev = slot.clone();
-    if let Some(acc) = slot.as_object_mut() {
-        edit(acc);
-    }
-    if let Err(err) = store.save() {
-        if let Some(slot) = store.data.accounts.get_mut(idx) {
-            *slot = prev;
-        }
-        return Err(err);
-    }
-    Ok(true)
-}
-
-pub(super) fn require_account(found: bool) -> Result<(), GatewayFault> {
-    if found {
-        Ok(())
-    } else {
-        Err(GatewayFault::new("ACCOUNT_NOT_FOUND", 404))
-    }
-}
-
-pub(super) fn clear_failure_state(acc: &mut Map<String, Value>) {
-    acc.remove("cooldownUntil");
-    acc.insert("failCount".into(), Value::from(0));
-    acc.remove("lastError");
-    acc.insert("updatedAt".into(), Value::from(now_ms()));
 }
 
 #[cfg(test)]

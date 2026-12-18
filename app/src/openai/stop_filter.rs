@@ -55,6 +55,7 @@ pub struct StopSequenceFilter {
     stops: Vec<String>,
     max_len: usize,
     buf: String,
+    seeded_len: usize,
     stopped: bool,
     matched_sequence: Option<String>,
 }
@@ -72,8 +73,31 @@ impl StopSequenceFilter {
             stops,
             max_len,
             buf: String::new(),
+            seeded_len: 0,
             stopped: false,
             matched_sequence: None,
+        }
+    }
+
+    /// Seeds the filter with up to `max_len - 1` trailing bytes of already-emitted text so a
+    /// stop sequence split across a mid-stream continuation boundary is detected without
+    /// re-emitting any previously delivered bytes.
+    pub fn seed_boundary_tail(&mut self, emitted: &str) {
+        self.buf.clear();
+        self.seeded_len = 0;
+        self.stopped = false;
+        self.matched_sequence = None;
+        let keep = self.max_len.saturating_sub(1);
+        if keep == 0 || emitted.is_empty() {
+            return;
+        }
+        let mut start = emitted.len().saturating_sub(keep);
+        while start < emitted.len() && !emitted.is_char_boundary(start) {
+            start += 1;
+        }
+        if let Some(tail) = emitted.get(start..) {
+            self.buf.push_str(tail);
+            self.seeded_len = tail.len();
         }
     }
 
@@ -118,9 +142,17 @@ impl StopSequenceFilter {
         }
         if let Some((idx, seq)) = earliest {
             let matched = seq.to_string();
-            // idx comes from str::find, so it is a char boundary.
-            let out = self.buf.get(..idx).unwrap_or_default().to_string();
+            // idx comes from str::find, so it is a char boundary; never re-emit seeded bytes.
+            let out = if idx > self.seeded_len {
+                self.buf
+                    .get(self.seeded_len..idx)
+                    .unwrap_or_default()
+                    .to_string()
+            } else {
+                String::new()
+            };
             self.buf.clear();
+            self.seeded_len = 0;
             self.stopped = true;
             self.matched_sequence = Some(matched);
             return out;
@@ -138,16 +170,31 @@ impl StopSequenceFilter {
         if emit_len == 0 {
             return String::new();
         }
-        self.buf.drain(..emit_len).collect()
+        let drained: String = self.buf.drain(..emit_len).collect();
+        let skip = self.seeded_len.min(drained.len());
+        self.seeded_len -= skip;
+        if skip == 0 {
+            drained
+        } else {
+            drained.get(skip..).unwrap_or_default().to_string()
+        }
     }
 
     /// Flushes any remaining buffered text when the upstream stream ends without a stop match.
     pub fn flush(&mut self) -> String {
         if self.stopped || self.buf.is_empty() {
             self.buf.clear();
+            self.seeded_len = 0;
             return String::new();
         }
-        std::mem::take(&mut self.buf)
+        let out = self
+            .buf
+            .get(self.seeded_len..)
+            .unwrap_or_default()
+            .to_string();
+        self.buf.clear();
+        self.seeded_len = 0;
+        out
     }
 
     /// Applies stop-sequence truncation to a complete response in one pass.
@@ -201,5 +248,21 @@ mod tests {
         assert!(parse_stop_sequences(Some(&json!(42))).is_err());
         let too_many: Vec<Value> = (0..17).map(|i| json!(format!("s{i}"))).collect();
         assert!(parse_stop_sequences(Some(&Value::Array(too_many))).is_err());
+
+        // Seeded boundary catches stop sequences split across a continuation reset without re-emitting tail
+        let mut cross = StopSequenceFilter::new(&["STOP".to_string()]);
+        cross.seed_boundary_tail("Hello ST");
+        assert_eq!(cross.push("OP trailing prose"), "");
+        assert!(cross.is_stopped());
+        assert_eq!(cross.matched_sequence(), Some("STOP"));
+        assert_eq!(cross.flush(), "");
+
+        // Non-matching continuation after seeded tail emits only the new continuation bytes
+        let mut cont_ok = StopSequenceFilter::new(&["STOP".to_string()]);
+        cont_ok.seed_boundary_tail("Hello ST");
+        let mut cont_out = cont_ok.push("AR continues cleanly");
+        cont_out.push_str(&cont_ok.flush());
+        assert_eq!(cont_out, "AR continues cleanly");
+        assert!(!cont_ok.is_stopped());
     }
 }

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use crate::gateway::error::GatewayFault;
+use crate::gateway::output_verify::MAX_TOOL_CALLS_PER_TURN;
 use crate::gateway::state::random_hex;
 use crate::openai::contract::ToolChoice;
 
@@ -20,6 +21,9 @@ const CALLER_RESULT_MARKER: &str = "[Caller tool result]";
 pub struct FlattenedPrompt {
     pub system_text: String,
     pub user_text: String,
+    /// Trailing user-message content (cleared after any assistant or tool turn) used to
+    /// distinguish an explicit user quotation of a canned outage sentence from history.
+    pub current_user_text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -35,8 +39,11 @@ pub fn build_tool_instruction(
     tool_choice: &ToolChoice,
     parallel_tool_calls: bool,
 ) -> String {
-    if tools.is_empty() || matches!(tool_choice, ToolChoice::None) {
+    if tools.is_empty() {
         return String::new();
+    }
+    if matches!(tool_choice, ToolChoice::None) {
+        return crate::openai::tool_nonce::TOOL_CHOICE_NONE_INSTRUCTION.to_string();
     }
     let choice_line = match tool_choice {
         ToolChoice::Required => "You MUST request at least one declared tool.".to_string(),
@@ -154,6 +161,7 @@ pub fn flatten_messages(
     }
     let mut system_text = String::with_capacity(est_sys.min(MAX_PROMPT_CHARS + 1024));
     let mut user_text = String::with_capacity(est_user.min(MAX_PROMPT_CHARS + 1024));
+    let mut current_user_text = String::new();
     user_text.push_str("[Conversation]\n");
     let mut has_transcript = false;
     let mut media_idx = 0usize;
@@ -185,9 +193,14 @@ pub fn flatten_messages(
                 }
                 user_text.push_str("[User]\n");
                 user_text.push_str(content);
+                if !current_user_text.is_empty() {
+                    current_user_text.push('\n');
+                }
+                current_user_text.push_str(content);
                 has_transcript = true;
             }
             "assistant" => {
+                current_user_text.clear();
                 if has_transcript {
                     user_text.push_str("\n\n");
                 }
@@ -199,6 +212,20 @@ pub fn flatten_messages(
                     let mut summaries = Vec::with_capacity(calls.len());
                     for call in calls {
                         let id = call.get("id").and_then(Value::as_str).unwrap_or("");
+                        if call.get("type").and_then(Value::as_str) == Some("custom") {
+                            let name = call
+                                .get("custom")
+                                .and_then(|c| c.get("name"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let input = call
+                                .get("custom")
+                                .and_then(|c| c.get("input"))
+                                .cloned()
+                                .unwrap_or_else(|| Value::String(String::new()));
+                            summaries.push(json!({ "id": id, "name": name, "input": input }));
+                            continue;
+                        }
                         let name = call
                             .get("function")
                             .and_then(|f| f.get("name"))
@@ -220,6 +247,7 @@ pub fn flatten_messages(
                 has_transcript = true;
             }
             "tool" => {
+                current_user_text.clear();
                 if has_transcript {
                     user_text.push_str("\n\n");
                 }
@@ -253,6 +281,7 @@ pub fn flatten_messages(
     Ok(FlattenedPrompt {
         system_text,
         user_text,
+        current_user_text,
     })
 }
 
@@ -614,6 +643,9 @@ pub fn extract_tool_calls(
                         GatewayFault::new("MALFORMED_TOOL_CALL", 502)
                             .with_tool_protocol_reason("invalid_json")
                     })?;
+                    if calls.len() >= MAX_TOOL_CALLS_PER_TURN {
+                        return Err(GatewayFault::new("TOOL_SIZE_LIMIT", 502));
+                    }
                     calls.push(json!({
                         "id": format!("call_{}", random_hex(12)),
                         "type": "function",
@@ -744,33 +776,73 @@ pub fn build_turn_messages(raw_body: &Value) -> Vec<Value> {
     match raw_body.get("input") {
         Some(Value::String(s)) => out.push(json!({ "role": "user", "content": s })),
         Some(Value::Array(items)) => {
+            let mut pending_tool_images: Vec<Value> = Vec::new();
+            let flush_tool_images = |out: &mut Vec<Value>, imgs: &mut Vec<Value>| {
+                if !imgs.is_empty() {
+                    out.push(json!({
+                        "role": "user",
+                        "content": std::mem::take(imgs)
+                    }));
+                }
+            };
             for item in items {
-                match item.get("type").and_then(Value::as_str) {
-                    Some("function_call") => {
+                let etype = item.get("type").and_then(Value::as_str);
+                if !matches!(
+                    etype,
+                    Some("function_call_output" | "custom_tool_call_output")
+                ) {
+                    flush_tool_images(&mut out, &mut pending_tool_images);
+                }
+                match etype {
+                    Some("reasoning") => {}
+                    Some("function_call" | "custom_tool_call") => {
                         let call_id = item
                             .get("call_id")
                             .or_else(|| item.get("id"))
                             .and_then(Value::as_str)
                             .unwrap_or("");
                         let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-                        let args = match item.get("arguments") {
-                            Some(Value::String(s)) => s.clone(),
-                            Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
-                            None => "{}".into(),
-                        };
-                        out.push(json!({
-                            "role": "assistant",
-                            "content": "",
-                            "tool_calls": [{
+                        let call_obj = if etype == Some("custom_tool_call") {
+                            let input_val = item
+                                .get("input")
+                                .or_else(|| item.get("arguments"))
+                                .cloned()
+                                .unwrap_or_else(|| Value::String(String::new()));
+                            json!({
+                                "id": call_id,
+                                "type": "custom",
+                                "custom": { "name": name, "input": input_val }
+                            })
+                        } else {
+                            let args = match item.get("arguments") {
+                                Some(Value::String(s)) => s.clone(),
+                                Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+                                None => "{}".into(),
+                            };
+                            json!({
                                 "id": call_id,
                                 "type": "function",
                                 "function": { "name": name, "arguments": args }
-                            }]
-                        }));
+                            })
+                        };
+                        if let Some(last) = out.last_mut().and_then(Value::as_object_mut)
+                            && last.get("role").and_then(Value::as_str) == Some("assistant")
+                            && last.get("content").and_then(Value::as_str) == Some("")
+                            && let Some(arr) =
+                                last.get_mut("tool_calls").and_then(Value::as_array_mut)
+                        {
+                            arr.push(call_obj);
+                        } else {
+                            out.push(json!({
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [call_obj]
+                            }));
+                        }
                     }
                     Some("function_call_output" | "custom_tool_call_output") => {
                         let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
-                        let mut deferred_tool_images = Vec::new();
+                        let mut item_image_idx = 0usize;
                         let output = match item.get("output") {
                             Some(Value::String(s)) => s.clone(),
                             Some(Value::Array(parts)) => {
@@ -778,10 +850,10 @@ pub fn build_turn_messages(raw_body: &Value) -> Vec<Value> {
                                 for p in parts {
                                     let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
                                     if ptype == "input_image" {
-                                        deferred_tool_images.push(p.clone());
+                                        item_image_idx += 1;
+                                        pending_tool_images.push(p.clone());
                                         chunks.push(format!(
-                                            "[Tool image {} for {call_id}]",
-                                            deferred_tool_images.len()
+                                            "[Tool image {item_image_idx} for {call_id}]"
                                         ));
                                     } else if let Some(t) = p.get("text").and_then(Value::as_str) {
                                         chunks.push(t.to_string());
@@ -799,12 +871,10 @@ pub fn build_turn_messages(raw_body: &Value) -> Vec<Value> {
                             "tool_call_id": call_id,
                             "content": output
                         }));
-                        if !deferred_tool_images.is_empty() {
-                            out.push(json!({
-                                "role": "user",
-                                "content": deferred_tool_images
-                            }));
-                        }
+                    }
+                    Some("input_text") => {
+                        let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                        out.push(json!({ "role": "user", "content": text }));
                     }
                     Some("input_image" | "input_file") => {
                         out.push(json!({ "role": "user", "content": [item] }));
@@ -820,6 +890,7 @@ pub fn build_turn_messages(raw_body: &Value) -> Vec<Value> {
                     }
                 }
             }
+            flush_tool_images(&mut out, &mut pending_tool_images);
         }
         _ => {}
     }

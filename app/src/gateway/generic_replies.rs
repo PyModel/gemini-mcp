@@ -19,8 +19,11 @@ const MAX_OPERATOR_REPLIES: usize = 32;
 /// Longest operator sentence in bytes. A longer reply is a real answer, not a canned sentence.
 const MAX_REPLY_BYTES: usize = 512;
 
-const BUILT_IN_FAILURES: [&str; 1] =
-    ["I seem to be encountering an error. Can I try something else for you?"];
+const BUILT_IN_FAILURES: [&str; 3] = [
+    "I seem to be encountering an error. Can I try something else for you?",
+    "I'm having a hard time fulfilling your request. Can I help you with something else instead?",
+    "I encountered an error doing what you asked. Could you try again?",
+];
 
 const BUILT_IN_REFUSALS: [&str; 3] = [
     "I'm just a language model, so I can't help you with that.",
@@ -135,15 +138,30 @@ impl GenericReplies {
     /// The fault for a finished turn's raw answer text: `EMPTY_NATIVE_RESPONSE` when empty,
     /// `UPSTREAM_GENERIC_FAILURE` when it is a canned sentence (counted in telemetry by class),
     /// otherwise none.
+    #[cfg(test)]
     pub(crate) fn finished_text_fault(
         &self,
         text: &str,
+        telemetry: Option<&Mutex<TelemetryStore>>,
+    ) -> Option<GatewayFault> {
+        self.finished_text_fault_for_prompt(text, None, telemetry)
+    }
+
+    /// Like [`Self::finished_text_fault`], exempting a canned sentence that already appeared
+    /// literally in the caller's prompt (`prompt_text`).
+    pub(crate) fn finished_text_fault_for_prompt(
+        &self,
+        text: &str,
+        prompt_text: Option<&str>,
         telemetry: Option<&Mutex<TelemetryStore>>,
     ) -> Option<GatewayFault> {
         if text.is_empty() {
             return Some(GatewayFault::new("EMPTY_NATIVE_RESPONSE", 502));
         }
         let class = self.classify(text)?;
+        if prompt_text.is_some_and(|p| p.contains(text.trim())) {
+            return None;
+        }
         if let Some(Ok(mut telem)) = telemetry.map(Mutex::lock) {
             telem.record_generic_reply(class.as_str());
         }

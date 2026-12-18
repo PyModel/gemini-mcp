@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
@@ -16,7 +16,7 @@ use crate::gateway::accounts::AccountManager;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::provider::UpstreamEndpoints;
-use crate::gateway::state::StateStore;
+use crate::gateway::state::{StateStore, now_ms};
 use crate::gateway::telemetry::TelemetryStore;
 
 const LOGIN_FLOW_TTL_MS: u64 = 10 * 60 * 1000;
@@ -174,25 +174,28 @@ pub async fn complete_login_flow_remote(
         None
     };
 
-    // Check 64-account limit and cross-account subject deduplication before committing.
-    if let Some((_, ref got_sub)) = identity {
+    // Check 64-account limit unconditionally (even when identity is unavailable) and
+    // cross-account subject deduplication before committing.
+    {
         let store = store_mu.lock()?;
-        let conflicting = store.data.accounts.iter().any(|a| {
-            let aid = a.get("id").and_then(Value::as_str);
-            let sub = a
-                .get("googleSubject")
-                .or_else(|| a.get("subject"))
-                .and_then(Value::as_str);
-            sub == Some(got_sub.as_str()) && aid != flow.account_id.as_deref()
-        });
-        if conflicting {
-            guard.disarm();
-            accounts_mu.lock()?.fail_flow_with_code(
-                flow_id,
-                Some("DUPLICATE_GOOGLE_ACCOUNT"),
-                abort_listener,
-            );
-            return Err(GatewayFault::new("DUPLICATE_GOOGLE_ACCOUNT", 409));
+        if let Some((_, ref got_sub)) = identity {
+            let conflicting = store.data.accounts.iter().any(|a| {
+                let aid = a.get("id").and_then(Value::as_str);
+                let sub = a
+                    .get("googleSubject")
+                    .or_else(|| a.get("subject"))
+                    .and_then(Value::as_str);
+                sub == Some(got_sub.as_str()) && aid != flow.account_id.as_deref()
+            });
+            if conflicting {
+                guard.disarm();
+                accounts_mu.lock()?.fail_flow_with_code(
+                    flow_id,
+                    Some("DUPLICATE_GOOGLE_ACCOUNT"),
+                    abort_listener,
+                );
+                return Err(GatewayFault::new("DUPLICATE_GOOGLE_ACCOUNT", 409));
+            }
         }
         if flow.account_id.is_none() && store.data.accounts.len() >= 64 {
             guard.disarm();
@@ -513,4 +516,50 @@ pub async fn start_login_with_loopback_opts(
 
     accounts_mu.lock()?.attach_listener(&flow_id, handle);
     Ok(public)
+}
+
+/// Edits the persisted account `id` and restores its previous value if `state.json` cannot be saved.
+/// Returns `Ok(false)` when no account has that id.
+pub(super) fn persist_account_edit(
+    store: &mut StateStore,
+    id: &str,
+    edit: impl FnOnce(&mut Map<String, Value>),
+) -> Result<bool, GatewayFault> {
+    let Some(idx) = store
+        .data
+        .accounts
+        .iter()
+        .position(|a| a.get("id").and_then(Value::as_str) == Some(id))
+    else {
+        return Ok(false);
+    };
+    let Some(slot) = store.data.accounts.get_mut(idx) else {
+        return Ok(false);
+    };
+    let prev = slot.clone();
+    if let Some(acc) = slot.as_object_mut() {
+        edit(acc);
+    }
+    if let Err(err) = store.save() {
+        if let Some(slot) = store.data.accounts.get_mut(idx) {
+            *slot = prev;
+        }
+        return Err(err);
+    }
+    Ok(true)
+}
+
+pub(super) fn require_account(found: bool) -> Result<(), GatewayFault> {
+    if found {
+        Ok(())
+    } else {
+        Err(GatewayFault::new("ACCOUNT_NOT_FOUND", 404))
+    }
+}
+
+pub(super) fn clear_failure_state(acc: &mut Map<String, Value>) {
+    acc.remove("cooldownUntil");
+    acc.insert("failCount".into(), Value::from(0));
+    acc.remove("lastError");
+    acc.insert("updatedAt".into(), Value::from(now_ms()));
 }

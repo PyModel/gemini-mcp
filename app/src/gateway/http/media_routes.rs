@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use crate::gateway::api_auth::ApiGrant;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::http::GatewayApp;
-use crate::gateway::http::helpers::{json_response, read_json_object};
+use crate::gateway::http::helpers::json_response;
 use crate::gateway::image_gen::image_native_model;
 use crate::gateway::music_gen::{
     execute_music_generation, music_native_model, normalize_music_generation_request,
@@ -47,7 +47,7 @@ impl GatewayApp {
     ) -> Result<Response, GatewayFault> {
         let settings = self.store.lock()?.settings();
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(usize::MAX);
-        let parsed = read_json_object(headers, body, limit, false).await?;
+        let parsed = self.read_json_body(headers, body, limit, false).await?;
         let (parsed, echo) = self.map_media_body(parsed)?;
         let max_prompt = usize::try_from(settings.max_prompt_bytes).unwrap_or(0);
         let max_images = usize::try_from(settings.max_request_images).unwrap_or(24);
@@ -135,7 +135,7 @@ impl GatewayApp {
     ) -> Result<Response, GatewayFault> {
         let settings = self.store.lock()?.settings();
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(usize::MAX);
-        let parsed = read_json_object(headers, body, limit, false).await?;
+        let parsed = self.read_json_body(headers, body, limit, false).await?;
         let (parsed, echo) = self.map_media_body(parsed)?;
         let max_prompt = usize::try_from(settings.max_prompt_bytes).unwrap_or(0);
         let req = normalize_music_generation_request(&parsed, max_prompt)?;
@@ -235,7 +235,7 @@ impl GatewayApp {
     ) -> Result<Response, GatewayFault> {
         let settings = self.store.lock()?.settings();
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(usize::MAX);
-        let parsed = read_json_object(headers, body, limit, false).await?;
+        let parsed = self.read_json_body(headers, body, limit, false).await?;
         let (parsed, echo) = self.map_media_body(parsed)?;
         let max_prompt = usize::try_from(settings.max_prompt_bytes).unwrap_or(0);
         let max_images = usize::try_from(settings.max_request_images).unwrap_or(24);

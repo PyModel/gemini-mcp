@@ -126,7 +126,7 @@ async fn run_turns(h: &Harness, secret: &str) -> ((u64, u64), (u64, u64)) {
 async fn tokens_accumulate_per_model_for_streamed_and_whole_turns() {
     let h = priced("usage-accumulate").await;
     let (id, secret) = h.issue_key(&json!({ "label": "metered" })).await;
-    let ((neon_in, neon_out), (hyd_in, hyd_out)) = run_turns(&h, &secret).await;
+    let ((neon_in, neon_out), (hyd_in, hyd_out)) = Box::pin(run_turns(&h, &secret)).await;
     assert!(neon_in > 0 && neon_out > 0 && hyd_in > 0 && hyd_out > 0);
 
     let entry = h.key_entry(&id).await;

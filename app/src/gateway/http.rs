@@ -42,6 +42,7 @@ pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod admin_assets;
 mod helpers;
+pub mod listener;
 mod media_routes;
 mod model_routes;
 mod openai_routes;
@@ -51,8 +52,15 @@ mod tests;
 use admin_assets::static_admin_asset;
 pub use admin_assets::{ADMIN_CSS_FILES, ADMIN_JS_FILES};
 pub use helpers::{ApiPathAlias, resolve_api_alias};
-use helpers::{bytes_response, has_bad_uri_encoding};
+use helpers::{
+    BODY_READ_TIMEOUT, InFlightBodyTracker, MIN_IN_FLIGHT_BODY_CAP_BYTES, bytes_response,
+    has_bad_uri_encoding, read_json_object_with_options,
+};
 pub(super) use helpers::{empty_response, json_response, only_keys, read_json_object};
+pub use listener::{
+    DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_KEEPALIVE_IDLE_TIMEOUT, LimitedListener, PermittedStream,
+    resolve_header_read_timeout,
+};
 
 pub struct GatewayApp {
     pub(super) store: Arc<Mutex<StateStore>>,
@@ -75,6 +83,8 @@ pub struct GatewayApp {
     pub(super) closing: AtomicBool,
     pub(super) metrics: GatewayMetrics,
     pub(super) scrypt_permits: Arc<tokio::sync::Semaphore>,
+    pub(super) in_flight_body: Arc<InFlightBodyTracker>,
+    pub(super) body_read_timeout: Duration,
 }
 
 impl fmt::Debug for GatewayApp {
@@ -143,6 +153,11 @@ impl GatewayApp {
         let env = EnvSnapshot::default();
         let tokens = Arc::new(ScopedTokenManager::open(&store.directory, None));
         let shield = Arc::new(SecurityShield::from_env(&store.directory, &env));
+        let cap = MIN_IN_FLIGHT_BODY_CAP_BYTES.max(
+            usize::try_from(store.settings().max_body_bytes)
+                .unwrap_or(0)
+                .saturating_mul(2),
+        );
         Self {
             store: Arc::new(Mutex::new(store)),
             security: Mutex::new(security),
@@ -164,6 +179,8 @@ impl GatewayApp {
             closing: AtomicBool::new(false),
             metrics: GatewayMetrics::default(),
             scrypt_permits: Arc::new(tokio::sync::Semaphore::new(4)),
+            in_flight_body: Arc::new(InFlightBodyTracker::new(cap)),
+            body_read_timeout: BODY_READ_TIMEOUT,
         }
     }
 
@@ -179,6 +196,7 @@ impl GatewayApp {
         store.reload()?;
 
         store.runtime_oauth_profile = crate::wire::oauth::parse_oauth_profile_from_env(&env)?;
+        let _ = crate::wire::transport::H2Keepalive::from_env(&env)?;
         apply_settings_env_defaults(&mut store, &env)?;
 
         let mut settings = store.settings();
@@ -321,6 +339,11 @@ impl GatewayApp {
         ));
         let shield = Arc::new(SecurityShield::from_env(&store.directory, &env));
 
+        let body_cap = MIN_IN_FLIGHT_BODY_CAP_BYTES.max(
+            usize::try_from(settings.max_body_bytes)
+                .unwrap_or(0)
+                .saturating_mul(2),
+        );
         Ok(Self {
             store: Arc::new(Mutex::new(store)),
             security: Mutex::new(security),
@@ -342,7 +365,35 @@ impl GatewayApp {
             closing: AtomicBool::new(false),
             metrics: GatewayMetrics::default(),
             scrypt_permits: Arc::new(tokio::sync::Semaphore::new(4)),
+            in_flight_body: Arc::new(InFlightBodyTracker::new(body_cap)),
+            body_read_timeout: BODY_READ_TIMEOUT,
         })
+    }
+
+    /// Reads and parses a JSON object body while enforcing this gateway's body-read timeout and
+    /// aggregate in-flight body memory ceiling.
+    pub(in crate::gateway) async fn read_json_body(
+        &self,
+        headers: &axum::http::HeaderMap,
+        body: &mut Option<Body>,
+        limit: usize,
+        distinguish_non_object: bool,
+    ) -> Result<Value, GatewayFault> {
+        read_json_object_with_options(
+            headers,
+            body,
+            limit,
+            distinguish_non_object,
+            self.body_read_timeout,
+            Some(&self.in_flight_body),
+        )
+        .await
+    }
+
+    /// Overrides the body-read timeout and aggregate in-flight body cap for testing.
+    pub fn set_body_limits_for_test(&mut self, timeout: Duration, in_flight_cap: usize) {
+        self.body_read_timeout = timeout;
+        self.in_flight_body = Arc::new(InFlightBodyTracker::new(in_flight_cap));
     }
 
     /// Spawns a non-blocking startup refresh of verified Google email, subscription tier,

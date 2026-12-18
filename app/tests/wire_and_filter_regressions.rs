@@ -431,14 +431,21 @@ fn contract_multimodal_cross_endpoint_placeholders_and_cli_preflight() {
         .status,
         400
     );
-    assert_eq!(
+    assert!(
         normalize_chat_request(&json!({
             "model": "gemini-hydrogen",
             "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": png_url, "detail": "high"}}]}]
         }))
+        .is_ok()
+    );
+    assert_eq!(
+        normalize_chat_request(&json!({
+            "model": "gemini-hydrogen",
+            "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": png_url, "detail": "ultra"}}]}]
+        }))
         .unwrap_err()
-        .status,
-        400
+        .code,
+        "UNSUPPORTED_IMAGE_DETAIL"
     );
     assert_eq!(
         normalize_responses_request(&json!({

@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
+use crate::gateway::output_verify::MAX_THOUGHT_BYTES;
 use crate::gateway::provider::ExecutionOutcome;
 use crate::gateway::telemetry::{RequestSample, TelemetryStore, now_iso};
 use crate::openai::response::{
@@ -351,9 +352,27 @@ impl ThoughtAccumulator {
         &self.accumulated
     }
 
-    /// Ingests one frame's decoded thoughts and returns the newly added delta (if any).
+    fn append_capped(&mut self, delta: &str) -> Option<String> {
+        let remaining = MAX_THOUGHT_BYTES.saturating_sub(self.accumulated.len());
+        if remaining == 0 {
+            return None;
+        }
+        let mut end = delta.len().min(remaining);
+        while end > 0 && !delta.is_char_boundary(end) {
+            end -= 1;
+        }
+        let clipped = delta.get(..end)?;
+        if clipped.is_empty() {
+            return None;
+        }
+        self.accumulated.push_str(clipped);
+        Some(clipped.to_string())
+    }
+
+    /// Ingests one frame's decoded thoughts and returns the newly added delta (if any),
+    /// silently capping accumulated thoughts at `MAX_THOUGHT_BYTES` (`1 MiB`).
     pub fn push(&mut self, thoughts: &[String]) -> Option<String> {
-        if thoughts.is_empty() {
+        if thoughts.is_empty() || self.accumulated.len() >= MAX_THOUGHT_BYTES {
             return None;
         }
         let joined: Cow<'_, str> = match thoughts {
@@ -364,10 +383,9 @@ impl ThoughtAccumulator {
             return None;
         }
         if self.accumulated.is_empty() {
-            self.accumulated.push_str(&joined);
             self.last_raw.clear();
             self.last_raw.push_str(&joined);
-            return Some(joined.into_owned());
+            return self.append_capped(&joined);
         }
         if joined.as_ref() == self.last_raw.as_str() || joined.as_ref() == self.accumulated.as_str()
         {
@@ -377,11 +395,10 @@ impl ThoughtAccumulator {
             if delta.is_empty() {
                 return None;
             }
-            let delta_owned = delta.to_string();
-            self.accumulated.push_str(&delta_owned);
+            let out = self.append_capped(delta);
             self.last_raw.clear();
             self.last_raw.push_str(&joined);
-            return Some(delta_owned);
+            return out;
         }
         if !self.last_raw.is_empty()
             && let Some(delta) = joined.strip_prefix(&self.last_raw)
@@ -389,11 +406,10 @@ impl ThoughtAccumulator {
             if delta.is_empty() {
                 return None;
             }
-            let delta_owned = delta.to_string();
-            self.accumulated.push_str(&delta_owned);
+            let out = self.append_capped(delta);
             self.last_raw.clear();
             self.last_raw.push_str(&joined);
-            return Some(delta_owned);
+            return out;
         }
         if self.accumulated.starts_with(joined.as_ref())
             || self.last_raw.starts_with(joined.as_ref())
@@ -406,10 +422,10 @@ impl ThoughtAccumulator {
             delta.push('\n');
         }
         delta.push_str(&joined);
-        self.accumulated.push_str(&delta);
+        let out = self.append_capped(&delta);
         self.last_raw.clear();
         self.last_raw.push_str(&joined);
-        Some(delta)
+        out
     }
 }
 
@@ -609,7 +625,7 @@ pub(crate) fn compute_unsent_suffix<'a>(final_content: &'a str, emitted: &str) -
 /// fail-closed tool diagnostics, citation annotations, and cleanup finish before HTTP 200.
 pub(crate) fn build_buffered_sse_response(
     route: &str,
-    mode_category: u8,
+    normalized: &crate::openai::contract::NormalizedChatRequest,
     usage_mode: UsageInclusion,
     out: &ExecutionOutcome,
 ) -> Result<Response, GatewayFault> {
@@ -618,7 +634,7 @@ pub(crate) fn build_buffered_sse_response(
     } else {
         build_chat_sse_body(&out.turn, usage_mode)
     };
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "text/event-stream; charset=utf-8")
         .header("Cache-Control", "no-cache")
@@ -628,10 +644,16 @@ pub(crate) fn build_buffered_sse_response(
         .header("Referrer-Policy", "no-referrer")
         .header("X-Frame-Options", "DENY")
         .header("X-Request-Id", out.request_id.as_str())
-        .header("X-Native-Mode", mode_category.to_string())
+        .header("X-Native-Mode", normalized.model.mode_category.to_string())
         .header("X-Thinking-Level", out.turn.thinking_level.to_string())
         .header("X-Gemini-Failover-Count", out.failovers.to_string())
-        .header("X-Gemini-Provider-Attempts", out.attempts.to_string())
+        .header("X-Gemini-Provider-Attempts", out.attempts.to_string());
+    for (k, v) in
+        crate::openai::contract_compat::build_disclosure_headers(normalized, out.turn.incomplete)
+    {
+        builder = builder.header(k, v);
+    }
+    builder
         .body(Body::from(body))
         .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))
 }
@@ -744,16 +766,23 @@ pub(crate) async fn emit_text_delta(
                 "type": "message",
                 "status": "in_progress",
                 "role": "assistant",
-                "content": [{
-                    "type": "output_text",
-                    "text": "",
-                    "annotations": [],
-                    "logprobs": []
-                }]
+                "content": []
             }),
         );
         let ev = format_responses_event("response.output_item.added", resp_seq, added);
         if !sse.send(Bytes::from(ev)).await {
+            return false;
+        }
+        let mut part_added = Map::new();
+        part_added.insert("item_id".into(), Value::String(msg_item_id.to_string()));
+        part_added.insert("output_index".into(), Value::from(0));
+        part_added.insert("content_index".into(), Value::from(0));
+        part_added.insert(
+            "part".into(),
+            json!({ "type": "output_text", "text": "", "annotations": [], "logprobs": [] }),
+        );
+        let part_ev = format_responses_event("response.content_part.added", resp_seq, part_added);
+        if !sse.send(Bytes::from(part_ev)).await {
             return false;
         }
         *resp_msg_opened = true;

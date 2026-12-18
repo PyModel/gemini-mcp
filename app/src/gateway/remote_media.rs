@@ -14,7 +14,7 @@ use url::Url;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
 use crate::openai::media_validate::{
-    MAX_MEDIA_BYTES, is_supported_image_mime, validate_image_bytes,
+    MAX_MEDIA_BYTES, is_supported_image_mime, validate_and_trim_image_bytes,
 };
 use crate::wire::proxy::is_public_ip;
 use crate::wire::transport::send_http1_request_checked;
@@ -248,8 +248,13 @@ pub async fn fetch_remote_media_ssrf_safe(
             })
             .filter(|m| is_supported_image_mime(m))
             .ok_or_else(|| GatewayFault::bad_request("UNSUPPORTED_IMAGE_FORMAT"))?;
-        let _ = validate_image_bytes(&resp.body, &resolved)?;
-        return Ok((resp.body, Some(resolved)));
+        let (_, _, trimmed_len) = validate_and_trim_image_bytes(&resp.body, &resolved)?;
+        let body = if trimmed_len < resp.body.len() {
+            resp.body.get(..trimmed_len).unwrap_or_default().to_vec()
+        } else {
+            resp.body
+        };
+        return Ok((body, Some(resolved)));
     }
     Err(GatewayFault::new("MEDIA_FETCH_FAILED", 502))
 }

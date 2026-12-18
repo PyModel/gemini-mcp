@@ -20,7 +20,7 @@ use crate::gateway::anthropic_codec::{
 use crate::gateway::api_auth::UsageCredit;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::generate_timeouts::stream_grpc_timeout_ceiling;
-use crate::gateway::http::{GatewayApp, json_response, read_json_object};
+use crate::gateway::http::{GatewayApp, json_response};
 use crate::gateway::model_mapping::MappedTarget;
 use crate::gateway::pool::{AccountPool, account_supports_model};
 use crate::gateway::provider::{
@@ -97,7 +97,7 @@ impl GatewayApp {
             (store.settings(), PoolTierCaps { has_ultra, has_pro })
         };
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(1_048_576);
-        let raw_body = read_json_object(headers, body, limit, true).await?;
+        let raw_body = self.read_json_body(headers, body, limit, true).await?;
         let mapped = self.map_body_model(&raw_body, MappedTarget::WithThinking)?;
         let body = mapped.as_ref().map_or(&raw_body, |(body, _)| body);
         let mut compiled = translate_anthropic_request(body, caps, settings.thinking_policy())?;
@@ -173,15 +173,15 @@ impl GatewayApp {
                     );
                     let fc = out.failovers.to_string();
                     let att = out.attempts.to_string();
-                    return Ok(json_response(
-                        200,
-                        &payload,
-                        &[
-                            ("X-Request-Id", out.request_id.as_str()),
-                            ("X-Gemini-Failover-Count", fc.as_str()),
-                            ("X-Gemini-Provider-Attempts", att.as_str()),
-                        ],
-                    ));
+                    let mut hdrs = vec![
+                        ("X-Request-Id", out.request_id.as_str()),
+                        ("X-Gemini-Failover-Count", fc.as_str()),
+                        ("X-Gemini-Provider-Attempts", att.as_str()),
+                    ];
+                    if out.turn.incomplete {
+                        hdrs.push(("X-Gemini-Incomplete", "true"));
+                    }
+                    return Ok(json_response(200, &payload, &hdrs));
                 }
                 Err(e) => {
                     drop(slot);
@@ -369,6 +369,7 @@ impl GatewayApp {
                 declared_schemas: prep.declared_schemas,
                 tool_nonce: prep.tool_nonce,
                 base_user_text: prep.base_user_text,
+                current_user_text: prep.current_user_text,
                 wire_bytes: prep.wire_bytes,
                 media_items: prep.media_items,
                 rpc_url: prep.rpc_url,

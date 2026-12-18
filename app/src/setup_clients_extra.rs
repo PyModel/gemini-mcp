@@ -679,7 +679,7 @@ fn remove_pi(home: &Path) -> Result<Vec<PathBuf>, GatewayFault> {
                 let txt = serde_json::to_string_pretty(&Value::Object(doc))
                     .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?
                     + "\n";
-                atomic_write_text(&p, &txt, false)?;
+                atomic_write_text(&p, &txt, true)?;
                 out.push(p);
             }
         }
@@ -699,16 +699,26 @@ fn remove_opencode(home: &Path) -> Result<Option<PathBuf>, GatewayFault> {
     {
         touched = true;
     }
-    if let Some(mcp) = doc.get_mut("mcp").and_then(Value::as_object_mut)
-        && mcp.remove("gemini-mcp").is_some()
+    if let Some(legacy_provs) = doc.get_mut("providers").and_then(Value::as_object_mut)
+        && legacy_provs.remove("gemini-mcp").is_some()
     {
         touched = true;
+    }
+    if let Some(mcp) = doc.get_mut("mcp").and_then(Value::as_object_mut) {
+        if mcp.remove("gemini-mcp").is_some() {
+            touched = true;
+        }
+        if let Some(servers) = mcp.get_mut("servers").and_then(Value::as_object_mut)
+            && servers.remove("gemini-mcp").is_some()
+        {
+            touched = true;
+        }
     }
     if touched {
         let txt = serde_json::to_string_pretty(&Value::Object(doc))
             .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?
             + "\n";
-        atomic_write_text(&p, &txt, false)?;
+        atomic_write_text(&p, &txt, true)?;
         return Ok(Some(p));
     }
     Ok(None)

@@ -2,13 +2,14 @@
 
 #![forbid(unsafe_code)]
 
-mod h2_pool;
+pub(crate) mod h2_pool;
 pub mod http1_stream;
 pub mod oauth;
 pub mod protobuf;
 pub mod proxy;
 pub mod robin;
 pub mod robin_media;
+mod robin_meta;
 pub mod robin_video;
 pub mod terms;
 pub mod transport;

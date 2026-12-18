@@ -128,6 +128,9 @@ pub(crate) fn record_account_turn_failure(
     let persist = || {
         let mut store = store_mu.lock()?;
         let mut acct_mgr = accounts_mu.lock()?;
+        if let Err(err) = acct_mgr.flush_rotated_refresh_token(&mut store, account_id) {
+            eprintln!("account.rotation_persist_failed {}", err.code);
+        }
         if fault.code == "OAUTH_TOKEN_REVOKED" {
             acct_mgr.mark_account_auth_error(&mut store, account_id, "OAUTH_TOKEN_REVOKED");
             return Ok(());
@@ -147,12 +150,17 @@ pub(crate) fn record_account_turn_success(
 ) {
     let persist = || {
         let mut store = store_mu.lock()?;
-        let acct_mgr = accounts_mu.lock()?;
-        acct_mgr.record_account_success_for_token(
-            &mut store,
-            account_id,
-            (!refresh_token.is_empty()).then_some(refresh_token),
-        )
+        let mut acct_mgr = accounts_mu.lock()?;
+        let effective_rt = match acct_mgr.flush_rotated_refresh_token(&mut store, account_id) {
+            Ok(Some(rotated)) => rotated,
+            Ok(None) => refresh_token.to_string(),
+            Err(err) => {
+                eprintln!("account.rotation_persist_failed {}", err.code);
+                refresh_token.to_string()
+            }
+        };
+        let rt_opt = (!effective_rt.is_empty()).then_some(effective_rt.as_str());
+        acct_mgr.record_account_success_for_token(&mut store, account_id, rt_opt)
     };
     if let Err(err) = persist() {
         eprintln!("account.success_persist_failed {}", err.code);
@@ -271,7 +279,7 @@ pub(crate) async fn open_h2_with_token_retry_stream(
             headers,
             wire_bytes.clone(),
             budget,
-            H2Keepalive::default(),
+            H2Keepalive::from_env(env)?,
             env,
         )
         .await?;
@@ -585,6 +593,7 @@ pub(crate) async fn open_streaming_candidate(
             }
         };
         let mut stale_blob_retried = false;
+        let mut open_transport_retries = 0usize;
         let open_res = loop {
             let wire_for_cand = if uploaded_resolved.attachments.is_empty() {
                 ctx.wire_bytes.clone()
@@ -628,7 +637,14 @@ pub(crate) async fn open_streaming_candidate(
             )
             .await
             {
-                Ok(stream) => break Ok(stream),
+                Ok(stream) => {
+                    crate::gateway::transport_recovery::flush_account_rotated_token(
+                        ctx.store_mu,
+                        ctx.accounts_mu,
+                        &candidate.id,
+                    );
+                    break Ok(stream);
+                }
                 Err(e)
                     if !stale_blob_retried
                         && !uploaded_resolved.used_cached_keys.is_empty()
@@ -660,6 +676,15 @@ pub(crate) async fn open_streaming_candidate(
                         Err(up_err) => break Err(up_err),
                     }
                 }
+                Err(e)
+                    if crate::gateway::transport_recovery::maybe_retry_open_transport(
+                        &e,
+                        ctx.rpc_url,
+                        &mut open_transport_retries,
+                        ctx.deadline.saturating_duration_since(Instant::now()),
+                        ctx.deadline,
+                    )
+                    .await => {}
                 Err(e) => break Err(e),
             }
         };
@@ -770,21 +795,28 @@ pub(crate) async fn resolve_access_token(
     let mut last_err = GatewayFault::new("OAUTH_REFRESH_FAILED", 502);
     for attempt in 0..2 {
         let rem = remaining_budget(deadline)?;
-        match AccountManager::refresh_token_remote(
-            prof,
-            &candidate.refresh_token,
-            token_endpoint,
-            rem,
-            env,
-        )
-        .await
+        let (cred_gen, active_rt) = {
+            let accts = accounts_mu.lock()?;
+            (
+                accts.credential_generation(&candidate.id),
+                accts.latest_refresh_token(&candidate.id, &candidate.refresh_token),
+            )
+        };
+        match AccountManager::refresh_token_remote(prof, &active_rt, token_endpoint, rem, env).await
         {
-            Ok((token, _rotated_rt, expires_in)) => {
-                accounts_mu.lock()?.cache_access_token(
-                    candidate.id.clone(),
-                    token.clone(),
-                    expires_in,
-                );
+            Ok((token, rotated_rt, expires_in)) => {
+                let mut accts = accounts_mu.lock()?;
+                if accts.credential_generation(&candidate.id) == cred_gen {
+                    accts.cache_access_token(candidate.id.clone(), token.clone(), expires_in);
+                    if let Some(new_rt) = rotated_rt.filter(|s| !s.is_empty() && s != &active_rt) {
+                        accts.record_rotated_refresh_token(
+                            candidate.id.clone(),
+                            cred_gen,
+                            active_rt,
+                            new_rt,
+                        );
+                    }
+                }
                 return Ok(token);
             }
             Err(err) if err.code == "NATIVE_TURN_TIMEOUT" || err.code == "OAUTH_TOKEN_REVOKED" => {
@@ -883,23 +915,7 @@ pub(crate) fn map_grpc_status_with_message(code: u32, message: Option<&str>) -> 
     fault
 }
 
-const DEFAULT_POST_TEXT_IDLE_MS: u64 = 3_500;
-
-pub(crate) fn resolve_post_text_idle_timeout(env: &EnvSnapshot) -> Duration {
-    let ms = env
-        .get("GATEWAY_POST_TEXT_IDLE_MS")
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map_or(DEFAULT_POST_TEXT_IDLE_MS, |v| v.clamp(1_000, 60_000));
-    Duration::from_millis(ms)
-}
-
-pub(crate) fn remaining_budget(deadline: Instant) -> Result<Duration, GatewayFault> {
-    let now = Instant::now();
-    if now >= deadline {
-        return Err(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504));
-    }
-    Ok(deadline - now)
-}
+pub(crate) use crate::gateway::turn_finalize::{remaining_budget, resolve_post_text_idle_timeout};
 
 /// Centralized retry / failover eligibility across HTTP, streaming, and media paths (`A-011`, `A-023`).
 pub(crate) fn should_failover_fault(policy: &PoolPolicy, fault: &GatewayFault) -> bool {
@@ -924,6 +940,13 @@ pub(crate) fn should_failover_fault(policy: &PoolPolicy, fault: &GatewayFault) -
         | "NATIVE_SEARCH_NOT_OBSERVED"
         | "NATIVE_YOUTUBE_NOT_OBSERVED"
         | "NATIVE_THINKING_MISMATCH"
+        | "NATIVE_RESPONSE_REFUSED"
+        | "NATIVE_ASYNC_RESPONSE_UNSUPPORTED"
+        | "NATIVE_RESPONSE_LIMIT"
+        | "NATIVE_FRAME_REJECTED"
+        | "NATIVE_RECEIVE_LIMIT"
+        | "RESPONSE_TOO_LARGE"
+        | "TOOL_SIZE_LIMIT"
         | "INTERNAL_ERROR" => false,
         "NATIVE_QUOTA_EXHAUSTED" | "NATIVE_QUOTA_INSUFFICIENT" => {
             policy.allow_quota_failover || policy.allow_failover || policy.allow_automatic_recovery
@@ -943,45 +966,7 @@ pub(crate) fn should_failover_fault(policy: &PoolPolicy, fault: &GatewayFault) -
     }
 }
 
-/// Enforces resolved upstream mode against explicit flagship mode requests (`A-010`).
-/// Auto / Flash-Lite (`mode_category == 6`) is permitted to route dynamically.
-pub(crate) fn check_resolved_mode(
-    requested_mode: u8,
-    resolved_mode: Option<u64>,
-    downgrade_reason: Option<u64>,
-) -> Result<(), GatewayFault> {
-    if downgrade_reason == Some(8) {
-        return Err(GatewayFault::new("NATIVE_QUOTA_INSUFFICIENT", 429));
-    }
-    if downgrade_reason.is_some_and(|r| matches!(r, 2 | 3 | 6)) {
-        return Err(GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429));
-    }
-    if matches!(requested_mode, 1 | 3 | 8)
-        && let Some(actual) = resolved_mode
-        && actual != 0
-        && actual != u64::from(requested_mode)
-    {
-        return Err(GatewayFault::new("NATIVE_MODEL_MISMATCH", 502));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::map_grpc_status_with_message;
-
-    #[test]
-    fn maps_grpc_status_9_terms_message_to_native_terms_required() {
-        let fault = map_grpc_status_with_message(
-            9,
-            Some("BardStatusException: Before proceeding, please accept our terms of service."),
-        );
-        assert_eq!(fault.code, "NATIVE_TERMS_REQUIRED");
-        assert_eq!(fault.http_status(), 403);
-        assert!(fault.to_string().contains("terms of service"));
-
-        let other = map_grpc_status_with_message(9, Some("Other precondition"));
-        assert_eq!(other.code, "NATIVE_PRECONDITION_REQUIRED");
-        assert_eq!(other.http_status(), 400);
-    }
-}
+/// Enforces resolved upstream mode & output verification (`A-010`).
+pub(crate) use crate::gateway::output_verify::{
+    OutputVerifyInput, TurnWireBudget, verify_native_output,
+};

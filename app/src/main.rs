@@ -87,8 +87,15 @@ async fn main() {
     let actual_port = listener
         .local_addr()
         .map_or(runtime.listen_port(), |a| a.port());
-    let listener = listener.tap_io(|tcp| {
-        let _ = tcp.set_nodelay(true);
+    let header_timeout = gateway::http::resolve_header_read_timeout(&runtime.env);
+    let listener = gateway::http::LimitedListener::with_timeouts(
+        listener,
+        128,
+        header_timeout,
+        gateway::http::DEFAULT_KEEPALIVE_IDLE_TIMEOUT,
+    )
+    .tap_io(|io| {
+        let _ = io.set_nodelay(true);
     });
     runtime.set_listen_port(actual_port);
 

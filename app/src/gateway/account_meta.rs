@@ -57,6 +57,18 @@ impl QuotaRefreshJob {
     }
 }
 
+fn flush_rotated_rt(
+    store: &mut StateStore,
+    accts: &mut AccountManager,
+    id: &str,
+) -> Result<(), GatewayFault> {
+    if let Err(err) = accts.flush_rotated_refresh_token(store, id) {
+        eprintln!("account.rotation_persist_failed {}", err.code);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Fetches verified Google OIDC identity with empty-refresh guard (`409 LOGIN_REQUIRED`)
 /// and one `401` token-eviction retry.
 pub async fn refresh_account_identity(
@@ -82,7 +94,8 @@ pub async fn refresh_account_identity(
         match AccountManager::fetch_google_identity(&token, env).await {
             Ok((email, sub)) => {
                 let mut store = store_mu.lock()?;
-                let accts = accounts_mu.lock()?;
+                let mut accts = accounts_mu.lock()?;
+                flush_rotated_rt(&mut store, &mut accts, id)?;
                 accts.record_identity(&mut store, id, &email, &sub)?;
                 return Ok((email, sub));
             }
@@ -150,7 +163,8 @@ pub async fn fetch_account_subscription(
         "updatedAtMs": now_epoch_ms,
     });
     let mut store = store_mu.lock()?;
-    let accts = accounts_mu.lock()?;
+    let mut accts = accounts_mu.lock()?;
+    flush_rotated_rt(&mut store, &mut accts, id)?;
     accts.record_subscription(&mut store, id, sub_val)
 }
 
@@ -219,10 +233,14 @@ pub async fn fetch_account_quota(
             })
         })
         .collect();
-    let primary_remaining = decoded
-        .rows
-        .first()
-        .map(|r| ((100.0 - r.used_percent).clamp(0.0, 100.0) * 10.0).round() / 10.0);
+    let primary_remaining = if decoded.rows.len() == 1 {
+        decoded
+            .rows
+            .first()
+            .map(|r| ((100.0 - r.used_percent).clamp(0.0, 100.0) * 10.0).round() / 10.0)
+    } else {
+        None
+    };
     let quota_val = json!({
         "source": "official",
         "provider": "google-robin",
@@ -236,7 +254,8 @@ pub async fn fetch_account_quota(
         "refills": [],
     });
     let mut store = store_mu.lock()?;
-    let accts = accounts_mu.lock()?;
+    let mut accts = accounts_mu.lock()?;
+    flush_rotated_rt(&mut store, &mut accts, id)?;
     // GetUsageInfo.user_tier is untrusted (reports TIER1 even for Free accounts);
     // only GetUserStatus may populate official subscription tier.
     accts.record_quota(&mut store, id, quota_val)
@@ -309,7 +328,8 @@ pub async fn accept_account_terms_live(
             Ok(accepted) => {
                 let terms_val = accepted.to_state_json();
                 let mut store = store_mu.lock()?;
-                let accts = accounts_mu.lock()?;
+                let mut accts = accounts_mu.lock()?;
+                flush_rotated_rt(&mut store, &mut accts, id)?;
                 return accts.record_terms_result(&mut store, id, terms_val);
             }
             Err(err) => {
@@ -328,7 +348,8 @@ pub async fn accept_account_terms_live(
     }
     let safe_code = crate::wire::terms::terms_failure_code(&err.code);
     let evidence = err.terms_evidence().cloned();
-    if let (Ok(mut store), Ok(accts)) = (store_mu.lock(), accounts_mu.lock()) {
+    if let (Ok(mut store), Ok(mut accts)) = (store_mu.lock(), accounts_mu.lock()) {
+        let _ = flush_rotated_rt(&mut store, &mut accts, id);
         let _ = accts.record_terms_error(&mut store, id, safe_code, evidence.as_ref());
     }
     let mut out = GatewayFault::new(safe_code, err.http_status());

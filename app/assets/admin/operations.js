@@ -94,6 +94,11 @@ function requestRecovery(r) {
   else if (['ACCOUNT_LOGIN_REQUIRED', 'NATIVE_PERMISSION_OR_AUTH', 'OAUTH_REFRESH_FAILED', 'NATIVE_AUTH_REJECTED'].includes(r.errorCode) && account) { route = 'accounts'; params = { account: account.id }; label = 'Review account evidence'; message = 'Review the reported authentication state and original evidence. No sign-in or retry will be started automatically.'; }
   else if (r.errorCode === 'INVALID_API_KEY') { route = 'keys'; params = {}; label = 'Manage API keys'; message = 'The caller key was rejected. Copy an active key or create a new one in API keys.'; }
   else if (['SESSION_BUSY', 'SESSION_CAPACITY', 'INVALID_SESSION_ID'].includes(r.errorCode)) { route = 'sessions'; params = {}; label = 'Review routing sessions'; message = 'Review the reported routing sessions and caller session usage. This action only navigates; it does not retry the request.'; }
+  else if (['NATIVE_STREAM_CLOSED_EARLY', 'NATIVE_STREAM_RESET', 'NATIVE_CONNECTION_FAILED', 'NATIVE_STREAM_FAILED', 'NATIVE_UPSTREAM_UNAVAILABLE'].includes(r.errorCode)) { route = 'settings'; params = {}; label = 'Review timeout settings'; message = 'The upstream HTTP/2 stream closed or reset before completing. The gateway automatically evicts the stale socket and retries on a fresh connection when budget permits. If this persists during long reasoning turns, increase the request timeout in Settings or retry the request.'; }
+  else if (r.errorCode === 'NATIVE_TURN_TIMEOUT') { route = 'settings'; params = {}; label = 'Review timeout settings'; message = 'The request exceeded the configured timeout budget. A family-specific GATEWAY_GENERATE_TIMEOUTS override takes precedence over the Settings "Request timeout (ms)" value: increase that family override when one applies, or raise Request timeout (ms) in Settings when no override applies.'; }
+  else if (['MODEL_DOWNGRADE_REJECTED', 'NATIVE_QUOTA_INSUFFICIENT'].includes(r.errorCode)) { message = 'Google attempted to downgrade or rate-limit the requested model on this account. Wait for the quota window to reset, add another eligible account, or try another model tier.'; if (account) { route = 'accounts'; params = { account: account.id, model: r.model }; label = 'Review affected account'; } }
+  else if (['NATIVE_RESPONSE_REFUSED', 'NATIVE_ASYNC_RESPONSE_UNSUPPORTED', 'UPSTREAM_GENERIC_FAILURE', 'EMPTY_NATIVE_RESPONSE'].includes(r.errorCode)) { message = 'Google returned a refusal, async placeholder, empty reply, or transient upstream error instead of a valid answer. Inspect the sanitized diagnostics or retry the request.'; }
+  else if (['MALFORMED_TOOL_CALL', 'TOOL_PROTOCOL_DRIFT', 'TOOL_CHOICE_VIOLATION', 'TOOL_SIZE_LIMIT'].includes(r.errorCode)) { message = 'The model emitted a malformed, oversized, or disallowed tool call after automatic repair retries. Simplify tool schemas, reduce tool count, or retry the turn.'; }
   return el('section', { class: 'recovery-guide', 'data-request-recovery': '' }, el('h3', {}, 'Safe next step'), el('p', {}, message), btn(label, customAction || (() => { closeDialog(); goto(route, params); }), { id: 'request-recovery-link', class: customAction ? 'primary' : '' }));
 }
 function inspectRequest(raw) {
@@ -286,21 +291,28 @@ function closeDialog() {
   if (focus && focus !== document.body && focus.isConnected && !focus.disabled && focus.getClientRects?.().length) focus.focus({ preventScroll: true }); else if (D.returnSelector && [...document.querySelectorAll(D.returnSelector.selector)].some(node => node.getClientRects().length)) restoreFocus(D.returnSelector); else (S.selectedAccountId && !$('account-drawer')?.hidden ? $('account-drawer') : $('main'))?.focus({ preventScroll: true });
 }
 $('action-dialog').addEventListener('cancel', event => { event.preventDefault(); if (!D.busy) closeDialog(); });
+let dialogBackdropDown = false;
+$('action-dialog').addEventListener('pointerdown', event => { dialogBackdropDown = event.target === $('action-dialog'); });
+$('action-dialog').addEventListener('click', event => {
+  if (dialogBackdropDown && event.target === $('action-dialog') && !D.busy) closeDialog();
+  dialogBackdropDown = false;
+});
 function openDialog(title, description, content, onSubmit, submitText = t('confirm'), danger = false) {
   const dialog = $('action-dialog');
   if (!dialog.open) { D.returnFocus = document.activeElement; D.returnSelector = captureFocus(); }
   D.cleanup?.(); D.cleanup = null; D.busy = false; const generation = ++D.generation;
   const error = notice('', 'rose', { id: 'dialog-error', role: 'alert', hidden: true });
+  const closeTop = btn(icon('close'), closeDialog, { id: 'dialog-close', class: 'quiet dialog-close', 'aria-label': t('close'), title: t('close') });
   const cancel = btn(onSubmit ? t('cancel') : t('close'), closeDialog, { id: 'dialog-cancel', autofocus: true });
   const submit = el('button', { type: 'submit', id: 'dialog-confirm', class: danger ? 'danger' : 'primary' }, submitText);
   const form = el('form', { id: 'dialog-form', onSubmit: async event => {
     event.preventDefault(); if (!onSubmit || D.busy || generation !== D.generation) return;
-    D.busy = true; error.hidden = true; cancel.disabled = true; submit.disabled = true; submit.textContent = t('loading');
+    D.busy = true; error.hidden = true; closeTop.disabled = true; cancel.disabled = true; submit.disabled = true; submit.textContent = t('loading');
     const epoch = S.epoch;
     try { const result = await onSubmit(); if (generation === D.generation && epoch === S.epoch && result !== false) closeDialog(); }
     catch (err) { if (generation === D.generation && epoch === S.epoch && S.authenticated) { error.textContent = safeError(err); error.hidden = false; error.setAttribute('tabindex', '-1'); error.focus(); } }
-    finally { if (generation === D.generation) { D.busy = false; cancel.disabled = false; submit.disabled = false; submit.textContent = submitText; } }
-  } }, el('h2', { id: 'dialog-title' }, title), el('p', { id: 'dialog-description' }, description), content, error, el('div', { class: 'dialog-actions' }, cancel, onSubmit && submit));
+    finally { if (generation === D.generation) { D.busy = false; closeTop.disabled = false; cancel.disabled = false; submit.disabled = false; submit.textContent = submitText; } }
+  } }, el('div', { class: 'dialog-header' }, el('h2', { id: 'dialog-title' }, title), closeTop), el('p', { id: 'dialog-description' }, description), content, error, el('div', { class: 'dialog-actions' }, cancel, onSubmit && submit));
   dialog.replaceChildren(form); if (!dialog.open) dialog.showModal(); cancel.focus();
   return form;
 }

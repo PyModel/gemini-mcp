@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::gateway::error::GatewayFault;
+use crate::gateway::output_verify::MAX_TOOL_CALLS_PER_TURN;
 use crate::gateway::state::random_hex;
 use crate::openai::contract::ToolChoice;
 use crate::openai::tool_protocol::ExtractedToolOutput;
@@ -32,6 +33,8 @@ pub fn tool_nonce_tags(nonce: &str) -> (String, String) {
     )
 }
 
+pub const TOOL_CHOICE_NONE_INSTRUCTION: &str = "Tool use is disabled for this turn (`tool_choice: \"none\"`). Answer directly without calling any tools or emitting tool call blocks.";
+
 /// Builds the prompt-tool instruction block using per-turn nonce tags when `nonce` is `Some`,
 /// or falls back to legacy ```` ```tool_call ```` instructions when `nonce` is `None`.
 #[must_use]
@@ -41,8 +44,11 @@ pub fn build_tool_instruction_with_nonce(
     parallel_tool_calls: bool,
     nonce: Option<&str>,
 ) -> String {
-    if tools.is_empty() || matches!(tool_choice, ToolChoice::None) {
+    if tools.is_empty() {
         return String::new();
+    }
+    if matches!(tool_choice, ToolChoice::None) {
+        return TOOL_CHOICE_NONE_INSTRUCTION.to_string();
     }
     let Some(nonce) = nonce.filter(|s| !s.is_empty()) else {
         return crate::openai::tool_protocol::build_tool_instruction(
@@ -302,6 +308,9 @@ pub fn extract_nonce_tool_calls(
         let args_str = serde_json::to_string(&args).map_err(|_| {
             GatewayFault::new("MALFORMED_TOOL_CALL", 502).with_tool_protocol_reason("invalid_json")
         })?;
+        if calls.len() >= MAX_TOOL_CALLS_PER_TURN {
+            return Err(GatewayFault::new("TOOL_SIZE_LIMIT", 502));
+        }
         calls.push(json!({
             "id": format!("call_{}", random_hex(12)),
             "type": "function",

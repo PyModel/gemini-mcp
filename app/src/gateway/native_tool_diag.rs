@@ -331,18 +331,6 @@ impl NativeToolTurnTracker {
                 self.other_tool_status_count += 1;
                 continue;
             };
-            // Validate optional stateEnum (field 3) if present: must be wire 0 and <= i32::MAX.
-            let bad_state = sub.iter().any(|f| {
-                f.number == 3
-                    && (f.wire != 0
-                        || read_varint(f.payload, 0).is_err_and(|_| true)
-                        || read_varint(f.payload, 0)
-                            .is_ok_and(|(v, n)| n != f.payload.len() || v > 0x7fff_ffff))
-            });
-            if bad_state {
-                self.other_tool_status_count += 1;
-                continue;
-            }
             let proc_fields: Vec<_> = sub.iter().filter(|f| f.number == 2).collect();
             if proc_fields.len() > 1 {
                 self.other_tool_status_count += 1;
@@ -366,6 +354,18 @@ impl NativeToolTurnTracker {
                 self.other_tool_status_count += 1;
                 continue;
             };
+            // Validate optional stateEnum (field 3) inside `tool_fields`: must be wire 0 and <= i32::MAX.
+            let bad_state = tool_fields.iter().any(|f| {
+                f.number == 3
+                    && (f.wire != 0
+                        || read_varint(f.payload, 0)
+                            .is_ok_and(|(v, n)| n != f.payload.len() || v > 0x7fff_ffff)
+                        || read_varint(f.payload, 0).is_err())
+            });
+            if bad_state {
+                self.other_tool_status_count += 1;
+                continue;
+            }
             let id_fields: Vec<_> = tool_fields.iter().filter(|f| f.number == 1).collect();
             let [id_f] = id_fields.as_slice() else {
                 self.other_tool_status_count += 1;

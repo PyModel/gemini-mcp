@@ -339,9 +339,7 @@ impl crate::gateway::http::GatewayApp {
         session_mint: crate::gateway::mcp_sessions::McpSessionMint,
     ) -> Result<axum::response::Response, crate::gateway::error::GatewayFault> {
         use crate::gateway::error::GatewayFault;
-        use crate::gateway::http::{
-            PACKAGE_VERSION, empty_response, json_response, read_json_object,
-        };
+        use crate::gateway::http::{PACKAGE_VERSION, empty_response, json_response};
         use crate::gateway::security::single_header_str;
 
         let settings = self.store.lock()?.settings();
@@ -354,7 +352,7 @@ impl crate::gateway::http::GatewayApp {
                 .map(str::to_string);
 
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(usize::MAX);
-        let rpc_msg = match read_json_object(headers, body, limit, true).await {
+        let rpc_msg = match self.read_json_body(headers, body, limit, true).await {
             Ok(v) => v,
             Err(err) if err.code == "INVALID_JSON" => {
                 return Ok(json_response(
