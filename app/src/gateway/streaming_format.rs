@@ -2,8 +2,9 @@
 //! `streaming.rs` (`Chat Completions` and `Responses` streaming).
 
 use std::borrow::Cow;
+use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -66,7 +67,8 @@ impl Drop for OwnedActiveGuard {
     }
 }
 
-/// Records `CLIENT_DISCONNECTED` (499) telemetry if a downstream SSE consumer drops mid-stream (`A-022`).
+/// Records `CLIENT_DISCONNECTED` (499) or `SSE_SEND_TIMEOUT` (504) telemetry if a downstream SSE
+/// consumer drops or stalls mid-stream (`A-022`).
 pub(crate) struct AbortTelemetryGuard {
     pub telemetry_mu: Arc<Mutex<TelemetryStore>>,
     pub total_errors: Arc<AtomicU64>,
@@ -75,6 +77,7 @@ pub(crate) struct AbortTelemetryGuard {
     pub model: String,
     pub account_id: String,
     pub started: Instant,
+    pub sse_timed_out: Arc<AtomicBool>,
     pub recorded: bool,
 }
 
@@ -85,6 +88,11 @@ impl Drop for AbortTelemetryGuard {
         }
         self.total_errors.fetch_add(1, Ordering::Relaxed);
         let elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (status, error_code) = if self.sse_timed_out.load(Ordering::Acquire) {
+            (504, "SSE_SEND_TIMEOUT")
+        } else {
+            (499, "CLIENT_DISCONNECTED")
+        };
         if let Ok(mut telemetry) = self.telemetry_mu.lock() {
             telemetry.record_request(RequestSample {
                 id: self.request_id.clone(),
@@ -92,9 +100,9 @@ impl Drop for AbortTelemetryGuard {
                 path: self.path.clone(),
                 model: self.model.clone(),
                 account_id: Some(self.account_id.clone()),
-                status: 499,
+                status,
                 duration_ms: elapsed_ms,
-                error_code: Some("CLIENT_DISCONNECTED".into()),
+                error_code: Some(error_code.into()),
             });
         }
     }
@@ -115,6 +123,7 @@ pub(crate) struct SseSender {
     timeout: Duration,
     started: Instant,
     last_write_ms: AtomicU64,
+    timed_out: Arc<AtomicBool>,
 }
 
 impl SseSender {
@@ -124,19 +133,27 @@ impl SseSender {
             timeout,
             started: Instant::now(),
             last_write_ms: AtomicU64::new(0),
+            timed_out: Arc::new(AtomicBool::new(false)),
         }
     }
 
+    pub fn timed_out_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.timed_out)
+    }
+
     pub async fn send(&self, data: Bytes) -> bool {
-        let ok = matches!(
-            tokio::time::timeout(self.timeout, self.tx.send(Ok(data))).await,
-            Ok(Ok(()))
-        );
-        if ok {
-            let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            self.last_write_ms.store(now_ms, Ordering::Relaxed);
+        match tokio::time::timeout(self.timeout, self.tx.send(Ok(data))).await {
+            Ok(Ok(())) => {
+                let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                self.last_write_ms.store(now_ms, Ordering::Relaxed);
+                true
+            }
+            Ok(Err(_)) => false,
+            Err(_) => {
+                self.timed_out.store(true, Ordering::Release);
+                false
+            }
         }
-        ok
     }
 
     pub fn is_closed(&self) -> bool {
@@ -145,6 +162,34 @@ impl SseSender {
 
     pub async fn closed(&self) {
         self.tx.closed().await;
+    }
+
+    /// Drives `fut` to completion while aborting immediately on client disconnect and emitting
+    /// periodic keepalives across multi-second retry/failover/upload awaits.
+    pub fn drive_with_keepalive<'a, F, T>(
+        &'a self,
+        fut: F,
+        keepalive_interval: Duration,
+        keepalive_frame: &'static [u8],
+    ) -> impl Future<Output = Option<T>> + 'a
+    where
+        F: Future<Output = T> + 'a,
+    {
+        let mut fut = Box::pin(fut);
+        async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = self.tx.closed() => return None,
+                    res = &mut fut => return Some(res),
+                    () = tokio::time::sleep(keepalive_interval) => {
+                        if !self.maybe_keepalive(keepalive_interval, keepalive_frame).await {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Sleeps for the full `wait` duration while aborting immediately on client disconnect and

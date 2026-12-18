@@ -299,7 +299,7 @@ pub(crate) async fn run_prepared_mcp_tool(
                                 at: now_iso(),
                                 path: "/mcp".into(),
                                 model: norm.model.id.into(),
-                                account_id: None,
+                                account_id: e.account_id.map(Into::into),
                                 status: e.fault.http_status(),
                                 duration_ms: elapsed_ms,
                                 error_code: Some(e.fault.code.clone()),

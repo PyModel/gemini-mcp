@@ -19,6 +19,7 @@ use crate::gateway::anthropic_codec::{
 };
 use crate::gateway::api_auth::UsageCredit;
 use crate::gateway::error::GatewayFault;
+use crate::gateway::generate_timeouts::stream_grpc_timeout_ceiling;
 use crate::gateway::http::{GatewayApp, json_response, read_json_object};
 use crate::gateway::model_mapping::MappedTarget;
 use crate::gateway::pool::{AccountPool, account_supports_model};
@@ -196,7 +197,7 @@ impl GatewayApp {
                                 at: now_iso(),
                                 path: "/v1/messages".into(),
                                 model: compiled.normalized.model.id.into(),
-                                account_id: None,
+                                account_id: e.account_id.map(Into::into),
                                 status: e.fault.http_status(),
                                 duration_ms: ms,
                                 error_code: Some(e.fault.code.clone()),
@@ -223,16 +224,41 @@ impl GatewayApp {
         active_guard: OwnedActiveGuard,
         credit: UsageCredit,
     ) -> Result<Response, GatewayFault> {
-        let prep = prepare_chat_turn(
+        let prep = match prepare_chat_turn(
             &self.store,
             pool,
             &self.endpoints,
             &compiled.chat_body,
             &compiled.normalized,
             None,
-        )
-        .map_err(|e| e.fault)?;
-        let deadline = Instant::now() + prep.timeout;
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if let Ok(mut telem) = self.telemetry.lock() {
+                    telem.record_request_with_metrics(
+                        RequestSample {
+                            id: e.request_id,
+                            at: now_iso(),
+                            path: "/v1/messages".into(),
+                            model: compiled.normalized.model.id.into(),
+                            account_id: e.account_id.map(Into::into),
+                            status: e.fault.http_status(),
+                            duration_ms: ms,
+                            error_code: Some(e.fault.code.clone()),
+                        },
+                        0,
+                        u64::try_from(e.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
+                    );
+                }
+                return Err(e.fault);
+            }
+        };
+        let eff_progress = prep.progress_budget.unwrap_or(prep.timeout);
+        let grpc_timeout = stream_grpc_timeout_ceiling(eff_progress);
+        let progress_ceiling = started + grpc_timeout;
+        let deadline = Instant::now() + eff_progress;
         let post_text_idle = resolve_post_text_idle_timeout(&self.env);
         let sse_send_timeout = resolve_sse_send_timeout(&self.env);
 
@@ -254,22 +280,40 @@ impl GatewayApp {
             media_items: &prep.media_items,
             mode_category: compiled.normalized.model.mode_category,
             thinking_level: compiled.normalized.thinking_level,
+            temporary_chat: true,
             allow_native_tools: false,
             deadline,
+            grpc_timeout: Some(grpc_timeout),
             env: &self.env,
         };
-        let opened = open_streaming_candidate(&open_ctx, &selected_candidates, 0, None)
-            .await
-            .map_err(|(last_err, _, fo_events)| {
-                if !fo_events.is_empty()
-                    && let Ok(mut telem) = self.telemetry.lock()
-                {
-                    for (from_id, to_id, reason) in &fo_events {
+        let opened = match open_streaming_candidate(&open_ctx, &selected_candidates, 0, None).await
+        {
+            Ok(opened) => opened,
+            Err(fail) => {
+                self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if let Ok(mut telem) = self.telemetry.lock() {
+                    for (from_id, to_id, reason) in &fail.failover_events {
                         telem.record_failover(from_id, to_id, reason, &prep.request_id);
                     }
+                    telem.record_request_with_metrics(
+                        RequestSample {
+                            id: prep.request_id,
+                            at: now_iso(),
+                            path: "/v1/messages".into(),
+                            model: compiled.normalized.model.id.into(),
+                            account_id: fail.account_id,
+                            status: fail.fault.http_status(),
+                            duration_ms: ms,
+                            error_code: Some(fail.fault.code.clone()),
+                        },
+                        0,
+                        u64::try_from(fail.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
+                    );
                 }
-                last_err
-            })?;
+                return Err(fail.fault);
+            }
+        };
 
         if !opened.failover_events.is_empty()
             && let Ok(mut telem) = self.telemetry.lock()
@@ -312,7 +356,9 @@ impl GatewayApp {
                 env: self.env.clone(),
                 started,
                 deadline,
-                progress_budget: prep.progress_budget,
+                progress_budget: eff_progress,
+                progress_ceiling,
+                grpc_timeout,
                 generic_replies: prep.generic_replies,
                 credit,
                 post_text_idle,

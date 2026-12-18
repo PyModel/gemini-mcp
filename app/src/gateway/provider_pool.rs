@@ -202,6 +202,37 @@ pub(crate) async fn open_h2_with_token_retry_bytes(
     timeout: Duration,
     env: &EnvSnapshot,
 ) -> Result<H2Stream, GatewayFault> {
+    open_h2_with_token_retry_stream(
+        accounts_mu,
+        profile,
+        candidate,
+        token_endpoint,
+        rpc_url,
+        wire_bytes,
+        timeout,
+        timeout,
+        env,
+    )
+    .await
+}
+
+/// Streaming variant of [`open_h2_with_token_retry_bytes`] that sends a ceiling `grpc-timeout`
+/// header while enforcing the local `timeout` budget on stream open and reads.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal H2 stream + 401 retry helper"
+)]
+pub(crate) async fn open_h2_with_token_retry_stream(
+    accounts_mu: &Mutex<AccountManager>,
+    profile: Option<&OAuthProfile>,
+    candidate: &CandidateAccount,
+    token_endpoint: &str,
+    rpc_url: &Url,
+    wire_bytes: Bytes,
+    timeout: Duration,
+    grpc_timeout: Duration,
+    env: &EnvSnapshot,
+) -> Result<H2Stream, GatewayFault> {
     let deadline = Instant::now() + timeout;
     for force_refresh in [false, true] {
         let token = resolve_access_token(
@@ -230,7 +261,8 @@ pub(crate) async fn open_h2_with_token_retry_bytes(
             crate::wire::user_agent::outbound_user_agent_header(env),
         );
         let budget = remaining_budget(deadline)?;
-        if let Ok(tval) = HeaderValue::from_str(&format!("{}m", budget.as_millis().max(1))) {
+        let header_ms = grpc_timeout.max(budget).as_millis().max(1);
+        if let Ok(tval) = HeaderValue::from_str(&format!("{header_ms}m")) {
             headers.insert("grpc-timeout", tval);
         }
 
@@ -462,9 +494,18 @@ pub(crate) struct StreamOpenContext<'a> {
     pub media_items: &'a [ExtractedMediaItem],
     pub mode_category: u8,
     pub thinking_level: u8,
+    pub temporary_chat: bool,
     pub allow_native_tools: bool,
     pub deadline: Instant,
+    pub grpc_timeout: Option<Duration>,
     pub env: &'a EnvSnapshot,
+}
+
+pub(crate) struct StreamOpenFailure {
+    pub fault: GatewayFault,
+    pub attempts: usize,
+    pub account_id: Option<String>,
+    pub failover_events: Vec<(String, String, String)>,
 }
 
 pub(crate) struct OpenedCandidateStream {
@@ -485,17 +526,25 @@ pub(crate) async fn open_streaming_candidate(
     candidates: &[CandidateAccount],
     start_idx: usize,
     initial_prev_failed: Option<(String, String)>,
-) -> Result<OpenedCandidateStream, (GatewayFault, usize, Vec<(String, String, String)>)> {
+) -> Result<OpenedCandidateStream, StreamOpenFailure> {
     let mut attempts = 0usize;
     let mut failover_events = Vec::new();
     let mut prev_failed = initial_prev_failed;
+    let mut last_account_id: Option<String> = None;
     let mut last_err = GatewayFault::new("NO_AVAILABLE_ACCOUNTS", 503);
 
     for (idx, candidate) in candidates.iter().enumerate().skip(start_idx) {
         // Check deadline before recording a failover or attempt (`A-023`).
         let budget = match remaining_budget(ctx.deadline) {
             Ok(b) => b,
-            Err(e) => return Err((e, attempts, failover_events)),
+            Err(e) => {
+                return Err(StreamOpenFailure {
+                    fault: e,
+                    attempts,
+                    account_id: last_account_id,
+                    failover_events,
+                });
+            }
         };
         if let Some((from_id, reason)) = prev_failed.take()
             && from_id != candidate.id
@@ -503,6 +552,7 @@ pub(crate) async fn open_streaming_candidate(
             failover_events.push((from_id, candidate.id.clone(), reason));
         }
         attempts += 1;
+        last_account_id = Some(candidate.id.clone());
         let account_slot = ctx.pool.acquire_account_slot(&candidate.id);
         let mut uploaded_resolved = if ctx.media_items.is_empty() {
             ResolvedAttachments::default()
@@ -545,17 +595,18 @@ pub(crate) async fn open_streaming_candidate(
                     images: uploaded_resolved.attachments.clone(),
                     mode_category: ctx.mode_category,
                     thinking_level: ctx.thinking_level,
-                    temporary_chat: true,
+                    temporary_chat: ctx.temporary_chat,
                     allow_native_tools: ctx.allow_native_tools,
                     image_generation: false,
                 }) {
                     Ok(w) => Bytes::from(w),
                     Err(_) => {
-                        return Err((
-                            GatewayFault::new("PROMPT_TOO_LARGE", 413),
+                        return Err(StreamOpenFailure {
+                            fault: GatewayFault::new("PROMPT_TOO_LARGE", 413),
                             attempts,
+                            account_id: last_account_id,
                             failover_events,
-                        ));
+                        });
                     }
                 }
             };
@@ -563,7 +614,8 @@ pub(crate) async fn open_streaming_candidate(
                 Ok(b) => b,
                 Err(e) => break Err(e),
             };
-            match open_h2_with_token_retry_bytes(
+            let grpc_timeout = ctx.grpc_timeout.unwrap_or(step_budget);
+            match open_h2_with_token_retry_stream(
                 ctx.accounts_mu,
                 ctx.profile,
                 candidate,
@@ -571,6 +623,7 @@ pub(crate) async fn open_streaming_candidate(
                 ctx.rpc_url,
                 wire_for_cand,
                 step_budget,
+                grpc_timeout,
                 ctx.env,
             )
             .await
@@ -636,7 +689,12 @@ pub(crate) async fn open_streaming_candidate(
         }
     }
 
-    Err((last_err, attempts, failover_events))
+    Err(StreamOpenFailure {
+        fault: last_err,
+        attempts,
+        account_id: last_account_id,
+        failover_events,
+    })
 }
 
 /// Ensures an in-flight OAuth refresh slot is always cleared and waiters woken on drop/cancel.

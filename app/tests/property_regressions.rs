@@ -584,4 +584,50 @@ proptest! {
             (a, b) => prop_assert!(false, "chunk split changed outcome: {a:?} vs {b:?}"),
         }
     }
+
+    #[test]
+    fn tool_repair_parsers_never_panic_and_preserve_object_and_nonce_invariants(
+        raw in prop_oneof![
+            ".{0,256}",
+            "```[a-z]{0,8}\\n.{0,128}\\n```",
+            "\\{.{0,128},\\s*\\}",
+            "```tool_call\\n\\{\"name\":\"read\",\"arguments\":\\{\"path\":\".{0,40}\"\\}\\}\\n```",
+        ],
+    ) {
+        use gemini_gateway::openai::tool_repair::{
+            has_unclosed_tool_envelope, parse_nonce_tool_payload, repair_tool_json_syntax,
+            strip_inner_code_fence, try_extract_eof_complete_json, unwrap_tool_arguments,
+        };
+
+        let nonce = "a1b2c3d4";
+        let _ = has_unclosed_tool_envelope(&raw, Some(nonce));
+        let _ = has_unclosed_tool_envelope(&raw, None);
+        let _ = strip_inner_code_fence(&raw);
+        let _ = repair_tool_json_syntax(&raw);
+        let _ = try_extract_eof_complete_json(&raw);
+
+        if let Ok(parsed) = parse_nonce_tool_payload(&raw)
+            && let Ok(args) = unwrap_tool_arguments(Some(&parsed))
+        {
+            prop_assert!(args.is_object(), "unwrapped args must be JSON object: {args}");
+        }
+
+        // Security invariant: text without the turn nonce never executes tool calls under nonce mode.
+        if !raw.contains("<gmc_call_a1b2c3d4>") {
+            let mut schemas = BTreeMap::new();
+            schemas.insert(
+                "read".into(),
+                json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+            );
+            let out = gemini_gateway::openai::tool_nonce::extract_nonce_tool_calls(
+                &raw,
+                nonce,
+                &schemas,
+                &ToolChoice::Auto,
+                true,
+            )
+            .unwrap();
+            prop_assert!(out.tool_calls.is_empty());
+        }
+    }
 }

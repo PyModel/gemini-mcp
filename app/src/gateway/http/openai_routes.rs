@@ -46,7 +46,9 @@ impl GatewayApp {
                     at: now_iso(),
                     path: telemetry_path.into(),
                     model: model_id.into(),
-                    account_id: forced_account_id.map(str::to_string),
+                    account_id: err
+                        .account_id_owned()
+                        .or_else(|| forced_account_id.map(str::to_string)),
                     status: err.fault.http_status(),
                     duration_ms: elapsed_ms,
                     error_code: Some(err.fault.code.clone()),
@@ -113,6 +115,7 @@ impl GatewayApp {
 
         let slot = self.acquire_concurrency_slot().await?;
         let started = Instant::now();
+        let canonical_model_id = normalized.model.id;
 
         if normalized.stream {
             return match start_streaming_chat_or_responses(
@@ -134,19 +137,13 @@ impl GatewayApp {
             .await
             {
                 Ok(resp) => Ok(resp),
-                Err(err) => {
-                    let model_id = raw_body
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .unwrap_or("gemini-neon");
-                    self.record_turn_error_response(
-                        telemetry_path,
-                        model_id,
-                        forced_account_id,
-                        started,
-                        &err,
-                    )
-                }
+                Err(err) => self.record_turn_error_response(
+                    telemetry_path,
+                    canonical_model_id,
+                    forced_account_id,
+                    started,
+                    &err,
+                ),
             };
         }
 

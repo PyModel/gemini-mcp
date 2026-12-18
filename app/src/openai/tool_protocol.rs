@@ -214,9 +214,7 @@ pub fn flatten_messages(
                     }
                     let serialized =
                         serde_json::to_string(&summaries).unwrap_or_else(|_| "[]".into());
-                    user_text.push_str(
-                        "\n[Prior markdown tool_call fence requests; not execution proof]\n",
-                    );
+                    user_text.push_str("\n[Prior caller tool requests; not execution proof]\n");
                     user_text.push_str(&serialized);
                 }
                 has_transcript = true;
@@ -580,30 +578,42 @@ pub fn extract_tool_calls(
             let is_closing = run >= fence_len && after_run.trim().is_empty();
             if is_closing {
                 if is_tool {
-                    let parsed = parse_bounded_json(tool_buf.trim(), 502)
-                        .map_err(|_| GatewayFault::new("MALFORMED_TOOL_CALL", 502))?;
+                    let parsed = parse_bounded_json(tool_buf.trim(), 502).map_err(|_| {
+                        GatewayFault::new("MALFORMED_TOOL_CALL", 502)
+                            .with_tool_protocol_reason("invalid_json")
+                    })?;
                     let Some(obj) = parsed.as_object() else {
-                        return Err(GatewayFault::new("MALFORMED_TOOL_CALL", 502));
+                        return Err(GatewayFault::new("MALFORMED_TOOL_CALL", 502)
+                            .with_tool_protocol_reason("non_object_payload"));
                     };
-                    let name = obj
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| GatewayFault::new("MALFORMED_TOOL_CALL", 502))?;
-                    let schema = declared_schemas
-                        .get(name)
-                        .ok_or_else(|| GatewayFault::new("UNDECLARED_TOOL_CALL", 502))?;
+                    let name = obj.get("name").and_then(Value::as_str).ok_or_else(|| {
+                        GatewayFault::new("MALFORMED_TOOL_CALL", 502)
+                            .with_tool_protocol_reason("missing_name")
+                    })?;
+                    let schema = declared_schemas.get(name).ok_or_else(|| {
+                        GatewayFault::new("UNDECLARED_TOOL_CALL", 502)
+                            .with_tool_protocol_reason("undeclared_tool")
+                    })?;
                     let args = match obj.get("arguments") {
                         None => Value::Object(Map::new()),
                         Some(v @ Value::Object(_)) => v.clone(),
-                        Some(_) => return Err(GatewayFault::new("MALFORMED_TOOL_CALL", 502)),
+                        Some(_) => {
+                            return Err(GatewayFault::new("MALFORMED_TOOL_CALL", 502)
+                                .with_tool_protocol_reason("non_object_arguments"));
+                        }
                     };
                     prompt_tool_schema_rs::port::validate_prompt_tool_arguments(
                         &crate::openai::contract::escape_wire_markers(&args),
                         &crate::openai::contract::escape_wire_markers(schema),
                     )
-                    .map_err(|_| GatewayFault::new("TOOL_ARGUMENT_SCHEMA_MISMATCH", 502))?;
-                    let args_str = serde_json::to_string(&args)
-                        .map_err(|_| GatewayFault::new("MALFORMED_TOOL_CALL", 502))?;
+                    .map_err(|_| {
+                        GatewayFault::new("TOOL_ARGUMENT_SCHEMA_MISMATCH", 502)
+                            .with_tool_protocol_reason("schema_mismatch")
+                    })?;
+                    let args_str = serde_json::to_string(&args).map_err(|_| {
+                        GatewayFault::new("MALFORMED_TOOL_CALL", 502)
+                            .with_tool_protocol_reason("invalid_json")
+                    })?;
                     calls.push(json!({
                         "id": format!("call_{}", random_hex(12)),
                         "type": "function",
@@ -656,19 +666,22 @@ pub fn extract_tool_calls(
     }
 
     if let Some((_, _, true)) = in_fence {
-        return Err(GatewayFault::new("MALFORMED_TOOL_CALL", 502));
+        return Err(GatewayFault::new("MALFORMED_TOOL_CALL", 502)
+            .with_tool_protocol_reason("closing_fence"));
     }
 
     // Enforce tool_choice and parallel_tool_calls constraints (A-005).
     match tool_choice {
         ToolChoice::None => {
             if !calls.is_empty() {
-                return Err(GatewayFault::new("TOOL_CHOICE_VIOLATION", 502));
+                return Err(GatewayFault::new("TOOL_CHOICE_VIOLATION", 502)
+                    .with_tool_protocol_reason("tool_choice_violation"));
             }
         }
         ToolChoice::Required => {
             if calls.is_empty() {
-                return Err(GatewayFault::new("TOOL_CHOICE_VIOLATION", 502));
+                return Err(GatewayFault::new("TOOL_CHOICE_VIOLATION", 502)
+                    .with_tool_protocol_reason("tool_choice_violation"));
             }
         }
         ToolChoice::Function(expected) => {
@@ -680,13 +693,15 @@ pub fn extract_tool_calls(
                         != Some(expected.as_str())
                 })
             {
-                return Err(GatewayFault::new("TOOL_CHOICE_VIOLATION", 502));
+                return Err(GatewayFault::new("TOOL_CHOICE_VIOLATION", 502)
+                    .with_tool_protocol_reason("tool_choice_violation"));
             }
         }
         ToolChoice::Auto => {}
     }
     if !parallel_tool_calls && calls.len() > 1 {
-        return Err(GatewayFault::new("TOOL_CHOICE_VIOLATION", 502));
+        return Err(GatewayFault::new("TOOL_CHOICE_VIOLATION", 502)
+            .with_tool_protocol_reason("parallel_disabled"));
     }
 
     Ok(ExtractedToolOutput {
