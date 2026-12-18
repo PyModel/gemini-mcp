@@ -407,6 +407,12 @@ fn g10_g12_g16_g18_client_setup_launch_daemon_env_and_chat_attachments() {
         r#"{"theme":"light","env":{"CUSTOM_FLAG":"1"}}"#,
     )
     .unwrap();
+    fs::create_dir_all(home.join(".opencodereview")).unwrap();
+    fs::write(
+        home.join(".opencodereview/config.json"),
+        r#"{"provider":"anthropic","effort":"high","custom_providers":{"mine":{"url":"http://x/v1","protocol":"openai","model":"m"},"gemini-mcp":{"timeout_sec":42}}}"#,
+    )
+    .unwrap();
 
     // G-10: install Codex, Claude, Cursor, Relay cleanly while preserving existing user config
     let install_req = ExtraSetupRequest {
@@ -415,6 +421,7 @@ fn g10_g12_g16_g18_client_setup_launch_daemon_env_and_chat_attachments() {
         claude: true,
         cursor: true,
         relay: true,
+        ocr: true,
         pi: false,
         opencode: false,
         use_env_ref: true,
@@ -440,6 +447,43 @@ fn g10_g12_g16_g18_client_setup_launch_daemon_env_and_chat_attachments() {
     );
     assert!(home.join(".cursor/mcp.json").is_file());
     assert!(home.join(".claude/agents/gemini-relay.md").is_file());
+    let ocr_path = home.join(".opencodereview/config.json");
+    let ocr: Value = serde_json::from_str(&fs::read_to_string(&ocr_path).unwrap()).unwrap();
+    assert_eq!(ocr["provider"], json!("gemini-mcp"));
+    assert_eq!(ocr["effort"], json!("high"));
+    assert_eq!(ocr["custom_providers"]["mine"]["model"], json!("m"));
+    let ocr_entry = &ocr["custom_providers"]["gemini-mcp"];
+    assert_eq!(ocr_entry["url"], json!("http://127.0.0.1:47821/v1"));
+    assert_eq!(ocr_entry["protocol"], json!("openai"));
+    assert_eq!(ocr_entry["model"], json!("gemini-neon-high"));
+    assert_eq!(ocr_entry["timeout_sec"], json!(42));
+    assert_eq!(
+        ocr_entry["api_key_cmd"],
+        json!("printenv GEMINI_GATEWAY_API_KEY")
+    );
+    assert!(ocr_entry.get("api_key").is_none());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&ocr_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let inline = apply_extra_client_setup(&ExtraSetupRequest {
+        use_env_ref: false,
+        api_key: Some("gsk_demo".into()),
+        ..install_req.clone()
+    });
+    inline.unwrap();
+    let ocr_inline: Value = serde_json::from_str(&fs::read_to_string(&ocr_path).unwrap()).unwrap();
+    assert_eq!(
+        ocr_inline["custom_providers"]["gemini-mcp"]["api_key"],
+        json!("gsk_demo")
+    );
+    assert!(
+        ocr_inline["custom_providers"]["gemini-mcp"]
+            .get("api_key_cmd")
+            .is_none()
+    );
 
     // G-10: `--remove` cleanly removes ONLY Gemini-mcp entries while keeping user settings intact
     let remove_req = ExtraSetupRequest {
@@ -456,6 +500,16 @@ fn g10_g12_g16_g18_client_setup_launch_daemon_env_and_chat_attachments() {
     assert_eq!(claude_after["env"]["CUSTOM_FLAG"], json!("1"));
     assert!(claude_after["env"].get("ANTHROPIC_BASE_URL").is_none());
     assert!(!home.join(".claude/agents/gemini-relay.md").exists());
+    let ocr_after: Value = serde_json::from_str(&fs::read_to_string(&ocr_path).unwrap()).unwrap();
+    assert!(ocr_after.get("provider").is_none());
+    assert!(ocr_after["custom_providers"].get("gemini-mcp").is_none());
+    assert_eq!(ocr_after["custom_providers"]["mine"]["model"], json!("m"));
+    assert_eq!(ocr_after["effort"], json!("high"));
+    // A default the user switched away from gemini-mcp survives removal.
+    fs::write(&ocr_path, r#"{"provider":"anthropic"}"#).unwrap();
+    apply_extra_client_setup(&remove_req).unwrap();
+    let ocr_kept: Value = serde_json::from_str(&fs::read_to_string(&ocr_path).unwrap()).unwrap();
+    assert_eq!(ocr_kept["provider"], json!("anthropic"));
 
     // G-12: zero-mutation launch env builder
     let claude_env = build_launch_env(
