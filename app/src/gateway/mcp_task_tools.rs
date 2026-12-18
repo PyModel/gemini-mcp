@@ -10,6 +10,26 @@ use crate::gateway::mcp_tasks::{MAX_WAIT_SECONDS, is_valid_task_id};
 use crate::gateway::state::TokenTally;
 use crate::gateway::telemetry::now_iso;
 
+struct CancelTaskOnDrop {
+    tasks: Arc<crate::gateway::mcp_tasks::McpTaskManager>,
+    task_id: Option<String>,
+    owner: String,
+}
+
+impl CancelTaskOnDrop {
+    fn disarm(&mut self) {
+        self.task_id = None;
+    }
+}
+
+impl Drop for CancelTaskOnDrop {
+    fn drop(&mut self) {
+        if let Some(id) = self.task_id.take() {
+            let _ = self.tasks.cancel_task(&id, &self.owner);
+        }
+    }
+}
+
 impl crate::gateway::http::GatewayApp {
     pub(crate) async fn execute_mcp_task_tool(
         &self,
@@ -194,8 +214,7 @@ impl crate::gateway::http::GatewayApp {
                 let accounts_arc = Arc::clone(&self.accounts);
                 let telemetry_arc = Arc::clone(&self.telemetry);
                 let total_errors = Arc::clone(&self.metrics.total_errors);
-                let metrics_active = Arc::clone(&self.metrics.active);
-                let metrics_notify = Arc::clone(&self.metrics.slot_freed);
+                let admission = self.metrics.admission.clone();
                 let pool = grant.pool(&self.pool);
                 let credit = grant.usage_credit();
                 let endpoints = self.endpoints.clone();
@@ -215,24 +234,7 @@ impl crate::gateway::http::GatewayApp {
                         }
                     };
                     let max_c = settings.max_concurrent.max(1);
-                    let taken = loop {
-                        let cur = metrics_active.load(Ordering::Acquire);
-                        if cur >= max_c {
-                            break false;
-                        }
-                        if metrics_active
-                            .compare_exchange_weak(
-                                cur,
-                                cur + 1,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            )
-                            .is_ok()
-                        {
-                            break true;
-                        }
-                    };
-                    if !taken {
+                    let Some(_slot) = admission.try_acquire_now(max_c) else {
                         tasks_arc.fail_task(
                             &task_id_bg,
                             "MAX_CONCURRENT_REQUESTS",
@@ -240,11 +242,7 @@ impl crate::gateway::http::GatewayApp {
                             0,
                         );
                         return;
-                    }
-                    let _slot = crate::gateway::streaming::OwnedActiveGuard::new(
-                        metrics_active,
-                        metrics_notify,
-                    );
+                    };
                     let _model_flight =
                         ModelInFlightGuard::enter(Arc::clone(&telemetry_arc), norm.model.id, None);
                     match execute_chat_turn(
@@ -277,6 +275,8 @@ impl crate::gateway::http::GatewayApp {
                                         status: 200,
                                         duration_ms: ms,
                                         error_code: None,
+                                        key_id: credit.key_id().map(Box::from),
+                                        ..Default::default()
                                     },
                                     out.turn.output_bytes(),
                                     u64::try_from(out.attempts.saturating_sub(1))
@@ -310,6 +310,8 @@ impl crate::gateway::http::GatewayApp {
                                         status: e.fault.http_status(),
                                         duration_ms: ms,
                                         error_code: Some(e.fault.code.clone()),
+                                        key_id: credit.key_id().map(Box::from),
+                                        ..Default::default()
                                     },
                                     0,
                                     u64::try_from(e.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
@@ -327,17 +329,28 @@ impl crate::gateway::http::GatewayApp {
                 });
 
                 self.mcp_tasks.attach_abort(&task_id, handle.abort_handle());
+                let mut cancel_on_drop = CancelTaskOnDrop {
+                    tasks: Arc::clone(&self.mcp_tasks),
+                    task_id: Some(task_id.clone()),
+                    owner: grant.owner().to_string(),
+                };
                 let final_rec = match self
                     .mcp_tasks
                     .wait_for_task(&task_id, grant.owner(), wait_secs)
                     .await
                 {
-                    Ok(r) => r,
+                    Ok(r) => {
+                        cancel_on_drop.disarm();
+                        r
+                    }
                     Err(e) => return McpToolOutcome::ExecutionError(e),
                 };
-                let text = serde_json::to_string_pretty(&final_rec.to_public_json())
-                    .unwrap_or_else(|_| "{}".into());
-                McpToolOutcome::Ok(json!({ "content": [{ "type": "text", "text": text }] }))
+                let pub_json = final_rec.to_public_json();
+                let text = serde_json::to_string_pretty(&pub_json).unwrap_or_else(|_| "{}".into());
+                McpToolOutcome::Ok(json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "structuredContent": pub_json,
+                }))
             }
             "gemini_task_status" => {
                 if let Err(e) = check_keys(&["task_id", "wait_seconds"]) {
@@ -361,9 +374,13 @@ impl crate::gateway::http::GatewayApp {
                     .await
                 {
                     Ok(rec) => {
-                        let text = serde_json::to_string_pretty(&rec.to_public_json())
-                            .unwrap_or_else(|_| "{}".into());
-                        McpToolOutcome::Ok(json!({ "content": [{ "type": "text", "text": text }] }))
+                        let pub_json = rec.to_public_json();
+                        let text =
+                            serde_json::to_string_pretty(&pub_json).unwrap_or_else(|_| "{}".into());
+                        McpToolOutcome::Ok(json!({
+                            "content": [{ "type": "text", "text": text }],
+                            "structuredContent": pub_json,
+                        }))
                     }
                     Err(e) if e.http_status() == 500 && e.code == "INTERNAL_ERROR" => {
                         McpToolOutcome::InternalFault(e)
@@ -385,9 +402,13 @@ impl crate::gateway::http::GatewayApp {
                 };
                 match self.mcp_tasks.cancel_task(task_id, grant.owner()) {
                     Ok(rec) => {
-                        let text = serde_json::to_string_pretty(&rec.to_public_json())
-                            .unwrap_or_else(|_| "{}".into());
-                        McpToolOutcome::Ok(json!({ "content": [{ "type": "text", "text": text }] }))
+                        let pub_json = rec.to_public_json();
+                        let text =
+                            serde_json::to_string_pretty(&pub_json).unwrap_or_else(|_| "{}".into());
+                        McpToolOutcome::Ok(json!({
+                            "content": [{ "type": "text", "text": text }],
+                            "structuredContent": pub_json,
+                        }))
                     }
                     Err(e) if e.http_status() == 500 && e.code == "INTERNAL_ERROR" => {
                         McpToolOutcome::InternalFault(e)
@@ -395,7 +416,7 @@ impl crate::gateway::http::GatewayApp {
                     Err(e) => McpToolOutcome::ExecutionError(e),
                 }
             }
-            _ => McpToolOutcome::ExecutionError(GatewayFault::bad_request("UNKNOWN_TOOL")),
+            _ => McpToolOutcome::InvalidParams(format!("Unknown tool: {tool_name}")),
         }
     }
 }

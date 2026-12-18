@@ -23,6 +23,7 @@ use url::Url;
 
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
+use crate::wire::h2_dial::{connect_deadline_now, timeout_connect_step};
 use crate::wire::h2_pool::{
     AbortOnDrop, ActiveStreamGuard, DialOutcome, H2_INITIAL_CONN_WINDOW, H2_INITIAL_STREAM_WINDOW,
     H2_MAX_FRAME_SIZE, H2PoolKey, PoolAcquire, PooledOpenError, UploadWatch, acquire_or_join_dial,
@@ -79,12 +80,24 @@ impl H2Keepalive {
     }
 }
 
+static EXTRA_CA_CERTS: OnceLock<Vec<rustls::pki_types::CertificateDer<'static>>> = OnceLock::new();
+
+/// Registers validated extra CA certificates loaded from `GATEWAY_CA_CERT_FILE` before TLS init.
+pub fn register_extra_ca_certs(certs: Vec<rustls::pki_types::CertificateDer<'static>>) {
+    let _ = EXTRA_CA_CERTS.set(certs);
+}
+
 fn build_tls_config(alpn: Vec<Vec<u8>>) -> Result<Arc<ClientConfig>, GatewayFault> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let native = rustls_native_certs::load_native_certs();
     for cert in native.certs {
         let _ = roots.add(cert);
+    }
+    if let Some(extra) = EXTRA_CA_CERTS.get() {
+        for cert in extra {
+            let _ = roots.add(cert.clone());
+        }
     }
     #[expect(
         deprecated,
@@ -426,14 +439,11 @@ pub async fn open_h2_stream_with_method(
         }
     }
 
+    let cd = connect_deadline_now();
     if target.scheme() == "http" {
-        let tcp = tokio::time::timeout(
-            remaining(deadline)?,
-            TcpStream::connect((bare_host.as_str(), port)),
-        )
-        .await
-        .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
-        .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+        let tcp =
+            timeout_connect_step(deadline, cd, TcpStream::connect((bare_host.as_str(), port)))
+                .await?;
         let _ = tcp.set_nodelay(true);
         return open_h2_over_stream(tcp, method, target, headers, payload, deadline, keepalive)
             .await;
@@ -446,25 +456,19 @@ pub async fn open_h2_stream_with_method(
 
     if let Some(proxy_cfg) = proxy {
         let upgraded = establish_connect_tunnel(&proxy_cfg, &bare_host, port, deadline).await?;
-        let left = remaining(deadline)?;
-        let tls =
-            tokio::time::timeout(left, connector.connect(server_name, TokioIo::new(upgraded)))
-                .await
-                .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
-                .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+        let tls = timeout_connect_step(
+            deadline,
+            cd,
+            connector.connect(server_name, TokioIo::new(upgraded)),
+        )
+        .await?;
         open_h2_over_stream(tls, method, target, headers, payload, deadline, keepalive).await
     } else {
-        let left = remaining(deadline)?;
-        let tcp = tokio::time::timeout(left, TcpStream::connect((bare_host.as_str(), port)))
-            .await
-            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
-            .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+        let tcp =
+            timeout_connect_step(deadline, cd, TcpStream::connect((bare_host.as_str(), port)))
+                .await?;
         let _ = tcp.set_nodelay(true);
-        let left = remaining(deadline)?;
-        let tls = tokio::time::timeout(left, connector.connect(server_name, tcp))
-            .await
-            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
-            .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+        let tls = timeout_connect_step(deadline, cd, connector.connect(server_name, tcp)).await?;
         open_h2_over_stream(tls, method, target, headers, payload, deadline, keepalive).await
     }
 }
@@ -913,10 +917,7 @@ where
         .initial_connection_window_size(H2_INITIAL_CONN_WINDOW)
         .max_frame_size(H2_MAX_FRAME_SIZE);
     let (mut send_req, mut conn) =
-        tokio::time::timeout(remaining(deadline)?, builder.handshake(stream))
-            .await
-            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
-            .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+        timeout_connect_step(deadline, connect_deadline_now(), builder.handshake(stream)).await?;
     let opened_at = Instant::now();
     let last_inbound_ms = Arc::new(AtomicU64::new(0));
     let last_inbound_ka = Arc::clone(&last_inbound_ms);

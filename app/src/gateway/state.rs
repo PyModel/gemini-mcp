@@ -194,7 +194,7 @@ impl GatewaySettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct StateData {
     pub version: u32,
     pub admin: Option<AdminPasswordRecord>,
@@ -208,6 +208,19 @@ pub struct StateData {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub model_mappings: Vec<ModelMapping>,
+}
+
+impl fmt::Debug for StateData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StateData")
+            .field("version", &self.version)
+            .field("has_admin", &self.admin.is_some())
+            .field("account_count", &self.accounts.len())
+            .field("key_count", &self.keys.len())
+            .field("has_profile", &self.profile.is_some())
+            .field("model_mapping_count", &self.model_mappings.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for StateData {
@@ -319,6 +332,8 @@ pub struct StateStore {
     pub data: StateData,
     pub runtime_admin: Option<AdminPasswordRecord>,
     pub runtime_admin_required: bool,
+    admin_fp_key: [u8; 32],
+    pub(crate) runtime_admin_fp: Option<[u8; 32]>,
     pub runtime_oauth_profile: Option<OAuthProfile>,
     pub native_youtube_default: Option<bool>,
     pub prefix_cache_default: Option<bool>,
@@ -354,7 +369,26 @@ impl fmt::Debug for StateStore {
     }
 }
 
+fn compute_admin_fp(key: &[u8; 32], pw: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(key);
+    hasher.update(pw.as_bytes());
+    hasher.finalize().into()
+}
+
 impl StateStore {
+    #[must_use]
+    pub(crate) fn fingerprint_admin_password(&self, pw: &str) -> [u8; 32] {
+        compute_admin_fp(&self.admin_fp_key, pw)
+    }
+
+    #[must_use]
+    pub(crate) fn admin_password_matches_fingerprint(&self, pw: &str) -> bool {
+        let candidate = self.fingerprint_admin_password(pw);
+        self.runtime_admin_fp
+            .is_some_and(|fp| fp.ct_eq(&candidate).into())
+    }
+
     #[must_use]
     pub fn default_directory() -> PathBuf {
         if let Ok(dir) = std::env::var("GATEWAY_DATA_DIR")
@@ -382,6 +416,9 @@ impl StateStore {
             None => None,
         };
         let runtime_admin_required = runtime_admin.is_some();
+        let mut admin_fp_key = [0u8; 32];
+        rand::rng().fill_bytes(&mut admin_fp_key);
+        let runtime_admin_fp = configured_pw.map(|pw| compute_admin_fp(&admin_fp_key, pw));
 
         let directory = check_no_symlink_ancestors(directory, "UNSAFE_STATE_PATH")?;
         if mode == OpenMode::CreateIfMissing {
@@ -401,6 +438,8 @@ impl StateStore {
             data: StateData::default(),
             runtime_admin,
             runtime_admin_required,
+            admin_fp_key,
+            runtime_admin_fp,
             runtime_oauth_profile: None,
             native_youtube_default: None,
             prefix_cache_default: None,

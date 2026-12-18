@@ -507,10 +507,10 @@ async fn g08_vertex_api_g13_g17_mcp_sessions_sse_g14_scoped_tokens_and_g15_fail2
         )
         .await;
     assert_eq!(dead_post.status(), StatusCode::GONE);
-    let _ = gw.mcp_sessions.close_session(&dead_sid);
-
-    // Close active session so SSE stream terminates cleanly and collect frames
-    let _ = gw.mcp_sessions.close_session(&sse_sid);
+    // Close active session(s) so SSE stream terminates cleanly and collect frames
+    let _ = dead_sid;
+    let _ = sse_sid;
+    gw.mcp_sessions.close_all();
     let sse_body = tokio::time::timeout(
         Duration::from_secs(2),
         axum::body::to_bytes(sse_r.into_body(), 65536),

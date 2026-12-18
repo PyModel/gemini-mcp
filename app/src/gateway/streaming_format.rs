@@ -2,27 +2,19 @@
 //! `streaming.rs` (`Chat Completions` and `Responses` streaming).
 
 use std::borrow::Cow;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::Response;
 use bytes::Bytes;
-use futures_core::Stream;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc;
 
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::output_verify::MAX_THOUGHT_BYTES;
 use crate::gateway::provider::ExecutionOutcome;
-use crate::gateway::telemetry::{RequestSample, TelemetryStore, now_iso};
 use crate::openai::response::{
     UsageInclusion, build_chat_sse_body, build_responses_sse_body, format_responses_event,
 };
@@ -48,195 +40,9 @@ pub(crate) fn resolve_sse_keepalive_interval(env: &EnvSnapshot) -> Duration {
     Duration::from_millis(ms)
 }
 
-/// Owned active-request counter guard that stays alive for the duration of a request/stream
-/// and wakes queued waiters on drop (`A-013`).
-pub(crate) struct OwnedActiveGuard {
-    active: Arc<AtomicU64>,
-    slot_freed: Arc<tokio::sync::Notify>,
-}
-
-impl OwnedActiveGuard {
-    pub fn new(active: Arc<AtomicU64>, slot_freed: Arc<tokio::sync::Notify>) -> Self {
-        Self { active, slot_freed }
-    }
-}
-
-impl Drop for OwnedActiveGuard {
-    fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::AcqRel);
-        self.slot_freed.notify_one();
-    }
-}
-
-/// Records `CLIENT_DISCONNECTED` (499) or `SSE_SEND_TIMEOUT` (504) telemetry if a downstream SSE
-/// consumer drops or stalls mid-stream (`A-022`).
-pub(crate) struct AbortTelemetryGuard {
-    pub telemetry_mu: Arc<Mutex<TelemetryStore>>,
-    pub total_errors: Arc<AtomicU64>,
-    pub request_id: String,
-    pub path: String,
-    pub model: String,
-    pub account_id: String,
-    pub started: Instant,
-    pub sse_timed_out: Arc<AtomicBool>,
-    pub recorded: bool,
-}
-
-impl Drop for AbortTelemetryGuard {
-    fn drop(&mut self) {
-        if self.recorded {
-            return;
-        }
-        self.total_errors.fetch_add(1, Ordering::Relaxed);
-        let elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (status, error_code) = if self.sse_timed_out.load(Ordering::Acquire) {
-            (504, "SSE_SEND_TIMEOUT")
-        } else {
-            (499, "CLIENT_DISCONNECTED")
-        };
-        if let Ok(mut telemetry) = self.telemetry_mu.lock() {
-            telemetry.record_request(RequestSample {
-                id: self.request_id.clone(),
-                at: now_iso(),
-                path: self.path.clone(),
-                model: self.model.clone(),
-                account_id: Some(self.account_id.clone()),
-                status,
-                duration_ms: elapsed_ms,
-                error_code: Some(error_code.into()),
-            });
-        }
-    }
-}
-
-pub(crate) struct ChannelByteStream(pub mpsc::Receiver<Result<Bytes, std::io::Error>>);
-
-impl Stream for ChannelByteStream {
-    type Item = Result<Bytes, std::io::Error>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.0.poll_recv(cx)
-    }
-}
-
-pub(crate) struct SseSender {
-    tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
-    timeout: Duration,
-    started: Instant,
-    last_write_ms: AtomicU64,
-    timed_out: Arc<AtomicBool>,
-}
-
-impl SseSender {
-    pub fn new(tx: mpsc::Sender<Result<Bytes, std::io::Error>>, timeout: Duration) -> Self {
-        Self {
-            tx,
-            timeout,
-            started: Instant::now(),
-            last_write_ms: AtomicU64::new(0),
-            timed_out: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    pub fn timed_out_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.timed_out)
-    }
-
-    pub async fn send(&self, data: Bytes) -> bool {
-        match tokio::time::timeout(self.timeout, self.tx.send(Ok(data))).await {
-            Ok(Ok(())) => {
-                let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                self.last_write_ms.store(now_ms, Ordering::Relaxed);
-                true
-            }
-            Ok(Err(_)) => false,
-            Err(_) => {
-                self.timed_out.store(true, Ordering::Release);
-                false
-            }
-        }
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.tx.is_closed()
-    }
-
-    pub async fn closed(&self) {
-        self.tx.closed().await;
-    }
-
-    /// Drives `fut` to completion while aborting immediately on client disconnect and emitting
-    /// periodic keepalives across multi-second retry/failover/upload awaits.
-    pub fn drive_with_keepalive<'a, F, T>(
-        &'a self,
-        fut: F,
-        keepalive_interval: Duration,
-        keepalive_frame: &'static [u8],
-    ) -> impl Future<Output = Option<T>> + 'a
-    where
-        F: Future<Output = T> + 'a,
-    {
-        let mut fut = Box::pin(fut);
-        async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    () = self.tx.closed() => return None,
-                    res = &mut fut => return Some(res),
-                    () = tokio::time::sleep(keepalive_interval) => {
-                        if !self.maybe_keepalive(keepalive_interval, keepalive_frame).await {
-                            return None;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Sleeps for the full `wait` duration while aborting immediately on client disconnect and
-    /// emitting periodic keepalives so multi-second quota backoffs stay below client idle limits.
-    pub async fn sleep_or_disconnect(
-        &self,
-        wait: Duration,
-        keepalive_interval: Duration,
-        keepalive_frame: &'static [u8],
-    ) -> bool {
-        let end = Instant::now() + wait;
-        loop {
-            let rem = end.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return !self.tx.is_closed();
-            }
-            let step = rem.min(keepalive_interval);
-            tokio::select! {
-                biased;
-                () = self.tx.closed() => return false,
-                () = tokio::time::sleep(step) => {
-                    if Instant::now() < end
-                        && !self.maybe_keepalive(keepalive_interval, keepalive_frame).await
-                    {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Emits `keepalive` when at least `interval` elapsed since the last SSE frame write,
-    /// keeping downstream clients alive while output is held back for tool tags or retries.
-    pub async fn maybe_keepalive(&self, interval: Duration, keepalive: &'static [u8]) -> bool {
-        if self.tx.is_closed() {
-            return false;
-        }
-        let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let last_ms = self.last_write_ms.load(Ordering::Relaxed);
-        let threshold_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
-        if now_ms.saturating_sub(last_ms) >= threshold_ms {
-            return self.send(Bytes::from_static(keepalive)).await;
-        }
-        true
-    }
-}
+pub(crate) use crate::gateway::admission::OwnedActiveGuard;
+pub(crate) use crate::gateway::streaming_channel::AbortTelemetryGuard;
+pub use crate::gateway::streaming_channel::{ChannelByteStream, SseSender};
 
 /// Polls one upstream HTTP/2 chunk bounded by `idle_wait`, aborting immediately on client
 /// disconnect and emitting periodic keepalives while waiting on quiet held output without
@@ -266,7 +72,7 @@ pub(crate) async fn next_chunk_or_disconnect(
         };
         let chunk_res = tokio::select! {
             biased;
-            () = sse.tx.closed() => return None,
+            () = sse.closed() => return None,
             res = stream.next_chunk(step_wait) => res,
         };
         match chunk_res {
@@ -301,6 +107,26 @@ pub(crate) fn format_stream_error_event(
         let line = json!({ "error": err_obj, "incomplete": true });
         return format!("data: {line}\n\n");
     }
+    let mut err_ev = Map::new();
+    err_ev.insert(
+        "code".into(),
+        err_obj
+            .get("code")
+            .cloned()
+            .unwrap_or_else(|| Value::String(err.code.clone())),
+    );
+    err_ev.insert(
+        "message".into(),
+        err_obj
+            .get("message")
+            .cloned()
+            .unwrap_or_else(|| Value::String(err.public_message_text())),
+    );
+    err_ev.insert(
+        "param".into(),
+        err_obj.get("param").cloned().unwrap_or(Value::Null),
+    );
+    let mut out = format_responses_event("error", resp_seq, err_ev);
     let mut payload = Map::new();
     payload.insert(
         "response".into(),
@@ -317,7 +143,12 @@ pub(crate) fn format_stream_error_event(
             "parallel_tool_calls": parallel_tool_calls,
         }),
     );
-    format_responses_event("response.failed", resp_seq, payload)
+    out.push_str(&format_responses_event(
+        "response.failed",
+        resp_seq,
+        payload,
+    ));
+    out
 }
 
 /// Stateful thought/reasoning accumulator shared by streaming and non-streaming turns (`G-04`).
@@ -743,6 +574,7 @@ pub(crate) async fn emit_text_delta(
     include_usage: bool,
     resp_seq: &mut u64,
     resp_msg_opened: &mut bool,
+    msg_output_index: usize,
     delta: &str,
 ) -> bool {
     if is_chat {
@@ -758,7 +590,7 @@ pub(crate) async fn emit_text_delta(
     }
     if !*resp_msg_opened {
         let mut added = Map::new();
-        added.insert("output_index".into(), Value::from(0));
+        added.insert("output_index".into(), Value::from(msg_output_index));
         added.insert(
             "item".into(),
             json!({
@@ -775,7 +607,7 @@ pub(crate) async fn emit_text_delta(
         }
         let mut part_added = Map::new();
         part_added.insert("item_id".into(), Value::String(msg_item_id.to_string()));
-        part_added.insert("output_index".into(), Value::from(0));
+        part_added.insert("output_index".into(), Value::from(msg_output_index));
         part_added.insert("content_index".into(), Value::from(0));
         part_added.insert(
             "part".into(),
@@ -789,9 +621,10 @@ pub(crate) async fn emit_text_delta(
     }
     let mut d = Map::new();
     d.insert("item_id".into(), Value::String(msg_item_id.to_string()));
-    d.insert("output_index".into(), Value::from(0));
+    d.insert("output_index".into(), Value::from(msg_output_index));
     d.insert("content_index".into(), Value::from(0));
     d.insert("delta".into(), Value::String(delta.to_string()));
+    d.insert("logprobs".into(), Value::Array(Vec::new()));
     let ev = format_responses_event("response.output_text.delta", resp_seq, d);
     sse.send(Bytes::from(ev)).await
 }
@@ -812,7 +645,7 @@ pub(crate) async fn emit_chat_terminal_sse(
     can_stream_deltas: bool,
     emitted_text: &str,
     turn: &crate::openai::response::TurnResult,
-) {
+) -> bool {
     let tail = if can_stream_deltas {
         compute_unsent_suffix(&turn.content, emitted_text)
     } else {
@@ -828,7 +661,7 @@ pub(crate) async fn emit_chat_terminal_sse(
             include_usage,
         );
         if !sse.send(evt).await {
-            return;
+            return false;
         }
     }
     for (idx, call) in turn.calls.iter().enumerate() {
@@ -846,14 +679,13 @@ pub(crate) async fn emit_chat_terminal_sse(
             include_usage,
         );
         if !sse.send(Bytes::from(evt)).await {
-            return;
+            return false;
         }
     }
     // A-022: incomplete Chat Completions streams emit the incomplete error marker without `[DONE]`.
     if turn.incomplete {
         let err_line = json!({ "error": turn.output_error, "incomplete": true });
-        sse.send(Bytes::from(format!("data: {err_line}\n\n"))).await;
-        return;
+        return sse.send(Bytes::from(format!("data: {err_line}\n\n"))).await;
     }
     let finish = if turn.calls.is_empty() {
         "stop"
@@ -873,7 +705,7 @@ pub(crate) async fn emit_chat_terminal_sse(
         16,
     );
     if !sse.send(end_evt).await {
-        return;
+        return false;
     }
     if include_usage {
         let usage_chunk = json!({
@@ -888,10 +720,10 @@ pub(crate) async fn emit_chat_terminal_sse(
             .send(Bytes::from(format!("data: {usage_chunk}\n\n")))
             .await
         {
-            return;
+            return false;
         }
     }
-    sse.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
+    sse.send(Bytes::from_static(b"data: [DONE]\n\n")).await
 }
 
 #[cfg(test)]

@@ -1,10 +1,11 @@
 //! Native Veo MP4 video & animated GIF generation + I2V/R2V (`POST /v1/videos/generations`,
 //! MCP `gemini_generate_video`, CLI `gemini-gateway video`).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
+use bytes::Bytes;
 use url::Url;
 
 use crate::gateway::accounts::AccountManager;
@@ -15,7 +16,7 @@ use crate::gateway::contribution_download::{
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::media_turn::{
-    MediaDiagnostics, MediaPhase, VEO_CLEANUP_TIMEOUT, delete_native_conversation,
+    ConversationCleanupGuard, MediaDiagnostics, MediaPhase, VEO_CLEANUP_TIMEOUT,
     format_media_timeout_message,
 };
 use crate::gateway::media_upload::{
@@ -70,7 +71,7 @@ pub(crate) const VIDEO_NATIVE_MODEL: &str = "gemini-hydrogen";
 #[expect(clippy::too_many_arguments, reason = "Veo generation pipeline")]
 pub async fn execute_video_generation(
     store_mu: &Mutex<StateStore>,
-    accounts_mu: &Mutex<AccountManager>,
+    accounts_mu: &Arc<Mutex<AccountManager>>,
     telemetry_mu: Option<&Mutex<TelemetryStore>>,
     pool: &AccountPool,
     endpoints: &UpstreamEndpoints,
@@ -108,7 +109,7 @@ pub async fn execute_video_generation(
             ExtractedMediaItem {
                 filename: format!("image-{}.{ext}", i + 1),
                 mime_type: img.mime_type.clone(),
-                source: MediaSource::InlineBytes(img.bytes.clone()),
+                source: MediaSource::InlineBytes(Bytes::from(img.bytes.clone())),
             }
         })
         .collect();
@@ -163,7 +164,14 @@ pub async fn execute_video_generation(
         }
 
         let client_instance_id = new_client_instance_id();
-        let mut cleanup_conv_id: Option<String> = None;
+        let mut cleanup_guard = ConversationCleanupGuard::new(
+            Arc::clone(accounts_mu),
+            profile.clone(),
+            candidate.clone(),
+            endpoints.clone(),
+            VEO_CLEANUP_TIMEOUT,
+            env.clone(),
+        );
         let mut conv_ambiguous = false;
 
         let attempt_res: Result<GeneratedVideo, GatewayFault> = async {
@@ -345,19 +353,19 @@ pub async fn execute_video_generation(
                                     Ok(Some(ids)) => {
                                         if ids.malformed {
                                             conv_ambiguous = true;
-                                            cleanup_conv_id = None;
+                                            cleanup_guard.set(None);
                                         }
                                         if let Some(cid) = ids.conversation_id {
                                             if let Some(ref existing) = conv_id
                                                 && existing != &cid
                                             {
                                                 conv_ambiguous = true;
-                                                cleanup_conv_id = None;
+                                                cleanup_guard.set(None);
                                             } else {
-                                                conv_id = Some(cid.clone());
                                                 if !conv_ambiguous {
-                                                    cleanup_conv_id = Some(cid);
+                                                    cleanup_guard.set(Some(&cid));
                                                 }
+                                                conv_id = Some(cid);
                                             }
                                         }
                                         if let Some(rid) = ids.request_id {
@@ -365,7 +373,7 @@ pub async fn execute_video_generation(
                                                 && existing != &rid
                                             {
                                                 conv_ambiguous = true;
-                                                cleanup_conv_id = None;
+                                                cleanup_guard.set(None);
                                             } else {
                                                 req_id = Some(rid);
                                             }
@@ -509,7 +517,7 @@ pub async fn execute_video_generation(
             }
 
             if !conv_ambiguous {
-                cleanup_conv_id.clone_from(&conv_id);
+                cleanup_guard.set(conv_id.as_deref());
             }
             if unexpected_tool {
                 return Err(GatewayFault::new("NATIVE_VIDEO_UNEXPECTED_TOOL", 502)
@@ -825,22 +833,7 @@ pub async fn execute_video_generation(
         .await;
 
         // Always run best-effort DeleteConversation cleanup whenever a valid unambiguous conversationId was observed.
-        let cleaned_up = if let Some(ref cid) = cleanup_conv_id {
-            Some(
-                delete_native_conversation(
-                    accounts_mu,
-                    profile.as_ref(),
-                    candidate,
-                    endpoints,
-                    cid,
-                    VEO_CLEANUP_TIMEOUT,
-                    env,
-                )
-                .await,
-            )
-        } else {
-            None
-        };
+        let cleaned_up = cleanup_guard.finish_now().await;
 
         match attempt_res {
             Ok(mut vid) => {

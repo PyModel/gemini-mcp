@@ -1,9 +1,11 @@
 //! Core gateway runtime modules (accounts, environment, error, HTTP, MCP, pool, provider, security, state).
 
 pub mod account_meta;
+pub(crate) mod account_stats;
 pub mod accounts;
 pub mod accounts_loopback;
 mod admin_api;
+pub mod admission;
 pub mod anthropic;
 mod anthropic_codec;
 mod api_auth;
@@ -12,6 +14,7 @@ pub mod contribution_download;
 pub mod environment;
 pub mod error;
 pub mod fail2ban;
+pub(crate) mod failover_select;
 pub mod generate_timeouts;
 pub mod generic_replies;
 pub mod http;
@@ -33,14 +36,17 @@ pub(crate) mod output_verify;
 pub mod pool;
 pub mod provider;
 mod provider_pool;
+pub mod redact;
 pub mod remote_media;
 pub mod security;
 pub mod state;
 pub mod streaming;
+mod streaming_channel;
 mod streaming_engine;
 mod streaming_format;
 mod streaming_protocol;
 pub mod telemetry;
+pub mod telemetry_export;
 pub mod tokens;
 pub(crate) mod transport_recovery;
 mod turn_finalize;

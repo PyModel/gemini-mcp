@@ -25,7 +25,16 @@ async fn main() {
             Ok(cli::CliOutcome::ExitOk) => return,
             Ok(cli::CliOutcome::ExitFailed) => std::process::exit(1),
             Err(err) => {
-                eprintln!("{}", serde_json::json!({ "error": { "code": err.code } }));
+                let mut inner = serde_json::Map::new();
+                inner.insert("code".into(), serde_json::Value::String(err.code.clone()));
+                inner.insert(
+                    "message".into(),
+                    serde_json::Value::String(err.public_message_text()),
+                );
+                if let Some(param) = err.extra.as_deref().and_then(|e| e.param.as_deref()) {
+                    inner.insert("param".into(), serde_json::Value::String(param.to_string()));
+                }
+                eprintln!("{}", serde_json::json!({ "error": inner }));
                 std::process::exit(1);
             }
         }
@@ -61,26 +70,23 @@ async fn main() {
         Ok(l) => l,
         Err(_) if start_opts.auto_port => {
             let fallback_addr = SocketAddr::new(bind_addr.ip(), 0);
-            if let Ok(l) = tokio::net::TcpListener::bind(fallback_addr).await {
-                if let Ok(local) = l.local_addr() {
-                    runtime.set_listen_port(local.port());
+            match tokio::net::TcpListener::bind(fallback_addr).await {
+                Ok(l) => {
+                    if let Ok(local) = l.local_addr() {
+                        runtime.set_listen_port(local.port());
+                    }
+                    l
                 }
-                l
-            } else {
-                runtime.shutdown();
-                eprintln!(
-                    "{}",
-                    serde_json::json!({ "event": "gateway.start_failed", "code": "STARTUP_FAILED" })
-                );
-                std::process::exit(1);
+                Err(bind_err) => {
+                    runtime.shutdown();
+                    log_bind_failure(&bind_err, fallback_addr);
+                    std::process::exit(1);
+                }
             }
         }
-        Err(_) => {
+        Err(bind_err) => {
             runtime.shutdown();
-            eprintln!(
-                "{}",
-                serde_json::json!({ "event": "gateway.start_failed", "code": "STARTUP_FAILED" })
-            );
+            log_bind_failure(&bind_err, bind_addr);
             std::process::exit(1);
         }
     };
@@ -172,24 +178,56 @@ async fn main() {
         }
     };
 
-    let result = tokio::select! {
-        served = &mut serving => served.map_err(|e| ("gateway.server_failed", format!("{:?}", e.kind()))),
-        () = wait_idle => {
-            runtime.begin_shutdown();
-            let _ = shutdown_tx.send(());
-            match tokio::time::timeout(Duration::from_secs(7), serving).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(("gateway.shutdown_failed", format!("{:?}", e.kind()))),
-                Err(_) => Err(("gateway.shutdown_failed", "SHUTDOWN_TIMEOUT".to_string())),
+    let grace_secs = runtime
+        .env
+        .get("GATEWAY_SHUTDOWN_GRACE_SECS")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(15, |v| v.clamp(1, 300));
+    let grace = Duration::from_secs(grace_secs);
+    tokio::pin!(wait_idle);
+
+    let result = loop {
+        tokio::select! {
+            served = &mut serving => break served.map_err(|e| ("gateway.server_failed", format!("{:?}", e.kind()))),
+            sig = os_signals.wait_event() => {
+                match sig {
+                    SignalEvent::Reload => {
+                        match runtime.reload_env().await {
+                            Ok(report) => eprintln!("{}", serde_json::json!({ "event": "gateway.reloaded", "report": report })),
+                            Err(err) => eprintln!("{}", serde_json::json!({ "event": "gateway.reload_failed", "code": err.code })),
+                        }
+                    }
+                    SignalEvent::Shutdown(signal) => {
+                        let drain_start = tokio::time::Instant::now();
+                        runtime.begin_shutdown();
+                        let _ = shutdown_tx.send(());
+                        let r = match (signal, tokio::time::timeout(grace, serving).await) {
+                            (Ok(()), Ok(Ok(()))) => Ok(()),
+                            (Err(e), _) | (Ok(()), Ok(Err(e))) => Err(("gateway.shutdown_failed", format!("{:?}", e.kind()))),
+                            (Ok(()), Err(_)) => Err(("gateway.shutdown_failed", "SHUTDOWN_TIMEOUT".to_string())),
+                        };
+                        let rem = grace.saturating_sub(drain_start.elapsed());
+                        if !rem.is_zero() {
+                            let _ = tokio::time::timeout(rem, runtime.wait_idle()).await;
+                        }
+                        break r;
+                    }
+                }
             }
-        }
-        signal = os_signals.wait() => {
-            runtime.begin_shutdown();
-            let _ = shutdown_tx.send(());
-            match (signal, tokio::time::timeout(Duration::from_secs(7), serving).await) {
-                (Ok(()), Ok(Ok(()))) => Ok(()),
-                (Err(e), _) | (Ok(()), Ok(Err(e))) => Err(("gateway.shutdown_failed", format!("{:?}", e.kind()))),
-                (Ok(()), Err(_)) => Err(("gateway.shutdown_failed", "SHUTDOWN_TIMEOUT".to_string())),
+            () = &mut wait_idle => {
+                let drain_start = tokio::time::Instant::now();
+                runtime.begin_shutdown();
+                let _ = shutdown_tx.send(());
+                let r = match tokio::time::timeout(grace, serving).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => Err(("gateway.shutdown_failed", format!("{:?}", e.kind()))),
+                    Err(_) => Err(("gateway.shutdown_failed", "SHUTDOWN_TIMEOUT".to_string())),
+                };
+                let rem = grace.saturating_sub(drain_start.elapsed());
+                if !rem.is_zero() {
+                    let _ = tokio::time::timeout(rem, runtime.wait_idle()).await;
+                }
+                break r;
             }
         }
     };
@@ -243,25 +281,59 @@ impl OsSignals {
         }
     }
 
-    async fn wait(&mut self) -> std::io::Result<()> {
+    async fn wait_event(&mut self) -> SignalEvent {
         #[cfg(unix)]
         {
             tokio::select! {
-                event = self.int.recv() => event.ok_or_else(|| std::io::Error::other("SIGINT stream closed")),
-                event = self.term.recv() => event.ok_or_else(|| std::io::Error::other("SIGTERM stream closed")),
-                event = self.hup.recv() => event.ok_or_else(|| std::io::Error::other("SIGHUP stream closed")),
+                event = self.int.recv() => SignalEvent::Shutdown(event.ok_or_else(|| std::io::Error::other("SIGINT stream closed"))),
+                event = self.term.recv() => SignalEvent::Shutdown(event.ok_or_else(|| std::io::Error::other("SIGTERM stream closed"))),
+                event = self.hup.recv() => match event {
+                    Some(()) => SignalEvent::Reload,
+                    None => SignalEvent::Shutdown(Err(std::io::Error::other("SIGHUP stream closed"))),
+                },
             }
         }
         #[cfg(windows)]
         {
             tokio::select! {
-                event = self.ctrl_c.recv() => event.ok_or_else(|| std::io::Error::other("CTRL_C stream closed")),
-                event = self.ctrl_break.recv() => event.ok_or_else(|| std::io::Error::other("CTRL_BREAK stream closed")),
+                event = self.ctrl_c.recv() => SignalEvent::Shutdown(event.ok_or_else(|| std::io::Error::other("CTRL_C stream closed"))),
+                event = self.ctrl_break.recv() => SignalEvent::Shutdown(event.ok_or_else(|| std::io::Error::other("CTRL_BREAK stream closed"))),
             }
         }
         #[cfg(not(any(unix, windows)))]
         {
-            tokio::signal::ctrl_c().await
+            SignalEvent::Shutdown(tokio::signal::ctrl_c().await)
         }
     }
+}
+
+enum SignalEvent {
+    #[cfg_attr(not(unix), expect(dead_code, reason = "SIGHUP reload is Unix-only"))]
+    Reload,
+    Shutdown(std::io::Result<()>),
+}
+
+fn log_bind_failure(err: &std::io::Error, addr: SocketAddr) {
+    let hint = match err.kind() {
+        std::io::ErrorKind::AddrInUse => {
+            "Port is already in use; stop the existing process or pass --auto-port / PORT=<free>."
+        }
+        std::io::ErrorKind::PermissionDenied => {
+            "Permission denied binding port; use a port >= 1024 or grant bind privileges."
+        }
+        std::io::ErrorKind::AddrNotAvailable => {
+            "Bind address is not available on this host; check GATEWAY_HOST."
+        }
+        _ => "Check GATEWAY_HOST and PORT configuration.",
+    };
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "event": "gateway.start_failed",
+            "code": "STARTUP_FAILED",
+            "kind": format!("{:?}", err.kind()),
+            "addr": addr.to_string(),
+            "hint": hint,
+        })
+    );
 }

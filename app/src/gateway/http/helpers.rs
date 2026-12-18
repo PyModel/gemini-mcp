@@ -8,10 +8,13 @@ use axum::http::header::{self, HeaderName, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use http_body_util::BodyExt;
-use serde_json::Value;
+use serde_json::{Value, json};
+use url::Url;
 
+use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::security::single_header_str;
+use crate::gateway::state::{SettingsScope, validate_settings_value};
 
 const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 pub(in crate::gateway) const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -232,6 +235,41 @@ fn base_response_builder(status: u16, cache_control: &'static str) -> http::resp
         .header("Content-Security-Policy", CSP_HEADER)
 }
 
+/// Builds standardized HTTP diagnostic and retry headers for any [`GatewayFault`] response
+/// across `OpenAI`, Anthropic, Vertex, media, and base HTTP routes (`Wave 2`).
+#[must_use]
+pub(crate) fn fault_response_headers(
+    fault: &GatewayFault,
+    ban_secs: Option<u64>,
+    turn_meta: Option<(&str, usize, usize)>,
+) -> Vec<(&'static str, String)> {
+    let mut hdrs = Vec::with_capacity(5);
+    if let Some((request_id, failovers, attempts)) = turn_meta {
+        hdrs.push(("X-Request-Id", request_id.to_string()));
+        hdrs.push(("X-Gemini-Failover-Count", failovers.to_string()));
+        hdrs.push(("X-Gemini-Provider-Attempts", attempts.to_string()));
+    }
+    if fault.http_status() == 413 || fault.is_generation_committed() {
+        hdrs.push(("X-Should-Retry", "false".to_string()));
+    }
+    let retry_after = ban_secs
+        .or_else(|| fault.retry_after_secs())
+        .or_else(|| (fault.code == "SERVER_SHUTDOWN").then_some(2));
+    if let Some(secs) = retry_after {
+        hdrs.push(("Retry-After", secs.to_string()));
+    }
+    hdrs
+}
+
+pub(in crate::gateway) fn json_response_owned(
+    status: u16,
+    value: &Value,
+    extra: &[(&'static str, String)],
+) -> Response {
+    let refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    json_response(status, value, &refs)
+}
+
 pub(in crate::gateway) fn json_response(
     status: u16,
     value: &Value,
@@ -266,6 +304,16 @@ pub(super) fn bytes_response(status: u16, content_type: &str, bytes: &'static [u
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
+pub(in crate::gateway) fn sse_security_headers(
+    builder: http::response::Builder,
+) -> http::response::Builder {
+    builder
+        .header("X-Accel-Buffering", "no")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Referrer-Policy", "no-referrer")
+        .header("X-Frame-Options", "DENY")
+}
+
 pub(in crate::gateway) fn empty_response(status: u16, extra: &[(&str, &str)]) -> Response {
     let mut b = base_response_builder(status, "no-store");
     for (k, v) in extra {
@@ -278,4 +326,111 @@ pub(in crate::gateway) fn empty_response(status: u16, extra: &[(&str, &str)]) ->
     }
     b.body(Body::empty())
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+#[must_use]
+pub(crate) fn is_remote_bind_host(host: &str) -> bool {
+    !matches!(host, "127.0.0.1" | "::1")
+}
+
+#[must_use]
+pub(crate) fn is_remote_origin(origin: &str) -> bool {
+    Url::parse(origin)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .is_some_and(|h| !matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]"))
+}
+
+pub(crate) fn parse_public_origin(raw: &str) -> Result<String, GatewayFault> {
+    let u = Url::parse(raw).map_err(|_| GatewayFault::bad_request("INVALID_PUBLIC_ORIGIN"))?;
+    if !matches!(u.scheme(), "http" | "https")
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.path() != "/"
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
+        return Err(GatewayFault::bad_request("INVALID_PUBLIC_ORIGIN"));
+    }
+    let host = u.host_str().unwrap_or("");
+    if u.scheme() == "http" && !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+        return Err(GatewayFault::bad_request("TLS_REQUIRED"));
+    }
+    Ok(u.origin().ascii_serialization())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidatedListenerConfig {
+    pub host: String,
+    pub port: u16,
+    pub allow_remote: bool,
+    pub external: bool,
+    pub public_origin: Option<String>,
+    pub remote_origin: bool,
+}
+
+#[must_use]
+pub(crate) fn validate_listener_config(
+    env: &EnvSnapshot,
+    base_host: &str,
+    base_port: u16,
+    admin_required: bool,
+) -> (ValidatedListenerConfig, Vec<(&'static str, GatewayFault)>) {
+    let mut issues = Vec::new();
+    let host = env
+        .get("GATEWAY_HOST")
+        .unwrap_or_else(|| base_host.to_string());
+    let port = match env.get("PORT") {
+        Some(p_raw) => {
+            if let Ok(parsed) = p_raw.parse::<u16>() {
+                parsed
+            } else {
+                issues.push(("port", GatewayFault::bad_request("INVALID_SETTINGS")));
+                base_port
+            }
+        }
+        None => base_port,
+    };
+    if let Err(err) =
+        validate_settings_value(&json!({ "host": host, "port": port }), SettingsScope::Full)
+    {
+        issues.push(("listener", err));
+    }
+
+    let external = is_remote_bind_host(&host);
+    let allow_remote = env.get("GATEWAY_ALLOW_REMOTE").as_deref() == Some("1");
+    let public_origin = match env.get("GATEWAY_PUBLIC_ORIGIN").filter(|s| !s.is_empty()) {
+        Some(raw) => match parse_public_origin(&raw) {
+            Ok(origin) => Some(origin),
+            Err(err) => {
+                issues.push(("public_origin", err));
+                None
+            }
+        },
+        None => None,
+    };
+    if external && (!allow_remote || public_origin.is_none()) {
+        issues.push((
+            "remote_bind",
+            GatewayFault::bad_request("EXPLICIT_REMOTE_CONFIGURATION_REQUIRED"),
+        ));
+    }
+    let remote_origin = public_origin.as_deref().is_some_and(is_remote_origin);
+    if !admin_required && (external || remote_origin) {
+        issues.push((
+            "remote_admin_password",
+            GatewayFault::new("ADMIN_PASSWORD_REQUIRED_FOR_REMOTE", 503),
+        ));
+    }
+    (
+        ValidatedListenerConfig {
+            host,
+            port,
+            allow_remote,
+            external,
+            public_origin,
+            remote_origin,
+        },
+        issues,
+    )
 }

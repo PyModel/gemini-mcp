@@ -48,6 +48,14 @@ pub fn build_tool_instruction(
     let choice_line = match tool_choice {
         ToolChoice::Required => "You MUST request at least one declared tool.".to_string(),
         ToolChoice::Function(forced) => format!("You MUST request only {forced}."),
+        ToolChoice::Allowed { names, required } => {
+            let joined = names.join(", ");
+            if *required {
+                format!("You MUST request at least one tool from only: {joined}.")
+            } else {
+                format!("If requesting a tool, choose only from: {joined}.")
+            }
+        }
         ToolChoice::Auto => "Request tools only when needed.".to_string(),
         ToolChoice::None => return String::new(),
     };
@@ -703,33 +711,9 @@ pub fn extract_tool_calls(
     }
 
     // Enforce tool_choice and parallel_tool_calls constraints (A-005).
-    match tool_choice {
-        ToolChoice::None => {
-            if !calls.is_empty() {
-                return Err(GatewayFault::new("TOOL_CHOICE_VIOLATION", 502)
-                    .with_tool_protocol_reason("tool_choice_violation"));
-            }
-        }
-        ToolChoice::Required => {
-            if calls.is_empty() {
-                return Err(GatewayFault::new("TOOL_CHOICE_VIOLATION", 502)
-                    .with_tool_protocol_reason("tool_choice_violation"));
-            }
-        }
-        ToolChoice::Function(expected) => {
-            if calls.is_empty()
-                || calls.iter().any(|c| {
-                    c.get("function")
-                        .and_then(|f| f.get("name"))
-                        .and_then(Value::as_str)
-                        != Some(expected.as_str())
-                })
-            {
-                return Err(GatewayFault::new("TOOL_CHOICE_VIOLATION", 502)
-                    .with_tool_protocol_reason("tool_choice_violation"));
-            }
-        }
-        ToolChoice::Auto => {}
+    if crate::openai::contract_compat::tool_choice_violated(tool_choice, &calls, true) {
+        return Err(GatewayFault::new("TOOL_CHOICE_VIOLATION", 502)
+            .with_tool_protocol_reason("tool_choice_violation"));
     }
     if !parallel_tool_calls && calls.len() > 1 {
         return Err(GatewayFault::new("TOOL_CHOICE_VIOLATION", 502)

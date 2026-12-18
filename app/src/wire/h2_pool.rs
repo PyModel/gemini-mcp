@@ -19,6 +19,7 @@ use tokio_rustls::TlsConnector;
 use url::Url;
 
 use crate::gateway::error::GatewayFault;
+use crate::wire::h2_dial::{connect_deadline_now, timeout_connect_step};
 use crate::wire::proxy::ProxyConfig;
 use crate::wire::transport::{
     H2Keepalive, H2Stream, build_h2_tls_config, establish_connect_tunnel, map_h2_error, remaining,
@@ -357,11 +358,9 @@ pub(super) async fn dial_pooled_h2(
     deadline: Instant,
     keepalive: H2Keepalive,
 ) -> Result<PooledH2Handle, GatewayFault> {
+    let cd = connect_deadline_now();
     if scheme == "http" {
-        let tcp = tokio::time::timeout(remaining(deadline)?, TcpStream::connect((bare_host, port)))
-            .await
-            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
-            .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+        let tcp = timeout_connect_step(deadline, cd, TcpStream::connect((bare_host, port))).await?;
         let _ = tcp.set_nodelay(true);
         return handshake_pooled_h2(key, tcp, deadline, keepalive).await;
     }
@@ -373,24 +372,17 @@ pub(super) async fn dial_pooled_h2(
 
     if let Some(proxy_cfg) = proxy {
         let upgraded = establish_connect_tunnel(proxy_cfg, bare_host, port, deadline).await?;
-        let tls = tokio::time::timeout(
-            remaining(deadline)?,
+        let tls = timeout_connect_step(
+            deadline,
+            cd,
             connector.connect(server_name, TokioIo::new(upgraded)),
         )
-        .await
-        .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
-        .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+        .await?;
         handshake_pooled_h2(key, tls, deadline, keepalive).await
     } else {
-        let tcp = tokio::time::timeout(remaining(deadline)?, TcpStream::connect((bare_host, port)))
-            .await
-            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
-            .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+        let tcp = timeout_connect_step(deadline, cd, TcpStream::connect((bare_host, port))).await?;
         let _ = tcp.set_nodelay(true);
-        let tls = tokio::time::timeout(remaining(deadline)?, connector.connect(server_name, tcp))
-            .await
-            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
-            .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+        let tls = timeout_connect_step(deadline, cd, connector.connect(server_name, tcp)).await?;
         handshake_pooled_h2(key, tls, deadline, keepalive).await
     }
 }
@@ -413,10 +405,7 @@ where
         .initial_connection_window_size(H2_INITIAL_CONN_WINDOW)
         .max_frame_size(H2_MAX_FRAME_SIZE);
     let (send_req, mut conn) =
-        tokio::time::timeout(remaining(deadline)?, builder.handshake(stream))
-            .await
-            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
-            .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+        timeout_connect_step(deadline, connect_deadline_now(), builder.handshake(stream)).await?;
 
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let opened_at = Instant::now();

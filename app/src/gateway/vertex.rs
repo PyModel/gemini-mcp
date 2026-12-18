@@ -9,9 +9,7 @@ use std::time::Instant;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
-use bytes::Bytes;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
 use crate::gateway::api_auth::UsageCredit;
 use crate::gateway::error::GatewayFault;
@@ -27,20 +25,25 @@ use crate::gateway::streaming_engine::{
     StreamEngineContext, StreamProtocol, spawn_streaming_engine,
 };
 use crate::gateway::streaming_format::{
-    ChannelByteStream, SseSender, resolve_sse_keepalive_interval, resolve_sse_send_timeout,
+    SseSender, resolve_sse_keepalive_interval, resolve_sse_send_timeout,
 };
 use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample, now_iso};
 use crate::gateway::vertex_codec::{
     CompiledVertexRequest, VertexAction, build_vertex_generate_json, extract_vertex_api_key,
-    parse_vertex_route, translate_vertex_request, vertex_models_list_json,
+    parse_vertex_route, translate_vertex_request, vertex_error_response_with_meta,
+    vertex_model_json, vertex_models_list_json,
 };
 pub use crate::gateway::vertex_codec::{vertex_error_json, vertex_error_response};
+use crate::openai::models::listed_model;
+use crate::wire::proxy::percent_decode;
 
 impl GatewayApp {
     /// Returns `true` when `path` belongs to the Gemini / Vertex AI REST protocol (`G-08`).
     #[must_use]
     pub(crate) fn is_vertex_path(path: &str) -> bool {
-        path == "/v1beta/models" || parse_vertex_route(path).is_some()
+        path == "/v1beta/models"
+            || parse_vertex_model_lookup(path).is_some()
+            || parse_vertex_route(path).is_some()
     }
 
     /// Handles Gemini / Vertex AI endpoints with native Google JSON error formatting (`G-08`).
@@ -79,7 +82,15 @@ impl GatewayApp {
         if self.shield.check_ban_secs(peer_ip).is_some() {
             return Err(GatewayFault::new("IP_TEMPORARILY_BANNED", 429));
         }
-        let raw_key = extract_vertex_api_key(headers, query)?;
+        let raw_key = match extract_vertex_api_key(headers, query) {
+            Ok(k) => k,
+            Err(fault) => {
+                if headers.contains_key("authorization") {
+                    self.shield.record_auth_failure(peer_ip, path, &fault.code);
+                }
+                return Err(fault);
+            }
+        };
         let grant = self.authenticate_raw_credential(&raw_key, peer_ip, path)?;
         let credit = grant.usage_credit();
 
@@ -87,11 +98,26 @@ impl GatewayApp {
             if method != Method::GET {
                 return Err(GatewayFault::new("METHOD_NOT_ALLOWED", 405));
             }
+            let aliases = self.visible_aliases(&grant)?;
             return Ok(json_response(
                 200,
-                &vertex_models_list_json(&grant.visible_models()),
+                &vertex_models_list_json(&grant.visible_models(), &aliases),
                 &[],
             ));
+        }
+        if let Some(raw_id) = parse_vertex_model_lookup(path) {
+            if method != Method::GET {
+                return Err(GatewayFault::new("METHOD_NOT_ALLOWED", 405));
+            }
+            let id = percent_decode(raw_id);
+            if let Some(spec) = listed_model(&id).filter(|s| grant.allows_model(s.id)) {
+                return Ok(json_response(200, &vertex_model_json(spec.id, spec), &[]));
+            }
+            let aliases = self.visible_aliases(&grant)?;
+            if let Some((alias, spec)) = aliases.iter().find(|(a, _)| a.eq_ignore_ascii_case(&id)) {
+                return Ok(json_response(200, &vertex_model_json(alias, spec), &[]));
+            }
+            return Err(GatewayFault::new("MODEL_NOT_FOUND", 404).with_param("model"));
         }
 
         let parsed_route =
@@ -127,7 +153,7 @@ impl GatewayApp {
         }
         let pool = grant.pool(&self.pool);
 
-        let slot = self.acquire_concurrency_slot().await?;
+        let slot = self.acquire_concurrency_slot(grant.owner()).await?;
         let started = Instant::now();
 
         let alt_sse = query.is_some_and(|q| {
@@ -145,6 +171,8 @@ impl GatewayApp {
             compiled.normalized.model.id,
             None,
         );
+        let mut abort_guard =
+            self.unary_abort_guard(path, compiled.normalized.model.id, started, credit.key_id());
         match execute_chat_turn(
             &self.store,
             &self.accounts,
@@ -159,7 +187,13 @@ impl GatewayApp {
         .await
         {
             Ok(out) => {
+                abort_guard.recorded = true;
                 drop(slot);
+                let tokens = compiled.tokens(&out.turn);
+                let est_cost = self.store.lock().ok().and_then(|s| {
+                    s.runtime_token_prices
+                        .estimate_one(compiled.normalized.model.id, tokens)
+                });
                 let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 if let Ok(mut telem) = self.telemetry.lock() {
                     for (from_id, to_id, reason) in &out.failover_events {
@@ -175,12 +209,17 @@ impl GatewayApp {
                             status: 200,
                             duration_ms: ms,
                             error_code: None,
+                            stream: Some(false),
+                            input_tokens: Some(tokens.input),
+                            output_tokens: Some(tokens.output),
+                            estimated_cost_usd: est_cost,
+                            key_id: credit.key_id().map(Box::from),
+                            ..Default::default()
                         },
                         out.turn.output_bytes(),
                         u64::try_from(out.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
                     );
                 }
-                let tokens = compiled.tokens(&out.turn);
                 credit.record(&self.store, compiled.normalized.model.id, tokens);
                 let single = build_vertex_generate_json(
                     &compiled.response_model,
@@ -193,13 +232,20 @@ impl GatewayApp {
                 } else {
                     single
                 };
-                let mut hdrs = vec![("X-Request-Id", out.request_id.as_str())];
+                let fc = out.failovers.to_string();
+                let att = out.attempts.to_string();
+                let mut hdrs = vec![
+                    ("X-Request-Id", out.request_id.as_str()),
+                    ("X-Gemini-Failover-Count", fc.as_str()),
+                    ("X-Gemini-Provider-Attempts", att.as_str()),
+                ];
                 if out.turn.incomplete {
                     hdrs.push(("X-Gemini-Incomplete", "true"));
                 }
                 Ok(json_response(200, &payload, &hdrs))
             }
             Err(e) => {
+                abort_guard.recorded = true;
                 drop(slot);
                 self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                 let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -209,7 +255,7 @@ impl GatewayApp {
                     }
                     telem.record_request_with_metrics(
                         RequestSample {
-                            id: e.request_id,
+                            id: e.request_id.clone(),
                             at: now_iso(),
                             path: path.into(),
                             model: compiled.normalized.model.id.into(),
@@ -217,12 +263,18 @@ impl GatewayApp {
                             status: e.fault.http_status(),
                             duration_ms: ms,
                             error_code: Some(e.fault.code.clone()),
+                            key_id: credit.key_id().map(Box::from),
+                            ..Default::default()
                         },
                         0,
                         u64::try_from(e.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
                     );
                 }
-                Err(e.fault)
+                Ok(vertex_error_response_with_meta(
+                    &e.fault,
+                    None,
+                    Some((e.request_id.as_str(), e.failovers, e.attempts)),
+                ))
             }
         }
     }
@@ -251,7 +303,7 @@ impl GatewayApp {
                 if let Ok(mut telem) = self.telemetry.lock() {
                     telem.record_request_with_metrics(
                         RequestSample {
-                            id: e.request_id,
+                            id: e.request_id.clone(),
                             at: now_iso(),
                             path: telemetry_path,
                             model: compiled.normalized.model.id.into(),
@@ -259,12 +311,18 @@ impl GatewayApp {
                             status: e.fault.http_status(),
                             duration_ms: ms,
                             error_code: Some(e.fault.code.clone()),
+                            key_id: credit.key_id().map(Box::from),
+                            ..Default::default()
                         },
                         0,
                         u64::try_from(e.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
                     );
                 }
-                return Err(e.fault);
+                return Ok(vertex_error_response_with_meta(
+                    &e.fault,
+                    None,
+                    Some((e.request_id.as_str(), e.failovers, e.attempts)),
+                ));
             }
         };
         let eff_progress = prep.progress_budget.unwrap_or(prep.timeout);
@@ -290,6 +348,7 @@ impl GatewayApp {
             wire_bytes: prep.wire_bytes.clone(),
             base_user_text: &prep.base_user_text,
             media_items: &prep.media_items,
+            model_id: compiled.normalized.model.id,
             mode_category: compiled.normalized.model.mode_category,
             thinking_level: compiled.normalized.thinking_level,
             temporary_chat: true,
@@ -310,7 +369,7 @@ impl GatewayApp {
                     }
                     telem.record_request_with_metrics(
                         RequestSample {
-                            id: prep.request_id,
+                            id: prep.request_id.clone(),
                             at: now_iso(),
                             path: telemetry_path,
                             model: compiled.normalized.model.id.into(),
@@ -318,12 +377,22 @@ impl GatewayApp {
                             status: fail.fault.http_status(),
                             duration_ms: ms,
                             error_code: Some(fail.fault.code.clone()),
+                            key_id: credit.key_id().map(Box::from),
+                            ..Default::default()
                         },
                         0,
                         u64::try_from(fail.attempts.saturating_sub(1)).unwrap_or(u64::MAX),
                     );
                 }
-                return Err(fail.fault);
+                return Ok(vertex_error_response_with_meta(
+                    &fail.fault,
+                    None,
+                    Some((
+                        prep.request_id.as_str(),
+                        fail.failover_events.len(),
+                        fail.attempts,
+                    )),
+                ));
             }
         };
 
@@ -335,7 +404,7 @@ impl GatewayApp {
             }
         }
 
-        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+        let (sse, stream) = SseSender::channel(32, sse_send_timeout);
         let response = Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", "text/event-stream; charset=utf-8")
@@ -351,7 +420,7 @@ impl GatewayApp {
                 opened.failover_events.len().to_string(),
             )
             .header("X-Gemini-Provider-Attempts", opened.attempts.to_string())
-            .body(Body::from_stream(ChannelByteStream(rx)))
+            .body(Body::from_stream(stream))
             .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
 
         spawn_streaming_engine(
@@ -375,7 +444,7 @@ impl GatewayApp {
                 credit,
                 post_text_idle,
                 keepalive_interval: resolve_sse_keepalive_interval(&self.env),
-                sse: SseSender::new(tx, sse_send_timeout),
+                sse,
                 active_guard,
                 normalized: compiled.normalized,
                 declared_schemas: prep.declared_schemas,
@@ -402,4 +471,9 @@ impl GatewayApp {
 
         Ok(response)
     }
+}
+
+fn parse_vertex_model_lookup(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/v1beta/models/")?;
+    (!rest.is_empty() && !rest.contains('/') && !rest.contains(':')).then_some(rest)
 }

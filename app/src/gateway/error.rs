@@ -1,10 +1,25 @@
 //! Structured gateway errors and OpenAI-compatible JSON error payload formatting.
 
 use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
+/// Ownership category of a [`GatewayFault`], preventing client or abandoned faults from failing
+/// over across upstream accounts or cooling healthy credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultKind {
+    Client,
+    Provider,
+    Gateway,
+    Abandoned,
+}
+
 #[derive(Debug, Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent diagnostic flags lazily boxed inside FaultExtra"
+)]
 pub struct FaultExtra {
     pub param: Option<String>,
     pub public_message: Option<String>,
@@ -20,14 +35,17 @@ pub struct FaultExtra {
     pub previous_request_id: Option<String>,
     pub quota_reason: Option<String>,
     pub tool_protocol_reason: Option<String>,
+    pub retry_after_secs: Option<u64>,
+    pub upstream_response: bool,
 }
 
 /// Compact structured gateway fault carrying an uppercase machine code, HTTP status,
-/// and lazily boxed diagnostic metadata (keeps `Result<_, GatewayFault>` small).
+/// ownership [`FaultKind`], and lazily boxed diagnostic metadata (keeps `Result<_, GatewayFault>` small).
 #[derive(Debug, Clone)]
 pub struct GatewayFault {
     pub code: String,
     pub status: u16,
+    pub kind: FaultKind,
     pub extra: Option<Box<FaultExtra>>,
 }
 
@@ -40,11 +58,25 @@ impl<T> From<std::sync::PoisonError<T>> for GatewayFault {
 impl GatewayFault {
     #[must_use]
     pub fn new(code: impl Into<String>, status: u16) -> Self {
+        let code = code.into();
+        let kind = infer_fault_kind(&code, status);
         Self {
-            code: code.into(),
+            code,
             status,
+            kind,
             extra: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_kind(mut self, kind: FaultKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> FaultKind {
+        self.kind
     }
 
     #[must_use]
@@ -145,6 +177,52 @@ impl GatewayFault {
             .and_then(|e| e.tool_protocol_reason.as_deref())
     }
 
+    #[must_use]
+    pub fn with_retry_after_secs(mut self, secs: u64) -> Self {
+        self.extra_mut().retry_after_secs = Some(secs);
+        self
+    }
+
+    #[must_use]
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        self.extra.as_deref().and_then(|e| e.retry_after_secs)
+    }
+
+    #[must_use]
+    pub fn with_upstream_response(mut self) -> Self {
+        self.extra_mut().upstream_response = true;
+        self
+    }
+
+    #[must_use]
+    pub fn is_upstream_response(&self) -> bool {
+        self.extra.as_deref().is_some_and(|e| e.upstream_response)
+    }
+
+    /// Returns the curated human-readable error message shared across `OpenAI`, Anthropic, Vertex,
+    /// and CLI error envelopes.
+    #[must_use]
+    pub fn public_message_text(&self) -> String {
+        let code = if is_valid_code(&self.code) {
+            self.code.as_str()
+        } else {
+            "INTERNAL_ERROR"
+        };
+        let extra = self.extra.as_deref();
+        let prev_code = extra
+            .and_then(|e| e.previous_error_code.as_deref())
+            .filter(|c| is_valid_code(c));
+        let tool_reason = valid_tool_reason(code, prev_code, extra);
+        let terminal = code == "GENERATION_FAILED" && extra.is_some_and(|e| e.terminal_no_output);
+        let param = extra
+            .and_then(|e| e.param.as_deref())
+            .filter(|p| is_valid_param(p));
+        let public_msg = extra
+            .and_then(|e| e.public_message.as_deref())
+            .filter(|m| !m.is_empty());
+        format_public_message(code, terminal, tool_reason, param, public_msg)
+    }
+
     /// Formats a deduplicated MCP error message (`[CODE] message` only when `message` does not
     /// already contain `code`, preventing `[NATIVE_TURN_TIMEOUT] NATIVE_TURN_TIMEOUT`).
     #[must_use]
@@ -192,37 +270,7 @@ impl GatewayFault {
         let prev_req = extra
             .and_then(|e| e.previous_request_id.as_deref())
             .filter(|id| is_valid_request_id(id));
-        let is_tool_fault_code = |c: &str| {
-            matches!(
-                c,
-                "MALFORMED_TOOL_CALL"
-                    | "UNDECLARED_TOOL_CALL"
-                    | "TOOL_ARGUMENT_SCHEMA_MISMATCH"
-                    | "TOOL_CHOICE_VIOLATION"
-            )
-        };
-        let tool_reason = if is_tool_fault_code(code) || prev_code.is_some_and(is_tool_fault_code) {
-            extra
-                .and_then(|e| e.tool_protocol_reason.as_deref())
-                .filter(|r| {
-                    matches!(
-                        *r,
-                        "opening_fence"
-                            | "closing_fence"
-                            | "hallucinated_caller_result"
-                            | "invalid_json"
-                            | "non_object_payload"
-                            | "missing_name"
-                            | "non_object_arguments"
-                            | "undeclared_tool"
-                            | "schema_mismatch"
-                            | "tool_choice_violation"
-                            | "parallel_disabled"
-                    )
-                })
-        } else {
-            None
-        };
+        let tool_reason = valid_tool_reason(code, prev_code, extra);
         let terminal = code == "GENERATION_FAILED" && extra.is_some_and(|e| e.terminal_no_output);
         let param = extra
             .and_then(|e| e.param.as_deref())
@@ -231,63 +279,7 @@ impl GatewayFault {
             .and_then(|e| e.public_message.as_deref())
             .filter(|m| !m.is_empty());
 
-        let message = if terminal {
-            "Generation ended without output. Gateway recovery is exhausted; this turn has failed."
-                .to_string()
-        } else if code == "MALFORMED_TOOL_CALL" && tool_reason == Some("hallucinated_caller_result")
-        {
-            format!(
-                "{code}: upstream emitted a synthetic caller tool result marker. No tool call was released."
-            )
-        } else if code == "MALFORMED_TOOL_CALL"
-            && let Some(r) = tool_reason
-        {
-            format!("{code}: invalid {r} layout. No tool call was released.")
-        } else if code == "UNSUPPORTED_PARAMETER"
-            && let Some(p) = param
-        {
-            format!("UNSUPPORTED_PARAMETER: {p}")
-        } else if code == "UNSUPPORTED_MODEL" {
-            match public_msg {
-                Some(m) => format!("{code}: {m}"),
-                None => "UNSUPPORTED_MODEL: supported models are gemini-neon, gemini-carbon, gemini-hydrogen, gemini-flash-lite (alias: gemini-argon -> gemini-neon)".to_string(),
-            }
-        } else if code == "NATIVE_TERMS_REQUIRED" {
-            let base = "NATIVE_TERMS_REQUIRED: Gemini Terms of Service must be accepted for this account before serving requests. Click \"Accept terms\" on the account card in the Admin UI or accept in the official Gemini App (https://gemini.google.com/).";
-            match public_msg {
-                Some(m) if !m.contains("Accept terms") => format!("{base} Upstream: {m}"),
-                _ => base.to_string(),
-            }
-        } else if code == "NATIVE_UPSTREAM_UNAVAILABLE" {
-            "NATIVE_UPSTREAM_UNAVAILABLE: upstream Google service temporarily unavailable (HTTP 503 / gRPC UNAVAILABLE)".to_string()
-        } else if code == "SERVER_SHUTDOWN" {
-            "SERVER_SHUTDOWN: gateway is restarting; retry the request".to_string()
-        } else if code == "IMAGE_COUNT_EXCEEDED" {
-            "IMAGE_COUNT_EXCEEDED: Request exceeds the context window image/media attachment limit (context_length_exceeded). Reduce attached files or compact conversation history, or raise maxRequestImages in gateway settings.".to_string()
-        } else if code == "IMAGES_TOO_LARGE" {
-            "IMAGES_TOO_LARGE: Request exceeds the context window image/media payload limit (context_length_exceeded). Reduce attached files or compact conversation history.".to_string()
-        } else if code == "PROMPT_TOO_LARGE" {
-            "PROMPT_TOO_LARGE: Request exceeds the context window limit (context_length_exceeded). Compact conversation history or reduce prompt size.".to_string()
-        } else if code == "PROMPT_SIZE_LIMIT" {
-            "PROMPT_SIZE_LIMIT: Request exceeds the context window prompt size limit (context_length_exceeded). Compact conversation history or raise maxPromptBytes in gateway settings.".to_string()
-        } else if code == "REQUEST_TOO_LARGE" {
-            "REQUEST_TOO_LARGE: Request exceeds the context window payload limit (context_length_exceeded). Compact conversation history or reduce request size.".to_string()
-        } else if code == "NATIVE_YOUTUBE_DISABLED" {
-            "NATIVE_YOUTUBE_DISABLED: Native YouTube analysis is disabled in gateway settings. Enable nativeYoutubeEnabled in Admin Settings, set GATEWAY_NATIVE_YOUTUBE=1, or run gemini-gateway native-youtube on.".to_string()
-        } else if code == "NATIVE_YOUTUBE_URL_REQUIRED" {
-            "NATIVE_YOUTUBE_URL_REQUIRED: native_youtube requests must include a public YouTube video URL (youtube.com/watch?v=..., youtu.be/..., youtube.com/shorts/..., or youtube.com/live/...).".to_string()
-        } else if let Some(m) = public_msg {
-            if m == code
-                || m.starts_with(&format!("{code}:"))
-                || m.starts_with(&format!("[{code}]"))
-            {
-                m.to_string()
-            } else {
-                format!("{code}: {m}")
-            }
-        } else {
-            code.to_string()
-        };
+        let message = format_public_message(code, terminal, tool_reason, param, public_msg);
 
         let err_type = if terminal {
             "server_error"
@@ -365,6 +357,190 @@ impl fmt::Display for GatewayFault {
 }
 
 impl std::error::Error for GatewayFault {}
+
+fn infer_fault_kind(code: &str, status: u16) -> FaultKind {
+    match code {
+        "NATIVE_TERMS_REQUIRED"
+        | "NATIVE_PERMISSION_OR_AUTH"
+        | "NATIVE_QUOTA_EXHAUSTED"
+        | "NATIVE_QUOTA_INSUFFICIENT"
+        | "OAUTH_TOKEN_REVOKED"
+        | "INTERNAL_AUTH_RETRY" => FaultKind::Provider,
+        "MAX_CONCURRENT_REQUESTS" | "GATEWAY_BUSY" => FaultKind::Gateway,
+        _ => match status {
+            400..=498 => FaultKind::Client,
+            499 => FaultKind::Abandoned,
+            500 => FaultKind::Gateway,
+            _ => FaultKind::Provider,
+        },
+    }
+}
+
+fn valid_tool_reason<'a>(
+    code: &str,
+    prev_code: Option<&str>,
+    extra: Option<&'a FaultExtra>,
+) -> Option<&'a str> {
+    let is_tool = |c: &str| {
+        matches!(
+            c,
+            "MALFORMED_TOOL_CALL"
+                | "UNDECLARED_TOOL_CALL"
+                | "TOOL_ARGUMENT_SCHEMA_MISMATCH"
+                | "TOOL_CHOICE_VIOLATION"
+        )
+    };
+    if !(is_tool(code) || prev_code.is_some_and(is_tool)) {
+        return None;
+    }
+    extra
+        .and_then(|e| e.tool_protocol_reason.as_deref())
+        .filter(|r| {
+            matches!(
+                *r,
+                "opening_fence"
+                    | "closing_fence"
+                    | "hallucinated_caller_result"
+                    | "invalid_json"
+                    | "non_object_payload"
+                    | "missing_name"
+                    | "non_object_arguments"
+                    | "undeclared_tool"
+                    | "schema_mismatch"
+                    | "tool_choice_violation"
+                    | "parallel_disabled"
+            )
+        })
+}
+
+fn format_public_message(
+    code: &str,
+    terminal: bool,
+    tool_reason: Option<&str>,
+    param: Option<&str>,
+    public_msg: Option<&str>,
+) -> String {
+    if terminal {
+        "Generation ended without output. Gateway recovery is exhausted; this turn has failed."
+            .to_string()
+    } else if code == "MALFORMED_TOOL_CALL" && tool_reason == Some("hallucinated_caller_result") {
+        format!(
+            "{code}: upstream emitted a synthetic caller tool result marker. No tool call was released."
+        )
+    } else if code == "MALFORMED_TOOL_CALL"
+        && let Some(r) = tool_reason
+    {
+        format!("{code}: invalid {r} layout. No tool call was released.")
+    } else if code == "UNSUPPORTED_PARAMETER"
+        && let Some(p) = param
+    {
+        format!("UNSUPPORTED_PARAMETER: {p}")
+    } else if code == "UNSUPPORTED_MODEL" {
+        match public_msg {
+            Some(m) => format!("{code}: {m}"),
+            None => "UNSUPPORTED_MODEL: supported models are gemini-neon, gemini-carbon, gemini-hydrogen, gemini-flash-lite (alias: gemini-argon -> gemini-neon)".to_string(),
+        }
+    } else if code == "NATIVE_TERMS_REQUIRED" {
+        let base = "NATIVE_TERMS_REQUIRED: Gemini Terms of Service must be accepted for this account before serving requests. Click \"Accept terms\" on the account card in the Admin UI or accept in the official Gemini App (https://gemini.google.com/).";
+        match public_msg {
+            Some(m) if !m.contains("Accept terms") => format!("{base} Upstream: {m}"),
+            _ => base.to_string(),
+        }
+    } else if code == "NATIVE_UPSTREAM_UNAVAILABLE" {
+        "NATIVE_UPSTREAM_UNAVAILABLE: upstream Google service temporarily unavailable (HTTP 503 / gRPC UNAVAILABLE)".to_string()
+    } else if code == "SERVER_SHUTDOWN" {
+        "SERVER_SHUTDOWN: gateway is restarting; retry the request".to_string()
+    } else if code == "IMAGE_COUNT_EXCEEDED" {
+        "IMAGE_COUNT_EXCEEDED: Request exceeds the context window image/media attachment limit (context_length_exceeded). Reduce attached files or compact conversation history, or raise maxRequestImages in gateway settings.".to_string()
+    } else if code == "IMAGES_TOO_LARGE" {
+        "IMAGES_TOO_LARGE: Request exceeds the context window image/media payload limit (context_length_exceeded). Reduce attached files or compact conversation history.".to_string()
+    } else if code == "PROMPT_TOO_LARGE" {
+        "PROMPT_TOO_LARGE: Request exceeds the context window limit (context_length_exceeded). Compact conversation history or reduce prompt size.".to_string()
+    } else if code == "PROMPT_SIZE_LIMIT" {
+        "PROMPT_SIZE_LIMIT: Request exceeds the context window prompt size limit (context_length_exceeded). Compact conversation history or raise maxPromptBytes in gateway settings.".to_string()
+    } else if code == "REQUEST_TOO_LARGE" {
+        "REQUEST_TOO_LARGE: Request exceeds the context window payload limit (context_length_exceeded). Compact conversation history or reduce request size.".to_string()
+    } else if code == "NATIVE_YOUTUBE_DISABLED" {
+        "NATIVE_YOUTUBE_DISABLED: Native YouTube analysis is disabled in gateway settings. Enable nativeYoutubeEnabled in Admin Settings, set GATEWAY_NATIVE_YOUTUBE=1, or run gemini-gateway native-youtube on.".to_string()
+    } else if code == "NATIVE_YOUTUBE_URL_REQUIRED" {
+        "NATIVE_YOUTUBE_URL_REQUIRED: native_youtube requests must include a public YouTube video URL (youtube.com/watch?v=..., youtu.be/..., youtube.com/shorts/..., or youtube.com/live/...).".to_string()
+    } else if let Some(m) = public_msg {
+        if m == code || m.starts_with(&format!("{code}:")) || m.starts_with(&format!("[{code}]")) {
+            m.to_string()
+        } else {
+            format!("{code}: {m}")
+        }
+    } else {
+        code.to_string()
+    }
+}
+
+/// Parses an HTTP `Retry-After` header value (delta-seconds or RFC-9110 IMF-fixdate) into seconds
+/// clamped to `1..=300`.
+#[must_use]
+pub fn parse_retry_after_secs(header_val: &str) -> Option<u64> {
+    let trimmed = header_val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = trimmed.parse::<u64>().ok()?;
+        return Some(secs.clamp(1, 300));
+    }
+    let target_secs = parse_imf_fixdate_secs(trimmed)?;
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    Some(target_secs.saturating_sub(now_secs).clamp(1, 300))
+}
+
+fn parse_imf_fixdate_secs(raw: &str) -> Option<u64> {
+    // Format: "Sun, 06 Nov 1994 08:49:37 GMT"
+    let (_, rest) = raw.split_once(',')?;
+    let mut parts = rest.split_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month: u32 = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let hms = parts.next()?;
+    if parts.next()? != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    if !(1970..=9999).contains(&year) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut t = hms.split(':');
+    let hour: u64 = t.next()?.parse().ok()?;
+    let min: u64 = t.next()?.parse().ok()?;
+    let sec: u64 = t.next()?.parse().ok()?;
+    if t.next().is_some() || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = u64::try_from(y.rem_euclid(400)).ok()?;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + i64::try_from(doe).ok()? - 719_468;
+    let days_u = u64::try_from(days).ok()?;
+    Some(days_u * 86_400 + hour * 3_600 + min * 60 + sec)
+}
 
 fn is_valid_code(s: &str) -> bool {
     (1..=80).contains(&s.len())

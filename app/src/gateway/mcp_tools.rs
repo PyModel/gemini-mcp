@@ -3,6 +3,7 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::gateway::api_auth::ApiGrant;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::image_gen::image_native_model;
 use crate::gateway::mcp::{McpToolOutcome, YoutubeToolMode};
@@ -287,7 +288,122 @@ pub fn build_mcp_tool_definitions(youtube_mode: YoutubeToolMode) -> Value {
     }));
 
     tools.extend(crate::gateway::mcp_tasks::async_task_tool_definitions());
+    for tool in &mut tools {
+        annotate_mcp_tool(tool);
+    }
 
+    Value::Array(tools)
+}
+
+fn annotate_mcp_tool(tool: &mut Value) {
+    let Some(obj) = tool.as_object_mut() else {
+        return;
+    };
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let (title, ro, destr, idem, open_world) = match name.as_str() {
+        "ask_gemini" => ("Ask Gemini", true, false, false, false),
+        "gemini_search" => ("Gemini Web Search", true, false, false, true),
+        "gemini_youtube" => ("Analyze YouTube Video", true, false, false, true),
+        "gemini_generate_image" => ("Generate Image", false, false, false, false),
+        "gemini_generate_music" => ("Generate Music", false, false, false, false),
+        "gemini_generate_video" => ("Generate Video", false, false, false, false),
+        "gemini_quota" => ("Check Gateway Quota", true, false, true, false),
+        "gemini_task_start" => ("Start Async Task", false, false, false, false),
+        "gemini_task_status" => ("Check Async Task Status", true, false, true, false),
+        "gemini_task_cancel" => ("Cancel Async Task", false, false, true, false),
+        _ => return,
+    };
+    obj.insert("title".into(), Value::String(title.into()));
+    obj.insert(
+        "annotations".into(),
+        json!({
+            "readOnlyHint": ro,
+            "destructiveHint": destr,
+            "idempotentHint": idem,
+            "openWorldHint": open_world,
+        }),
+    );
+    let output_schema = match name.as_str() {
+        "gemini_quota" => Some(json!({
+            "type": "object",
+            "required": ["version", "ready", "eligibleAccounts", "totalAccounts", "verifiedAccounts", "tiers", "snapshotCount"],
+            "properties": {
+                "version": { "type": "string" },
+                "ready": { "type": "boolean" },
+                "eligibleAccounts": { "type": "integer" },
+                "totalAccounts": { "type": "integer" },
+                "verifiedAccounts": { "type": "integer" },
+                "tiers": { "type": "object", "additionalProperties": { "type": "integer" } },
+                "remainingPercent": { "type": ["number", "null"] },
+                "snapshotCount": { "type": "integer" }
+            }
+        })),
+        "gemini_task_start" | "gemini_task_status" | "gemini_task_cancel" => Some(json!({
+            "type": "object",
+            "required": ["taskId", "status", "model", "createdAt", "updatedAt", "durationMs"],
+            "properties": {
+                "taskId": { "type": "string" },
+                "status": { "type": "string" },
+                "model": { "type": "string" },
+                "thinkingLevel": { "type": ["string", "integer", "null"] },
+                "createdAt": { "type": "string" },
+                "updatedAt": { "type": "string" },
+                "completedAt": { "type": ["string", "null"] },
+                "output": { "type": ["string", "null"] },
+                "errorCode": { "type": ["string", "null"] },
+                "errorMessage": { "type": ["string", "null"] },
+                "durationMs": { "type": "integer" }
+            }
+        })),
+        _ => None,
+    };
+    if let Some(schema) = output_schema {
+        obj.insert("outputSchema".into(), schema);
+    }
+}
+
+/// Filters MCP `tools/list` schemas according to the caller's `ApiGrant` scope and model allowlist.
+#[must_use]
+pub(crate) fn build_mcp_tool_definitions_for_grant(
+    youtube_mode: YoutubeToolMode,
+    grant: &ApiGrant,
+) -> Value {
+    let Value::Array(mut tools) = build_mcp_tool_definitions(youtube_mode) else {
+        return Value::Array(Vec::new());
+    };
+    tools.retain_mut(|tool| {
+        let name = tool
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !grant.allows_write() && !matches!(name.as_str(), "gemini_quota" | "gemini_task_status")
+        {
+            return false;
+        }
+        match name.as_str() {
+            "gemini_search" => grant.allows_model("gemini-hydrogen"),
+            "gemini_generate_image" => grant.allows_model(image_native_model("")),
+            "gemini_generate_music" => grant.allows_model(music_native_model("")),
+            "gemini_generate_video" => grant.allows_model(VIDEO_NATIVE_MODEL),
+            "ask_gemini" | "gemini_task_start" | "gemini_youtube" => {
+                if let Some(arr) = tool
+                    .pointer_mut("/inputSchema/properties/model/enum")
+                    .and_then(Value::as_array_mut)
+                {
+                    arr.retain(|v| v.as_str().is_some_and(|m| grant.allows_model(m)));
+                    !arr.is_empty()
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        }
+    });
     Value::Array(tools)
 }
 
@@ -757,8 +873,8 @@ pub(crate) fn prepare_mcp_tool_call(
             .map_err(|e| McpToolOutcome::InvalidParams(format!("Invalid params: {}", e.code)))?;
             Ok(PreparedMcpTool::Video(req))
         }
-        _ => Err(McpToolOutcome::ExecutionError(GatewayFault::bad_request(
-            "UNKNOWN_TOOL",
+        _ => Err(McpToolOutcome::InvalidParams(format!(
+            "Unknown tool: {tool_name}"
         ))),
     }
 }

@@ -19,7 +19,6 @@ use crate::gateway::provider::{
     verify_native_output,
 };
 use crate::gateway::streaming_format::SseSender;
-use crate::gateway::telemetry::{RequestSample, TelemetryStore, now_iso};
 use crate::openai::contract::NormalizedChatRequest;
 use crate::openai::response::TurnResult;
 use crate::wire::oauth::OAuthProfile;
@@ -814,43 +813,6 @@ pub(crate) fn pre_output_reopen_plan(
         .map(|wait| (wait, false))
     } else {
         None
-    }
-}
-
-/// Records terminal streaming request telemetry without propagating lock errors.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared streaming telemetry recorder"
-)]
-pub(crate) fn record_stream_telemetry(
-    telemetry_mu: &Mutex<TelemetryStore>,
-    request_id: String,
-    path: String,
-    model: &str,
-    account_id: String,
-    elapsed_ms: u64,
-    result: &Result<TurnResult, GatewayFault>,
-    total_retries: u64,
-) {
-    let out_bytes = result.as_ref().map_or(0, TurnResult::output_bytes);
-    match telemetry_mu.lock() {
-        Ok(mut telemetry) => telemetry.record_request_with_metrics(
-            RequestSample {
-                id: request_id,
-                at: now_iso(),
-                path,
-                model: model.into(),
-                account_id: Some(account_id),
-                status: result
-                    .as_ref()
-                    .map_or_else(GatewayFault::http_status, |_| 200),
-                duration_ms: elapsed_ms,
-                error_code: result.as_ref().err().map(|err| err.code.clone()),
-            },
-            out_bytes,
-            total_retries,
-        ),
-        Err(_) => eprintln!("stream.telemetry_unavailable"),
     }
 }
 

@@ -33,7 +33,7 @@ use crate::gateway::provider::UpstreamEndpoints;
 use crate::gateway::security::{
     AdminAuthMode, CookieSecurity, ParsedHost, Security, is_internal_probe_host, parse_host_header,
 };
-use crate::gateway::state::{OpenMode, SettingsScope, StateStore, validate_settings_value};
+use crate::gateway::state::{OpenMode, StateStore};
 use crate::gateway::streaming::OwnedActiveGuard;
 use crate::gateway::telemetry::{GatewayMetrics, TelemetryStore};
 use crate::gateway::tokens::ScopedTokenManager;
@@ -41,6 +41,7 @@ use crate::gateway::tokens::ScopedTokenManager;
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod admin_assets;
+pub mod cors;
 mod helpers;
 pub mod listener;
 mod media_routes;
@@ -51,12 +52,19 @@ mod tests;
 
 use admin_assets::static_admin_asset;
 pub use admin_assets::{ADMIN_CSS_FILES, ADMIN_JS_FILES};
+pub use cors::CorsConfig;
 pub use helpers::{ApiPathAlias, resolve_api_alias};
 use helpers::{
     BODY_READ_TIMEOUT, InFlightBodyTracker, MIN_IN_FLIGHT_BODY_CAP_BYTES, bytes_response,
     has_bad_uri_encoding, read_json_object_with_options,
 };
-pub(super) use helpers::{empty_response, json_response, only_keys, read_json_object};
+pub(super) use helpers::{
+    empty_response, fault_response_headers, json_response, json_response_owned, only_keys,
+    read_json_object, sse_security_headers,
+};
+pub(crate) use helpers::{
+    is_remote_bind_host, is_remote_origin, parse_public_origin, validate_listener_config,
+};
 pub use listener::{
     DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_KEEPALIVE_IDLE_TIMEOUT, LimitedListener, PermittedStream,
     resolve_header_read_timeout,
@@ -77,14 +85,19 @@ pub struct GatewayApp {
     pub bind_host: String,
     pub listen_port: u16,
     pub public_origin: Option<String>,
-    pub probe_hosts: Vec<ParsedHost>,
+    pub probe_hosts: Mutex<Vec<ParsedHost>>,
     pub(super) started_at: Instant,
     pub(super) last_activity_ms: AtomicU64,
     pub(super) closing: AtomicBool,
+    pub(super) stopping_tx: tokio::sync::watch::Sender<bool>,
     pub(super) metrics: GatewayMetrics,
     pub(super) scrypt_permits: Arc<tokio::sync::Semaphore>,
     pub(super) in_flight_body: Arc<InFlightBodyTracker>,
     pub(super) body_read_timeout: Duration,
+    pub cors: CorsConfig,
+    pub(crate) startup_h2_keepalive: crate::wire::transport::H2Keepalive,
+    pub(crate) startup_ca_cert_state: Option<(String, [u8; 32])>,
+    pub(crate) reload_lock: tokio::sync::Mutex<()>,
 }
 
 impl fmt::Debug for GatewayApp {
@@ -173,14 +186,19 @@ impl GatewayApp {
             bind_host,
             listen_port,
             public_origin,
-            probe_hosts,
+            probe_hosts: Mutex::new(probe_hosts),
             started_at: Instant::now(),
             last_activity_ms: AtomicU64::new(crate::gateway::state::now_ms()),
             closing: AtomicBool::new(false),
+            stopping_tx: tokio::sync::watch::channel(false).0,
             metrics: GatewayMetrics::default(),
             scrypt_permits: Arc::new(tokio::sync::Semaphore::new(4)),
             in_flight_body: Arc::new(InFlightBodyTracker::new(cap)),
             body_read_timeout: BODY_READ_TIMEOUT,
+            cors: CorsConfig::default(),
+            startup_h2_keepalive: crate::wire::transport::H2Keepalive::default(),
+            startup_ca_cert_state: None,
+            reload_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -196,61 +214,35 @@ impl GatewayApp {
         store.reload()?;
 
         store.runtime_oauth_profile = crate::wire::oauth::parse_oauth_profile_from_env(&env)?;
-        let _ = crate::wire::transport::H2Keepalive::from_env(&env)?;
+        let startup_h2_keepalive = crate::wire::transport::H2Keepalive::from_env(&env)?;
+        let startup_ca_cert_state = if let Some(ca_raw) = env
+            .get("GATEWAY_CA_CERT_FILE")
+            .filter(|s| !s.trim().is_empty())
+        {
+            let trimmed = ca_raw.trim().to_string();
+            let certs =
+                crate::wire::proxy::load_ca_certs_from_pem_file(std::path::Path::new(&trimmed))?;
+            let fp = crate::wire::proxy::ca_certs_fingerprint(&certs);
+            crate::wire::transport::register_extra_ca_certs(certs);
+            Some((trimmed, fp))
+        } else {
+            None
+        };
+        let cors = CorsConfig::from_env(&env);
         apply_settings_env_defaults(&mut store, &env)?;
 
-        let mut settings = store.settings();
-        if let Some(h) = env.get("GATEWAY_HOST") {
-            settings.host = h;
+        let settings = store.settings();
+        let (listener, listener_issues) = validate_listener_config(
+            &env,
+            &settings.host,
+            settings.port,
+            store.runtime_admin_required,
+        );
+        if let Some((_, err)) = listener_issues.into_iter().next() {
+            return Err(err);
         }
-        if let Some(p_raw) = env.get("PORT") {
-            let parsed_port = p_raw
-                .parse::<u16>()
-                .map_err(|_| GatewayFault::bad_request("INVALID_SETTINGS"))?;
-            settings.port = parsed_port;
-        }
-        validate_settings_value(
-            &json!({ "host": settings.host, "port": settings.port }),
-            SettingsScope::Full,
-        )?;
-
-        let external = !matches!(settings.host.as_str(), "127.0.0.1" | "::1");
-        let allow_remote = env.get("GATEWAY_ALLOW_REMOTE").as_deref() == Some("1");
-        let public_origin = match env.get("GATEWAY_PUBLIC_ORIGIN").filter(|s| !s.is_empty()) {
-            Some(raw) => {
-                let u = Url::parse(&raw)
-                    .map_err(|_| GatewayFault::bad_request("INVALID_PUBLIC_ORIGIN"))?;
-                if !matches!(u.scheme(), "http" | "https")
-                    || !u.username().is_empty()
-                    || u.password().is_some()
-                    || u.path() != "/"
-                    || u.query().is_some()
-                    || u.fragment().is_some()
-                {
-                    return Err(GatewayFault::bad_request("INVALID_PUBLIC_ORIGIN"));
-                }
-                let host = u.host_str().unwrap_or("");
-                if u.scheme() == "http" && !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
-                    return Err(GatewayFault::bad_request("TLS_REQUIRED"));
-                }
-                Some(u.origin().ascii_serialization())
-            }
-            None => None,
-        };
-        if external && (!allow_remote || public_origin.is_none()) {
-            return Err(GatewayFault::bad_request(
-                "EXPLICIT_REMOTE_CONFIGURATION_REQUIRED",
-            ));
-        }
-        let remote_origin = public_origin.as_deref().is_some_and(|o| {
-            Url::parse(o)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .is_some_and(|h| !matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]"))
-        });
-        if !store.runtime_admin_required && (external || remote_origin) {
-            return Err(GatewayFault::new("ADMIN_PASSWORD_REQUIRED_FOR_REMOTE", 503));
-        }
+        let allow_remote = listener.allow_remote;
+        let public_origin = listener.public_origin;
 
         let callback_host = match env.get("GATEWAY_CALLBACK_HOST").filter(|s| !s.is_empty()) {
             Some(h) if h == "127.0.0.1" => h,
@@ -344,11 +336,12 @@ impl GatewayApp {
                 .unwrap_or(0)
                 .saturating_mul(2),
         );
+        let telemetry_cap = TelemetryStore::capacity_from_env(&env);
         Ok(Self {
             store: Arc::new(Mutex::new(store)),
             security: Mutex::new(security),
             accounts: Arc::new(Mutex::new(accounts)),
-            telemetry: Arc::new(Mutex::new(TelemetryStore::default())),
+            telemetry: Arc::new(Mutex::new(TelemetryStore::with_capacity(telemetry_cap))),
             mcp_tasks,
             mcp_sessions,
             tokens,
@@ -356,17 +349,22 @@ impl GatewayApp {
             pool,
             endpoints,
             env,
-            bind_host: settings.host,
-            listen_port: settings.port,
+            bind_host: listener.host,
+            listen_port: listener.port,
             public_origin,
-            probe_hosts,
+            probe_hosts: Mutex::new(probe_hosts),
             started_at: Instant::now(),
             last_activity_ms: AtomicU64::new(crate::gateway::state::now_ms()),
             closing: AtomicBool::new(false),
+            stopping_tx: tokio::sync::watch::channel(false).0,
             metrics: GatewayMetrics::default(),
             scrypt_permits: Arc::new(tokio::sync::Semaphore::new(4)),
             in_flight_body: Arc::new(InFlightBodyTracker::new(body_cap)),
             body_read_timeout: BODY_READ_TIMEOUT,
+            cors,
+            startup_h2_keepalive,
+            startup_ca_cert_state,
+            reload_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -422,6 +420,7 @@ impl GatewayApp {
     /// and stops any pending OAuth loopback callback listeners.
     pub fn begin_shutdown(&self) {
         self.closing.store(true, Ordering::Release);
+        self.stopping_tx.send_replace(true);
         self.metrics.mark_shutting_down();
         self.mcp_tasks.abort_all();
         self.mcp_sessions.close_all();
@@ -441,6 +440,41 @@ impl GatewayApp {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .unlock();
+    }
+
+    /// Subscribes to the graceful-shutdown watch channel (flipped to `true` in `begin_shutdown`).
+    pub(crate) fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        let mut rx = self.stopping_tx.subscribe();
+        if *rx.borrow() {
+            rx.mark_changed();
+        }
+        rx
+    }
+
+    /// Creates a drop guard that records `499 CLIENT_DISCONNECTED` if a unary turn future is
+    /// cancelled before returning.
+    pub(crate) fn unary_abort_guard(
+        &self,
+        path: &str,
+        model: &str,
+        started: Instant,
+        key_id: Option<&str>,
+    ) -> crate::gateway::streaming_format::AbortTelemetryGuard {
+        crate::gateway::streaming_format::AbortTelemetryGuard {
+            telemetry_mu: Arc::clone(&self.telemetry),
+            total_errors: Arc::clone(&self.metrics.total_errors),
+            request_id: format!("req_{}", crate::gateway::state::random_hex(10)),
+            path: path.to_string(),
+            model: model.to_string(),
+            account_id: String::new(),
+            started,
+            sse_timed_out: Arc::new(AtomicBool::new(false)),
+            stream_aborted: None,
+            stream: Some(false),
+            ttfb_ms: None,
+            key_id: key_id.map(Box::from),
+            recorded: false,
+        }
     }
 
     pub(super) fn shutdown_phase(&self) -> ShutdownPhase {
@@ -502,10 +536,23 @@ impl GatewayApp {
         })
     }
 
-    pub(crate) async fn acquire_concurrency_slot(&self) -> Result<OwnedActiveGuard, GatewayFault> {
+    /// Waits until all active admission slots have been released.
+    pub async fn wait_idle(&self) {
+        self.metrics.wait_idle().await;
+    }
+
+    pub(crate) async fn acquire_concurrency_slot(
+        &self,
+        owner: &str,
+    ) -> Result<OwnedActiveGuard, GatewayFault> {
         let s = self.store.lock()?.settings();
         self.metrics
-            .acquire_slot(s.max_concurrent, s.queue_wait_ms, s.queue_max_pending)
+            .acquire_slot(
+                owner,
+                s.max_concurrent,
+                s.queue_wait_ms,
+                s.queue_max_pending,
+            )
             .await
     }
 
@@ -526,34 +573,30 @@ impl GatewayApp {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .is_some_and(|n| n > 0 && n <= 65_536);
         let mut body_slot = Some(body);
-        let response = match self.dispatch(&parts, &mut body_slot, peer_ip).await {
+        let mut cors_path: Option<String> = None;
+        let mut response = match self
+            .dispatch(&parts, &mut body_slot, peer_ip, &mut cors_path)
+            .await
+        {
             Ok(resp) => resp,
             Err(fault) => {
                 let status = fault.http_status();
-                let ban_retry = if fault.code == "IP_TEMPORARILY_BANNED" {
-                    self.shield.check_ban_secs(peer_ip).map(|s| s.to_string())
-                } else {
-                    None
-                };
-                if let Some(ref secs) = ban_retry {
-                    json_response(
-                        status,
-                        &fault.to_error_payload(),
-                        &[("Retry-After", secs.as_str())],
-                    )
-                } else if fault.code == "SERVER_SHUTDOWN" {
-                    json_response(status, &fault.to_error_payload(), &[("Retry-After", "2")])
-                } else if status == 413 || fault.is_generation_committed() {
-                    json_response(
-                        status,
-                        &fault.to_error_payload(),
-                        &[("X-Should-Retry", "false")],
-                    )
-                } else {
-                    json_response(status, &fault.to_error_payload(), &[])
-                }
+                let ban_secs = (fault.code == "IP_TEMPORARILY_BANNED")
+                    .then(|| self.shield.check_ban_secs(peer_ip))
+                    .flatten();
+                let hdrs = fault_response_headers(&fault, ban_secs, None);
+                json_response_owned(status, &fault.to_error_payload(), &hdrs)
             }
         };
+        if parts.method != Method::OPTIONS
+            && let Some(norm_path) = cors_path.as_deref()
+        {
+            self.cors
+                .apply_to_response(norm_path, &parts.headers, &mut response);
+        }
+        if parts.method == Method::HEAD {
+            *response.body_mut() = Body::empty();
+        }
         // Drain small unread request bodies under a strict timeout (`A-016`) so HTTP/1.1 peers
         // do not see TCP RST while slowloris senders cannot pin handler tasks.
         if small_cl && let Some(unread) = body_slot.take() {
@@ -571,6 +614,7 @@ impl GatewayApp {
         parts: &axum::http::request::Parts,
         body: &mut Option<Body>,
         peer_ip: Option<IpAddr>,
+        cors_path: &mut Option<String>,
     ) -> Result<Response, GatewayFault> {
         let headers = &parts.headers;
         let method = &parts.method;
@@ -656,21 +700,28 @@ impl GatewayApp {
             || path == "/mcp"
             || path == "/sse"
             || path == "/messages";
-        let is_probe_route = method == Method::GET && (path == "/health" || path == "/ready");
+        let is_probe_route = (method == Method::GET || method == Method::HEAD)
+            && (path == "/health" || path == "/ready");
 
         if is_probe_route {
-            if !is_admin_host && !is_internal_probe_host(&parsed_host, &self.probe_hosts) {
+            let probes = self.probe_hosts.lock()?;
+            if !is_admin_host && !is_internal_probe_host(&parsed_host, &probes) {
                 return Err(GatewayFault::new("HOST_REJECTED", 403));
             }
         } else if !is_api_route && !is_admin_host {
             return Err(GatewayFault::new("HOST_REJECTED", 403));
         }
 
+        *cors_path = Some(full_url.path().to_string());
+        if let Some(preflight) = self.cors.maybe_preflight(method, full_url.path(), headers) {
+            return Ok(preflight);
+        }
+
         if is_api_route && self.closing.load(Ordering::Acquire) {
             return Err(GatewayFault::new("SERVER_SHUTDOWN", 503));
         }
 
-        if method == Method::GET && path == "/health" {
+        if (method == Method::GET || method == Method::HEAD) && path == "/health" {
             let p = &self.pool.policy;
             let live_validation = !p.allow_failover
                 && !p.allow_quota_failover
@@ -690,7 +741,7 @@ impl GatewayApp {
             return Ok(json_response(200, &body, &[]));
         }
 
-        if method == Method::GET && path == "/ready" {
+        if (method == Method::GET || method == Method::HEAD) && path == "/ready" {
             let store = self.store.lock()?;
             let phase = self.shutdown_phase();
             let ready = self.pool.ready(&store, phase);
@@ -726,32 +777,39 @@ impl GatewayApp {
         }
 
         if path.starts_with("/admin/api/") {
-            return self
-                .handle_admin_api(
-                    method,
-                    path,
-                    headers,
-                    body,
-                    &allowed_origins,
-                    is_admin_host,
-                    peer_ip,
-                )
-                .await;
+            return Box::pin(self.handle_admin_api(
+                method,
+                path,
+                full_url.query(),
+                headers,
+                body,
+                &allowed_origins,
+                is_admin_host,
+                peer_ip,
+            ))
+            .await;
         }
 
         if path == "/v1/messages" || path == "/v1/messages/count_tokens" {
-            return Ok(self
-                .handle_anthropic_api(method, path, headers, body, peer_ip)
-                .await);
+            return Ok(
+                Box::pin(self.handle_anthropic_api(method, path, headers, body, peer_ip)).await,
+            );
         }
 
         if Self::is_vertex_path(path) {
-            return Ok(self
-                .handle_vertex_api(method, path, full_url.query(), headers, body, peer_ip)
-                .await);
+            return Ok(Box::pin(self.handle_vertex_api(
+                method,
+                path,
+                full_url.query(),
+                headers,
+                body,
+                peer_ip,
+            ))
+            .await);
         }
 
-        if alias == ApiPathAlias::Claude
+        if (alias == ApiPathAlias::Claude
+            || (alias == ApiPathAlias::Bare && headers.contains_key("anthropic-version")))
             && let Some(route) = model_routes::model_route(path)
         {
             let query = full_url.query();
@@ -759,36 +817,40 @@ impl GatewayApp {
         }
 
         if path.starts_with("/v1/") {
-            return self
-                .handle_v1_api(method, path, full_url.query(), headers, body, peer_ip)
-                .await;
+            return Box::pin(self.handle_v1_api(
+                method,
+                path,
+                full_url.query(),
+                headers,
+                body,
+                peer_ip,
+            ))
+            .await;
         }
 
         if path == "/mcp" {
-            return self
-                .handle_mcp_route(
-                    method,
-                    full_url.query(),
-                    headers,
-                    body,
-                    &allowed_origins,
-                    peer_ip,
-                )
-                .await;
+            return Box::pin(self.handle_mcp_route(
+                method,
+                full_url.query(),
+                headers,
+                body,
+                &allowed_origins,
+                peer_ip,
+            ))
+            .await;
         }
 
         if path == "/sse" || path == "/messages" {
-            return self
-                .handle_legacy_sse_route(
-                    method,
-                    path,
-                    full_url.query(),
-                    headers,
-                    body,
-                    &allowed_origins,
-                    peer_ip,
-                )
-                .await;
+            return Box::pin(self.handle_legacy_sse_route(
+                method,
+                path,
+                full_url.query(),
+                headers,
+                body,
+                &allowed_origins,
+                peer_ip,
+            ))
+            .await;
         }
 
         Err(GatewayFault::new("ENDPOINT_NOT_FOUND", 404))

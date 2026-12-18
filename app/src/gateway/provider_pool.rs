@@ -11,7 +11,8 @@ use url::Url;
 
 use crate::gateway::accounts::AccountManager;
 use crate::gateway::environment::EnvSnapshot;
-use crate::gateway::error::GatewayFault;
+use crate::gateway::error::{FaultKind, GatewayFault, parse_retry_after_secs};
+use crate::gateway::failover_select::FailedAttemptRetention;
 use crate::gateway::generic_replies::UPSTREAM_GENERIC_FAILURE;
 use crate::gateway::media_upload::{
     DEFAULT_SCOTTY_UPLOAD_ENDPOINT, ExtractedMediaItem, ResolvedAttachments,
@@ -290,21 +291,7 @@ pub(crate) async fn open_h2_with_token_retry_stream(
             accounts_mu.lock()?.evict_access_token(&candidate.id);
             continue;
         }
-        if stream.status.as_u16() == 401 {
-            return Err(GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 401));
-        }
-        if stream.status.as_u16() == 403 {
-            return Err(GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 403));
-        }
-        if stream.status.as_u16() == 429 {
-            return Err(GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429));
-        }
-        if stream.status.as_u16() == 503 {
-            return Err(GatewayFault::new("NATIVE_UPSTREAM_UNAVAILABLE", 503));
-        }
-        if stream.status != http::StatusCode::OK {
-            return Err(GatewayFault::new("NATIVE_HTTP_REJECTED", 502));
-        }
+        check_upstream_http_status(stream.status, &stream.headers)?;
         if let Some(code) = grpc_status
             && code != 0
         {
@@ -313,7 +300,7 @@ pub(crate) async fn open_h2_with_token_retry_stream(
         }
         return Ok(stream);
     }
-    Err(GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 403))
+    Err(GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 403).with_upstream_response())
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal H2 + 401 retry helper")]
@@ -374,21 +361,7 @@ pub(crate) async fn send_h2_with_token_retry(
             accounts_mu.lock()?.evict_access_token(&candidate.id);
             continue;
         }
-        if resp.status.as_u16() == 401 {
-            return Err(GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 401));
-        }
-        if resp.status.as_u16() == 403 {
-            return Err(GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 403));
-        }
-        if resp.status.as_u16() == 429 {
-            return Err(GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429));
-        }
-        if resp.status.as_u16() == 503 {
-            return Err(GatewayFault::new("NATIVE_UPSTREAM_UNAVAILABLE", 503));
-        }
-        if resp.status != http::StatusCode::OK {
-            return Err(GatewayFault::new("NATIVE_HTTP_REJECTED", 502));
-        }
+        check_upstream_http_status(resp.status, &resp.headers)?;
         match grpc_status {
             Some(0) => return Ok(resp),
             Some(code) => {
@@ -398,7 +371,7 @@ pub(crate) async fn send_h2_with_token_retry(
             None => return Err(GatewayFault::new("NATIVE_INVALID_STATUS", 502)),
         }
     }
-    Err(GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 403))
+    Err(GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 403).with_upstream_response())
 }
 
 /// Selects routable candidates with subscription-tier filtering, optional confirmed-free
@@ -482,7 +455,16 @@ pub(crate) fn eligible_candidates_for_model_with_policy(
             healthy.push(cand);
         }
     }
-    healthy.sort_by_key(|c| (c.priority, pool.in_flight_count(&c.id)));
+    healthy.sort_by_key(|c| {
+        let mid = model_id.unwrap_or("");
+        let soft_cool = !mid.is_empty() && pool.stats().is_soft_cooling(&c.id, mid);
+        let ewma = if mid.is_empty() {
+            0
+        } else {
+            pool.stats().ewma_bucket_ms(&c.id, mid)
+        };
+        (c.priority, soft_cool, pool.in_flight_count(&c.id), ewma)
+    });
     cooling.sort_by_key(|c| (c.cooldown_until, c.priority, pool.in_flight_count(&c.id)));
     // Route healthy accounts first; fall back to cooling accounts only if every eligible slot is cooling.
     healthy.extend(cooling);
@@ -500,6 +482,7 @@ pub(crate) struct StreamOpenContext<'a> {
     pub wire_bytes: Bytes,
     pub base_user_text: &'a str,
     pub media_items: &'a [ExtractedMediaItem],
+    pub model_id: &'a str,
     pub mode_category: u8,
     pub thinking_level: u8,
     pub temporary_chat: bool,
@@ -513,6 +496,7 @@ pub(crate) struct StreamOpenFailure {
     pub fault: GatewayFault,
     pub attempts: usize,
     pub account_id: Option<String>,
+    pub opened: bool,
     pub failover_events: Vec<(String, String, String)>,
 }
 
@@ -525,6 +509,7 @@ pub(crate) struct OpenedCandidateStream {
     pub account_slot: AccountInFlightGuard,
     pub attempts: usize,
     pub failover_events: Vec<(String, String, String)>,
+    pub retained: FailedAttemptRetention,
 }
 
 /// Opens the first reachable streaming candidate starting at `start_idx`, uploading per-account
@@ -539,7 +524,7 @@ pub(crate) async fn open_streaming_candidate(
     let mut failover_events = Vec::new();
     let mut prev_failed = initial_prev_failed;
     let mut last_account_id: Option<String> = None;
-    let mut last_err = GatewayFault::new("NO_AVAILABLE_ACCOUNTS", 503);
+    let mut retained = FailedAttemptRetention::new();
 
     for (idx, candidate) in candidates.iter().enumerate().skip(start_idx) {
         // Check deadline before recording a failover or attempt (`A-023`).
@@ -550,6 +535,7 @@ pub(crate) async fn open_streaming_candidate(
                     fault: e,
                     attempts,
                     account_id: last_account_id,
+                    opened: false,
                     failover_events,
                 });
             }
@@ -581,9 +567,12 @@ pub(crate) async fn open_streaming_candidate(
                 Ok(r) => r,
                 Err(e) => {
                     record_account_turn_failure(ctx.store_mu, ctx.accounts_mu, &candidate.id, &e);
+                    ctx.pool
+                        .stats()
+                        .record_provider_failure(&candidate.id, ctx.model_id, &e);
                     let retryable = should_failover_fault(&ctx.pool.policy, &e);
                     prev_failed = Some((candidate.id.clone(), e.code.clone()));
-                    last_err = e;
+                    retained.record_open_failure(e, Some(candidate.id.clone()));
                     drop(account_slot);
                     if !retryable {
                         break;
@@ -594,6 +583,7 @@ pub(crate) async fn open_streaming_candidate(
         };
         let mut stale_blob_retried = false;
         let mut open_transport_retries = 0usize;
+        let open_started = Instant::now();
         let open_res = loop {
             let wire_for_cand = if uploaded_resolved.attachments.is_empty() {
                 ctx.wire_bytes.clone()
@@ -614,6 +604,7 @@ pub(crate) async fn open_streaming_candidate(
                             fault: GatewayFault::new("PROMPT_TOO_LARGE", 413),
                             attempts,
                             account_id: last_account_id,
+                            opened: false,
                             failover_events,
                         });
                     }
@@ -690,6 +681,10 @@ pub(crate) async fn open_streaming_candidate(
         };
         match open_res {
             Ok(stream) => {
+                let head_ms = u64::try_from(open_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                ctx.pool
+                    .stats()
+                    .record_head(&candidate.id, ctx.model_id, head_ms);
                 return Ok(OpenedCandidateStream {
                     candidate_idx: idx,
                     candidate: candidate.clone(),
@@ -699,13 +694,17 @@ pub(crate) async fn open_streaming_candidate(
                     account_slot,
                     attempts,
                     failover_events,
+                    retained,
                 });
             }
             Err(e) => {
                 record_account_turn_failure(ctx.store_mu, ctx.accounts_mu, &candidate.id, &e);
+                ctx.pool
+                    .stats()
+                    .record_provider_failure(&candidate.id, ctx.model_id, &e);
                 let retryable = should_failover_fault(&ctx.pool.policy, &e);
                 prev_failed = Some((candidate.id.clone(), e.code.clone()));
-                last_err = e;
+                retained.record_open_failure(e, Some(candidate.id.clone()));
                 drop(account_slot);
                 if !retryable {
                     break;
@@ -714,10 +713,12 @@ pub(crate) async fn open_streaming_candidate(
         }
     }
 
+    let (fault, account_id, opened) = retained.into_parts(last_account_id);
     Err(StreamOpenFailure {
-        fault: last_err,
+        fault,
         attempts,
-        account_id: last_account_id,
+        account_id,
+        opened,
         failover_events,
     })
 }
@@ -884,43 +885,37 @@ pub(crate) fn extract_grpc_message(
     Some(crate::gateway::mcp_tasks::redact_diagnostic(&trimmed))
 }
 
-pub(crate) fn map_grpc_status_with_message(code: u32, message: Option<&str>) -> GatewayFault {
-    let fault = match code {
-        7 | 16 => GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 403),
-        8 => GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429),
-        9 if message.is_some_and(|m| m.to_ascii_lowercase().contains("terms")) => {
-            let mut f = GatewayFault::new("NATIVE_TERMS_REQUIRED", 403);
-            if let Some(m) = message {
-                f = f.with_public_message(m);
-            }
-            f
-        }
-        9 => GatewayFault::new("NATIVE_PRECONDITION_REQUIRED", 400),
-        14 => GatewayFault::new("NATIVE_UPSTREAM_UNAVAILABLE", 503),
-        4 => GatewayFault::new("NATIVE_TURN_TIMEOUT", 504),
-        1 => GatewayFault::new("REQUEST_CANCELLED", 499),
-        _ => GatewayFault::new("NATIVE_TURN_FAILED", 502),
-    };
-    if let Some(m) = message {
-        eprintln!(
-            "upstream.grpc_error grpc_status={code} fault={} msg={m}",
-            fault.code
-        );
-    } else {
-        eprintln!(
-            "upstream.grpc_error grpc_status={code} fault={}",
-            fault.code
-        );
-    }
-    fault
-}
+pub(crate) use crate::gateway::failover_select::map_grpc_status_with_message;
 
 pub(crate) use crate::gateway::turn_finalize::{remaining_budget, resolve_post_text_idle_timeout};
 
+fn check_upstream_http_status(
+    status: http::StatusCode,
+    headers: &HeaderMap,
+) -> Result<(), GatewayFault> {
+    let mut fault = match status.as_u16() {
+        200 => return Ok(()),
+        401 => GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 401),
+        403 => GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 403),
+        429 => GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429),
+        503 => GatewayFault::new("NATIVE_UPSTREAM_UNAVAILABLE", 503),
+        _ => GatewayFault::new("NATIVE_HTTP_REJECTED", 502),
+    };
+    if matches!(status.as_u16(), 429 | 503)
+        && let Some(secs) = headers
+            .get(http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_retry_after_secs)
+    {
+        fault = fault.with_retry_after_secs(secs);
+    }
+    Err(fault.with_upstream_response())
+}
+
 /// Centralized retry / failover eligibility across HTTP, streaming, and media paths (`A-011`, `A-023`).
 pub(crate) fn should_failover_fault(policy: &PoolPolicy, fault: &GatewayFault) -> bool {
-    // Post-commit media/generation failures must NEVER replay on another account.
-    if fault.is_generation_committed() {
+    // Post-commit media/generation failures and non-provider faults must NEVER fail over.
+    if fault.is_generation_committed() || !matches!(fault.kind, FaultKind::Provider) {
         return false;
     }
     match fault.code.as_str() {

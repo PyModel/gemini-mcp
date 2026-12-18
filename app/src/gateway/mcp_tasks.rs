@@ -118,28 +118,7 @@ pub fn is_valid_task_id(raw: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-/// Redacts credential-like patterns from stored diagnostic text.
-#[must_use]
-pub fn redact_diagnostic(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for tok in text.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        let lower = tok.to_ascii_lowercase();
-        if lower.starts_with("gsk_")
-            || lower.starts_with("gskt1.")
-            || lower.starts_with("ya29.")
-            || lower.starts_with("1//")
-            || lower.starts_with("bearer")
-        {
-            out.push_str("[REDACTED]");
-        } else {
-            out.push_str(tok);
-        }
-    }
-    out
-}
+pub use crate::gateway::redact::redact_diagnostic;
 
 impl McpTaskManager {
     #[must_use]

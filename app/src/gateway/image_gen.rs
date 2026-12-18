@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
+use bytes::Bytes;
 use url::Url;
 
 use crate::gateway::accounts::AccountManager;
@@ -17,17 +18,18 @@ use crate::gateway::contribution_download::{
 };
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
+use crate::gateway::failover_select::FailedAttemptRetention;
 use crate::gateway::media_turn::{
     DEFAULT_MEDIA_POST_ASSET_IDLE, DEFAULT_MEDIA_POST_COMPLETE_GRACE, MediaDiagnostics,
     MediaExitReason, MediaFrameState, MediaPhase, consume_native_media_turn,
     format_media_timeout_message, strip_placeholder_urls,
 };
 use crate::gateway::media_upload::{
-    ExtractedMediaItem, MediaSource, ResolvedAttachments, is_stale_blob_rejection,
+    ExtractedMediaItem, MediaSource, ResolvedAttachments, ScottyCacheKey, is_stale_blob_rejection,
 };
 use crate::gateway::pool::AccountPool;
 use crate::gateway::provider::{
-    UpstreamEndpoints, eligible_candidates_for_model, extract_grpc_message,
+    CandidateAccount, UpstreamEndpoints, eligible_candidates_for_model, extract_grpc_message,
     extract_grpc_status_strict, map_grpc_status_with_message, open_h2_with_token_retry,
     record_account_turn_failure, record_account_turn_success, remaining_budget,
     should_failover_fault, upload_turn_media_for_candidate_detailed,
@@ -35,6 +37,7 @@ use crate::gateway::provider::{
 use crate::gateway::state::StateStore;
 use crate::gateway::telemetry::TelemetryStore;
 use crate::openai::contract::NormalizedImageGenRequest;
+use crate::wire::oauth::OAuthProfile;
 use crate::wire::robin::{NATIVE_RPC_PATH, attachment_extension_for_mime};
 use crate::wire::robin_media::{
     ImageGenWireOptions, build_image_generation_wire, decode_generated_images_detailed,
@@ -91,6 +94,55 @@ fn strip_image_placeholders(text: &str) -> String {
     strip_placeholder_urls(text, &IMAGE_PLACEHOLDER_PREFIXES)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evicts stale cached blobs and re-uploads turn media with full attempt context"
+)]
+async fn retry_stale_blob_upload(
+    accounts_mu: &Mutex<AccountManager>,
+    profile: Option<&OAuthProfile>,
+    candidate: &CandidateAccount,
+    endpoints: &UpstreamEndpoints,
+    ref_media_items: &[ExtractedMediaItem],
+    used_cached_keys: &[ScottyCacheKey],
+    deadline: Instant,
+    diag: &mut MediaDiagnostics,
+    env: &EnvSnapshot,
+) -> Result<ResolvedAttachments, GatewayFault> {
+    if let Ok(accts) = accounts_mu.lock() {
+        accts.blob_cache().evict_keys(used_cached_keys);
+    }
+    diag.start_upload();
+    let up_budget = remaining_budget(deadline)
+        .map_err(|_| {
+            GatewayFault::new("NATIVE_TURN_TIMEOUT", 504)
+                .with_public_message(format_media_timeout_message("image", diag))
+                .with_media_diagnostics(diag.snapshot())
+        })?
+        .min(IMAGE_UPLOAD_CAP);
+    upload_turn_media_for_candidate_detailed(
+        accounts_mu,
+        profile,
+        candidate,
+        &endpoints.token_endpoint,
+        endpoints.allow_insecure_test_downloads,
+        ref_media_items,
+        true,
+        up_budget,
+        env,
+    )
+    .await
+    .map_err(|e| {
+        if e.code == "NATIVE_TURN_TIMEOUT" {
+            GatewayFault::new("NATIVE_TURN_TIMEOUT", 504)
+                .with_public_message(format_media_timeout_message("image", diag))
+                .with_media_diagnostics(diag.snapshot())
+        } else {
+            e
+        }
+    })
+}
+
 /// Executes `/v1/images/generations` and MCP `gemini_generate_image` via streaming HTTP/2
 /// `ProcessQuery`, with `complete_grace`/`asset_idle` stall recovery, shared I2I upload cache,
 /// and strict `generation_committed` retry boundaries.
@@ -143,7 +195,7 @@ pub async fn execute_image_generation(
             ExtractedMediaItem {
                 filename: format!("image-{}.{ext}", i + 1),
                 mime_type: img.mime_type.clone(),
-                source: MediaSource::InlineBytes(img.bytes.clone()),
+                source: MediaSource::InlineBytes(Bytes::from(img.bytes.clone())),
             }
         })
         .collect();
@@ -164,7 +216,7 @@ pub async fn execute_image_generation(
         1
     };
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1000));
-    let mut last_err = GatewayFault::new("NO_AVAILABLE_ACCOUNTS", 503);
+    let mut retained = FailedAttemptRetention::new();
     let mut prev_failed: Option<(String, String)> = None;
 
     for candidate in candidates.iter().take(max_accounts) {
@@ -268,45 +320,19 @@ pub async fn execute_image_generation(
                             && !uploaded_resolved.used_cached_keys.is_empty()
                             && is_stale_blob_rejection(&e.code) =>
                     {
-                        if let Ok(accts) = accounts_mu.lock() {
-                            accts
-                                .blob_cache()
-                                .evict_keys(&uploaded_resolved.used_cached_keys);
-                        }
                         stale_blob_retried = true;
-                        diag.start_upload();
-                        let up_budget = remaining_budget(deadline)
-                            .map_err(|_| {
-                                GatewayFault::new("NATIVE_TURN_TIMEOUT", 504)
-                                    .with_public_message(format_media_timeout_message(
-                                        "image", &diag,
-                                    ))
-                                    .with_media_diagnostics(diag.snapshot())
-                            })?
-                            .min(IMAGE_UPLOAD_CAP);
-                        uploaded_resolved = upload_turn_media_for_candidate_detailed(
+                        uploaded_resolved = retry_stale_blob_upload(
                             accounts_mu,
                             profile.as_ref(),
                             candidate,
-                            &endpoints.token_endpoint,
-                            endpoints.allow_insecure_test_downloads,
+                            endpoints,
                             &ref_media_items,
-                            true,
-                            up_budget,
+                            &uploaded_resolved.used_cached_keys,
+                            deadline,
+                            &mut diag,
                             env,
                         )
-                        .await
-                        .map_err(|e| {
-                            if e.code == "NATIVE_TURN_TIMEOUT" {
-                                GatewayFault::new("NATIVE_TURN_TIMEOUT", 504)
-                                    .with_public_message(format_media_timeout_message(
-                                        "image", &diag,
-                                    ))
-                                    .with_media_diagnostics(diag.snapshot())
-                            } else {
-                                e
-                            }
-                        })?;
+                        .await?;
                         diag.finish_upload();
                         continue;
                     }
@@ -389,45 +415,19 @@ pub async fn execute_image_generation(
                             && !uploaded_resolved.used_cached_keys.is_empty()
                             && is_stale_blob_rejection(&e.code) =>
                     {
-                        if let Ok(accts) = accounts_mu.lock() {
-                            accts
-                                .blob_cache()
-                                .evict_keys(&uploaded_resolved.used_cached_keys);
-                        }
                         stale_blob_retried = true;
-                        diag.start_upload();
-                        let up_budget = remaining_budget(deadline)
-                            .map_err(|_| {
-                                GatewayFault::new("NATIVE_TURN_TIMEOUT", 504)
-                                    .with_public_message(format_media_timeout_message(
-                                        "image", &diag,
-                                    ))
-                                    .with_media_diagnostics(diag.snapshot())
-                            })?
-                            .min(IMAGE_UPLOAD_CAP);
-                        uploaded_resolved = upload_turn_media_for_candidate_detailed(
+                        uploaded_resolved = retry_stale_blob_upload(
                             accounts_mu,
                             profile.as_ref(),
                             candidate,
-                            &endpoints.token_endpoint,
-                            endpoints.allow_insecure_test_downloads,
+                            endpoints,
                             &ref_media_items,
-                            true,
-                            up_budget,
+                            &uploaded_resolved.used_cached_keys,
+                            deadline,
+                            &mut diag,
                             env,
                         )
-                        .await
-                        .map_err(|err| {
-                            if err.code == "NATIVE_TURN_TIMEOUT" {
-                                GatewayFault::new("NATIVE_TURN_TIMEOUT", 504)
-                                    .with_public_message(format_media_timeout_message(
-                                        "image", &diag,
-                                    ))
-                                    .with_media_diagnostics(diag.snapshot())
-                            } else {
-                                err
-                            }
-                        })?;
+                        .await?;
                         diag.finish_upload();
                         continue;
                     }
@@ -453,45 +453,19 @@ pub async fn execute_image_generation(
                             && !uploaded_resolved.used_cached_keys.is_empty()
                             && is_stale_blob_rejection(&mapped.code)
                         {
-                            if let Ok(accts) = accounts_mu.lock() {
-                                accts
-                                    .blob_cache()
-                                    .evict_keys(&uploaded_resolved.used_cached_keys);
-                            }
                             stale_blob_retried = true;
-                            diag.start_upload();
-                            let up_budget = remaining_budget(deadline)
-                                .map_err(|_| {
-                                    GatewayFault::new("NATIVE_TURN_TIMEOUT", 504)
-                                        .with_public_message(format_media_timeout_message(
-                                            "image", &diag,
-                                        ))
-                                        .with_media_diagnostics(diag.snapshot())
-                                })?
-                                .min(IMAGE_UPLOAD_CAP);
-                            uploaded_resolved = upload_turn_media_for_candidate_detailed(
+                            uploaded_resolved = retry_stale_blob_upload(
                                 accounts_mu,
                                 profile.as_ref(),
                                 candidate,
-                                &endpoints.token_endpoint,
-                                endpoints.allow_insecure_test_downloads,
+                                endpoints,
                                 &ref_media_items,
-                                true,
-                                up_budget,
+                                &uploaded_resolved.used_cached_keys,
+                                deadline,
+                                &mut diag,
                                 env,
                             )
-                            .await
-                            .map_err(|e| {
-                                if e.code == "NATIVE_TURN_TIMEOUT" {
-                                    GatewayFault::new("NATIVE_TURN_TIMEOUT", 504)
-                                        .with_public_message(format_media_timeout_message(
-                                            "image", &diag,
-                                        ))
-                                        .with_media_diagnostics(diag.snapshot())
-                                } else {
-                                    e
-                                }
-                            })?;
+                            .await?;
                             diag.finish_upload();
                             continue;
                         }
@@ -583,7 +557,8 @@ pub async fn execute_image_generation(
                 }
                 let retryable = should_failover_fault(&pool.policy, &e);
                 prev_failed = Some((candidate.id.clone(), e.code.clone()));
-                last_err = e;
+                let opened = e.is_generation_committed() || e.is_upstream_response();
+                retained.record(e, None, opened);
                 if !retryable {
                     break;
                 }
@@ -591,5 +566,5 @@ pub async fn execute_image_generation(
         }
     }
 
-    Err(last_err)
+    Err(retained.into_fault())
 }

@@ -55,6 +55,7 @@ impl GatewayApp {
             Value::Null
         };
         let (p50, p95) = telem.latency_percentiles();
+        let (p50_ttft, p95_ttft) = telem.ttft_percentiles();
         let requests = telem.requests_json();
         let failovers = telem.failovers_json();
         let audit = telem.audit_json();
@@ -82,6 +83,8 @@ impl GatewayApp {
                 "successRate": success_rate,
                 "p50Ms": p50,
                 "p95Ms": p95,
+                "p50TtftMs": p50_ttft,
+                "p95TtftMs": p95_ttft,
                 "totalRequests": total_reqs,
                 "totalErrors": total_errs,
                 "genericReplies": generic_replies,
@@ -103,6 +106,7 @@ impl GatewayApp {
         &self,
         method: &Method,
         path: &str,
+        query: Option<&str>,
         headers: &HeaderMap,
         body: &mut Option<Body>,
         allowed_origins: &BTreeSet<String>,
@@ -130,9 +134,10 @@ impl GatewayApp {
                 .scrypt_permits
                 .try_acquire()
                 .map_err(|_| GatewayFault::new("LOGIN_RATE_LIMITED", 429))?;
-            let rt_admin = {
+            let (rt_admin, login_gen) = {
                 let store = self.store.lock()?;
-                store.runtime_admin.clone()
+                let sec = self.security.lock()?;
+                (store.runtime_admin.clone(), sec.credential_generation())
             };
             let valid = if pw.len() <= 256 {
                 if let Some(rt) = rt_admin {
@@ -148,7 +153,9 @@ impl GatewayApp {
                 false
             };
             let mut sec = self.security.lock()?;
-            if valid {
+            let accepted =
+                valid && sec.admin_auth_required && sec.credential_generation() == login_gen;
+            if accepted {
                 self.shield.record_auth_success(peer_ip);
                 self.shield
                     .append_audit("admin.login", peer_ip, 200, "authenticated");
@@ -156,7 +163,7 @@ impl GatewayApp {
                 self.shield
                     .record_auth_failure(peer_ip, "/admin/api/login", "INVALID_CREDENTIALS");
             }
-            let sess = sec.finish_login(&remote, valid)?;
+            let sess = sec.finish_login(&remote, accepted, login_gen)?;
             let cookie = sec.cookie(&sess.token, CookieAction::Set);
             let auth_req = sec.admin_auth_required;
             return Ok(json_response(
@@ -406,15 +413,14 @@ impl GatewayApp {
                     "messages": [{ "role": "user", "content": "Reply with OK." }],
                     "thinking_level": 2
                 });
-                return self
-                    .render_chat_or_responses(
-                        "chat",
-                        "/admin/api/accounts/test",
-                        &test_body,
-                        &ApiGrant::unrestricted(),
-                        Some(id),
-                    )
-                    .await;
+                return Box::pin(self.render_chat_or_responses(
+                    "chat",
+                    "/admin/api/accounts/test",
+                    &test_body,
+                    &ApiGrant::unrestricted(),
+                    Some(id),
+                ))
+                .await;
             }
             if let Some(id) = rest.strip_suffix("/terms/accept")
                 && method == Method::POST
@@ -623,14 +629,20 @@ impl GatewayApp {
 
         if method == Method::PATCH && path == "/admin/api/settings" {
             let parsed = read_json_object(headers, body, 16_384, false).await?;
-            let mut store = self.store.lock()?;
-            let updated = store.update_settings(&parsed)?;
+            let updated = {
+                let mut store = self.store.lock()?;
+                store.update_settings(&parsed)?
+            };
+            self.metrics
+                .admission
+                .update_max_concurrent(updated.max_concurrent);
             let val = serde_json::to_value(updated).unwrap_or_else(|_| json!({}));
             return Ok(json_response(200, &val, &[]));
         }
 
         if method == Method::GET && path == "/admin/api/diagnostics" {
             let o = self.overview_json()?;
+            let token_prices = self.store.lock()?.runtime_token_prices.to_json();
             return Ok(json_response(
                 200,
                 &json!({
@@ -642,6 +654,7 @@ impl GatewayApp {
                     "metrics": o.get("metrics"),
                     "prefixCache": o.get("prefixCache"),
                     "modelTelemetry": o.get("modelTelemetry"),
+                    "tokenPrices": token_prices,
                     "counts": {
                         "accounts": o.get("accounts").and_then(Value::as_array).map_or(0, Vec::len),
                         "sessions": 0,
@@ -653,6 +666,31 @@ impl GatewayApp {
                 }),
                 &[],
             ));
+        }
+
+        if method == Method::GET && path == "/admin/api/diagnostics/explain" {
+            return self.handle_admin_diagnostics_explain(query);
+        }
+
+        if method == Method::GET && path == "/admin/api/requests" {
+            return self.handle_admin_requests_list(query);
+        }
+
+        if method == Method::GET && path == "/admin/api/requests/export" {
+            return self.handle_admin_requests_export(query);
+        }
+
+        if method == Method::GET
+            && let Some(req_id) = path.strip_prefix("/admin/api/requests/")
+            && !req_id.is_empty()
+            && !req_id.contains('/')
+        {
+            return self.handle_admin_request_by_id(req_id);
+        }
+
+        if method == Method::POST && path == "/admin/api/reload" {
+            let report = self.reload_env().await?;
+            return Ok(json_response(200, &report, &[]));
         }
 
         if method == Method::POST && path == "/admin/api/setup-clients" {
@@ -820,15 +858,14 @@ impl GatewayApp {
                 usize::try_from(s.max_body_bytes).unwrap_or(usize::MAX)
             };
             let parsed = read_json_object(headers, body, limit, false).await?;
-            return self
-                .render_chat_or_responses(
-                    "chat",
-                    "/admin/api/playground",
-                    &parsed,
-                    &ApiGrant::unrestricted(),
-                    None,
-                )
-                .await;
+            return Box::pin(self.render_chat_or_responses(
+                "chat",
+                "/admin/api/playground",
+                &parsed,
+                &ApiGrant::unrestricted(),
+                None,
+            ))
+            .await;
         }
 
         Err(GatewayFault::new("ENDPOINT_NOT_FOUND", 404))

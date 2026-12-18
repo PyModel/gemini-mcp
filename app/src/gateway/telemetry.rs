@@ -4,130 +4,68 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
-use tokio::sync::Notify;
 
+use crate::gateway::admission::{AdmissionQueue, OwnedActiveGuard};
 use crate::gateway::error::GatewayFault;
-use crate::gateway::streaming::OwnedActiveGuard;
 
-/// Process-wide concurrency admission counters and bounded FIFO queue waiter (`A-007`, `A-013`).
-#[derive(Debug, Default)]
+/// Process-wide concurrency admission counters backed by a fair per-owner round-robin
+/// [`AdmissionQueue`] (`A-007`, `A-013`, `Wave 2`).
+#[derive(Debug)]
 pub(crate) struct GatewayMetrics {
+    pub admission: AdmissionQueue,
     pub active: Arc<AtomicU64>,
-    pub pending_queue: AtomicU64,
-    pub slot_freed: Arc<Notify>,
-    pub shutting_down: Arc<AtomicBool>,
-    pub shutdown_notify: Arc<Notify>,
     pub total_requests: AtomicU64,
     pub total_errors: Arc<AtomicU64>,
 }
 
-struct PendingQueueGuard<'a>(&'a AtomicU64);
-
-impl Drop for PendingQueueGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+impl Default for GatewayMetrics {
+    fn default() -> Self {
+        let admission = AdmissionQueue::new();
+        Self {
+            active: admission.active_counter(),
+            admission,
+            total_requests: AtomicU64::new(0),
+            total_errors: Arc::new(AtomicU64::new(0)),
+        }
     }
 }
 
 impl GatewayMetrics {
     /// Signals graceful shutdown and wakes all queued waiters immediately.
     pub(crate) fn mark_shutting_down(&self) {
-        self.shutting_down.store(true, Ordering::Release);
-        self.shutdown_notify.notify_waiters();
+        self.admission.mark_shutting_down();
     }
 
-    /// Acquires one execution slot immediately or waits up to `queue_wait_ms` inside a
-    /// bounded `queue_max_pending` queue (`A-013`). Immediately rejects with `503 SERVER_SHUTDOWN`
-    /// if the gateway is draining.
+    /// Acquires one execution slot immediately or waits fairly up to `queue_wait_ms` inside a
+    /// bounded `queue_max_pending` round-robin queue (`A-013`, `Wave 2`).
     pub(crate) async fn acquire_slot(
         &self,
+        owner: &str,
         max_concurrent: u64,
         queue_wait_ms: u64,
         queue_max_pending: u64,
     ) -> Result<OwnedActiveGuard, GatewayFault> {
-        if self.shutting_down.load(Ordering::Acquire) {
-            return Err(GatewayFault::new("SERVER_SHUTDOWN", 503));
-        }
-        let try_take = || {
-            let mut cur = self.active.load(Ordering::Acquire);
-            while cur < max_concurrent {
-                match self.active.compare_exchange_weak(
-                    cur,
-                    cur + 1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        self.total_requests.fetch_add(1, Ordering::Relaxed);
-                        return Some(OwnedActiveGuard::new(
-                            Arc::clone(&self.active),
-                            Arc::clone(&self.slot_freed),
-                        ));
-                    }
-                    Err(obs) => cur = obs,
-                }
-            }
-            None
-        };
-        if self.pending_queue.load(Ordering::Acquire) == 0
-            && let Some(guard) = try_take()
-        {
-            return Ok(guard);
-        }
-        if queue_wait_ms == 0 {
-            return Err(GatewayFault::new("MAX_CONCURRENT_REQUESTS", 429));
-        }
-        let mut q = self.pending_queue.load(Ordering::Acquire);
-        loop {
-            if q >= queue_max_pending {
-                return Err(GatewayFault::new("MAX_CONCURRENT_REQUESTS", 429));
-            }
-            match self.pending_queue.compare_exchange_weak(
-                q,
-                q + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(obs) => q = obs,
-            }
-        }
-        let _pending_guard = PendingQueueGuard(&self.pending_queue);
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(queue_wait_ms);
-        loop {
-            // Register waiter before try_take() so concurrent drops never coalesce into a lost wakeup (`A-004`).
-            let notified = self.slot_freed.notified();
-            let shutdown_woken = self.shutdown_notify.notified();
-            tokio::pin!(notified);
-            tokio::pin!(shutdown_woken);
-            notified.as_mut().enable();
-            shutdown_woken.as_mut().enable();
-            if self.shutting_down.load(Ordering::Acquire) {
-                return Err(GatewayFault::new("SERVER_SHUTDOWN", 503));
-            }
-            if let Some(guard) = try_take() {
-                return Ok(guard);
-            }
-            tokio::select! {
-                biased;
-                () = shutdown_woken => {
-                    return Err(GatewayFault::new("SERVER_SHUTDOWN", 503));
-                }
-                res = tokio::time::timeout_at(deadline, notified) => {
-                    if res.is_err() {
-                        return Err(GatewayFault::new("MAX_CONCURRENT_REQUESTS", 429));
-                    }
-                }
-            }
-        }
+        let guard = self
+            .admission
+            .acquire(owner, max_concurrent, queue_wait_ms, queue_max_pending)
+            .await?;
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        Ok(guard)
+    }
+
+    /// Waits until all active slots have been released.
+    pub(crate) async fn wait_idle(&self) {
+        self.admission.wait_idle().await;
     }
 }
 
-const MAX_REQUEST_SAMPLES: usize = 200;
+const DEFAULT_REQUEST_SAMPLES: usize = 200;
+const MIN_REQUEST_SAMPLES: usize = 50;
+const MAX_REQUEST_SAMPLES_CAP: usize = 5_000;
 const MAX_FAILOVER_SAMPLES: usize = 100;
 const MAX_AUDIT_SAMPLES: usize = 100;
 
@@ -163,7 +101,7 @@ pub fn now_iso() -> String {
     format_unix_secs_iso(secs)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RequestSample {
     pub id: String,
     pub at: String,
@@ -173,6 +111,60 @@ pub struct RequestSample {
     pub status: u16,
     pub duration_ms: u64,
     pub error_code: Option<String>,
+    pub stream: Option<bool>,
+    pub ttfb_ms: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub estimated_cost_usd: Option<f64>,
+    pub key_id: Option<Box<str>>,
+}
+
+impl RequestSample {
+    /// Serializes this sample to camelCase JSON, omitting unset optional fields.
+    #[must_use]
+    pub fn to_json(&self, media_diagnostics: Option<&Value>) -> Value {
+        let mut obj = Map::new();
+        obj.insert("id".into(), Value::String(self.id.clone()));
+        obj.insert("at".into(), Value::String(self.at.clone()));
+        obj.insert("path".into(), Value::String(self.path.clone()));
+        obj.insert("model".into(), Value::String(self.model.clone()));
+        obj.insert(
+            "accountId".into(),
+            self.account_id
+                .as_ref()
+                .map_or(Value::Null, |v| Value::String(v.clone())),
+        );
+        obj.insert("status".into(), Value::from(self.status));
+        obj.insert("durationMs".into(), Value::from(self.duration_ms));
+        obj.insert(
+            "errorCode".into(),
+            self.error_code
+                .as_ref()
+                .map_or(Value::Null, |v| Value::String(v.clone())),
+        );
+        if let Some(stream) = self.stream {
+            obj.insert("stream".into(), Value::Bool(stream));
+        }
+        if let Some(ttfb) = self.ttfb_ms {
+            obj.insert("ttfbMs".into(), Value::from(ttfb));
+        }
+        if let Some(inp) = self.input_tokens {
+            obj.insert("inputTokens".into(), Value::from(inp));
+        }
+        if let Some(out) = self.output_tokens {
+            obj.insert("outputTokens".into(), Value::from(out));
+        }
+        if let Some(cost) = self.estimated_cost_usd {
+            obj.insert("estimatedCostUsd".into(), Value::from(cost));
+        }
+        if let Some(ref kid) = self.key_id {
+            obj.insert("keyId".into(), Value::String(kid.to_string()));
+        }
+        if let Some(diag) = media_diagnostics {
+            obj.insert("mediaDiagnostics".into(), diag.clone());
+        }
+        Value::Object(obj)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -348,9 +340,10 @@ struct StoredRequestSample {
     media_diagnostics: Option<Value>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TelemetryStore {
     requests: VecDeque<StoredRequestSample>,
+    max_requests: usize,
     failovers: VecDeque<FailoverSample>,
     audit: VecDeque<AuditSample>,
     by_model: BTreeMap<String, ModelCounter>,
@@ -361,7 +354,54 @@ pub struct TelemetryStore {
     generic_replies: BTreeMap<&'static str, u64>,
 }
 
+impl Default for TelemetryStore {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_REQUEST_SAMPLES)
+    }
+}
+
 impl TelemetryStore {
+    /// Creates a telemetry store retaining up to `limit` request samples (clamped `50..=5_000`).
+    #[must_use]
+    pub fn with_capacity(limit: usize) -> Self {
+        Self {
+            requests: VecDeque::new(),
+            max_requests: limit.clamp(MIN_REQUEST_SAMPLES, MAX_REQUEST_SAMPLES_CAP),
+            failovers: VecDeque::new(),
+            audit: VecDeque::new(),
+            by_model: BTreeMap::new(),
+            by_account: BTreeMap::new(),
+            audit_seq: 0,
+            generic_replies: BTreeMap::new(),
+        }
+    }
+
+    /// Resolves `GATEWAY_TELEMETRY_HISTORY` (default 200, clamped `50..=5_000`).
+    #[must_use]
+    pub fn capacity_from_env(env: &crate::gateway::environment::EnvSnapshot) -> usize {
+        env.get("GATEWAY_TELEMETRY_HISTORY")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map_or(DEFAULT_REQUEST_SAMPLES, |v| {
+                v.clamp(MIN_REQUEST_SAMPLES, MAX_REQUEST_SAMPLES_CAP)
+            })
+    }
+
+    /// Updates the maximum retained request sample count, trimming oldest entries if lowered.
+    pub fn set_capacity(&mut self, limit: usize) {
+        self.max_requests = limit.clamp(MIN_REQUEST_SAMPLES, MAX_REQUEST_SAMPLES_CAP);
+        while self.requests.len() > self.max_requests {
+            self.requests.pop_back();
+        }
+    }
+
+    /// Returns a cloned snapshot of stored request samples (newest first).
+    #[must_use]
+    pub fn request_samples(&self) -> Vec<(RequestSample, Option<Value>)> {
+        self.requests
+            .iter()
+            .map(|e| (e.sample.clone(), e.media_diagnostics.clone()))
+            .collect()
+    }
     fn adjust_in_flight(&mut self, model: &str, account_id: Option<&str>, delta: i8) {
         let entry = self.by_model.entry(model.to_string()).or_default();
         if delta > 0 {
@@ -457,7 +497,7 @@ impl TelemetryStore {
             sample,
             media_diagnostics,
         });
-        while self.requests.len() > MAX_REQUEST_SAMPLES {
+        while self.requests.len() > self.max_requests {
             self.requests.pop_back();
         }
     }
@@ -504,32 +544,7 @@ impl TelemetryStore {
     pub fn requests_json(&self) -> Vec<Value> {
         self.requests
             .iter()
-            .map(|entry| {
-                let r = &entry.sample;
-                let mut obj = Map::new();
-                obj.insert("id".into(), Value::String(r.id.clone()));
-                obj.insert("at".into(), Value::String(r.at.clone()));
-                obj.insert("path".into(), Value::String(r.path.clone()));
-                obj.insert("model".into(), Value::String(r.model.clone()));
-                obj.insert(
-                    "accountId".into(),
-                    r.account_id
-                        .as_ref()
-                        .map_or(Value::Null, |v| Value::String(v.clone())),
-                );
-                obj.insert("status".into(), Value::from(r.status));
-                obj.insert("durationMs".into(), Value::from(r.duration_ms));
-                obj.insert(
-                    "errorCode".into(),
-                    r.error_code
-                        .as_ref()
-                        .map_or(Value::Null, |v| Value::String(v.clone())),
-                );
-                if let Some(ref diag) = entry.media_diagnostics {
-                    obj.insert("mediaDiagnostics".into(), diag.clone());
-                }
-                Value::Object(obj)
-            })
+            .map(|entry| entry.sample.to_json(entry.media_diagnostics.as_ref()))
             .collect()
     }
 
@@ -575,6 +590,24 @@ impl TelemetryStore {
         (
             durs.get(last / 2).copied(),
             durs.get(last * 95 / 100).copied(),
+        )
+    }
+
+    #[must_use]
+    pub fn ttft_percentiles(&self) -> (Option<u64>, Option<u64>) {
+        let mut ttfts: Vec<u64> = self
+            .requests
+            .iter()
+            .filter_map(|r| r.sample.ttfb_ms)
+            .collect();
+        if ttfts.is_empty() {
+            return (None, None);
+        }
+        ttfts.sort_unstable();
+        let last = ttfts.len() - 1;
+        (
+            ttfts.get(last / 2).copied(),
+            ttfts.get(last * 95 / 100).copied(),
         )
     }
 
@@ -642,6 +675,7 @@ mod tests {
                 status: 200,
                 duration_ms: ms,
                 error_code: None,
+                ..Default::default()
             });
         }
         assert_eq!(store.latency_percentiles(), (Some(200), Some(300)));
