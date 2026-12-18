@@ -347,8 +347,10 @@ Write client configs atomically without wiping your existing entries:
 ```bash
 gemini-gateway setup-clients --all
 # Or pick specific clients:
-# gemini-gateway setup-clients --pi --opencode --codex --claude --cursor --relay
+# gemini-gateway setup-clients --pi --opencode --codex --claude --cursor --relay --ocr
 # gemini-gateway setup-clients --opencode --use-env-ref
+# Open Code Review: add the gemini-mcp provider (gemini-neon-high) and make it OCR's default:
+# gemini-gateway setup-clients --ocr
 # Remove managed entries cleanly:
 # gemini-gateway setup-clients --all --remove
 ```
@@ -572,7 +574,7 @@ During outages the upstream can answer with a canned sentence, such as "I seem t
 | `gemini-gateway stop` / `restart` | Stop or restart background daemon via `gateway.pid` |
 | `gemini-gateway login [--label NAME] [--url ORIGIN] [--accept-terms\|--no-accept-terms]` | Interactive Google OAuth sign-in (loopback or callback URL paste) |
 | `gemini-gateway create-key [LABEL]` | Create and print a caller `gsk_` API key (server stopped) |
-| `gemini-gateway setup-clients [--pi\|--opencode\|--codex\|--claude\|--cursor\|--relay\|--all] [--remove] [--use-env-ref]` | Write or remove client configs atomically |
+| `gemini-gateway setup-clients [--pi\|--opencode\|--codex\|--claude\|--cursor\|--relay\|--ocr\|--all] [--remove] [--use-env-ref]` | Write or remove client configs atomically |
 | `gemini-gateway launch <claude\|codex\|opencode\|pi> [--model M] [-- args...]` | One-session client launcher without modifying dotfiles |
 | `gemini-gateway chat [PROMPT] [-m MODEL] [-f FILE] [-i IMG] [--pdf PDF] [--json]` | One-shot chat request with optional file, image, or PDF attachments |
 | `gemini-gateway image [PROMPT] [-r/-i IMAGE]... [-a RATIO] [-m MODEL] [-o PATH\|-] [--force] [--json]` | Nano Banana image generation and editing |

@@ -48,7 +48,7 @@ const HELP_TEXT: &str = r"Gemini-mcp · Native Direct Gateway
   gemini-gateway status         Readiness check (/ready; never invokes a model)
   gemini-gateway mcp            Stdio MCP bridge to the local gateway's POST /mcp endpoint
   gemini-gateway create-key LABEL  Print a new API key ONCE (server stopped)
-  gemini-gateway setup-clients [--pi] [--opencode] [--codex] [--claude] [--cursor] [--relay] [--all] [--remove] [--use-env-ref] [--url ORIGIN] [--key KEY]  Auto-configure or clean up clients
+  gemini-gateway setup-clients [--pi] [--opencode] [--codex] [--claude] [--cursor] [--relay] [--ocr] [--all] [--remove] [--use-env-ref] [--url ORIGIN] [--key KEY]  Auto-configure or clean up clients
   gemini-gateway native-youtube [on|off|default|status]  Inspect or set Native YouTube toggle (mutations require server stopped)
   gemini-gateway --version      Print package version
   Admin password: edit untracked .env GATEWAY_ADMIN_PASSWORD and restart (no state-password reset)

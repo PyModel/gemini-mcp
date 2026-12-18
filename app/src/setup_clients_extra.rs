@@ -1,6 +1,7 @@
 //! Extended client auto-configuration (`G-10`): Codex (`~/.codex/config.toml`),
 //! Claude Code (`~/.claude/settings.json` + `~/.claude.json`), Cursor (`~/.cursor/mcp.json`),
-//! Gemini relay subagent pack (`--relay`), and clean `--remove` rollback across all clients.
+//! Gemini relay subagent pack (`--relay`), Open Code Review (`~/.opencodereview/config.json`,
+//! `--ocr`), and clean `--remove` rollback across all clients.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -15,6 +16,12 @@ use crate::setup_clients::{SetupOptions, apply_setup_clients};
 
 const CODEX_BEGIN_MARKER: &str = "# BEGIN GEMINI-MCP";
 const CODEX_END_MARKER: &str = "# END GEMINI-MCP";
+/// OCR provider name; `--remove` deletes only this entry and the default it set.
+const OCR_PROVIDER: &str = "gemini-mcp";
+/// Neon at high effort: the `-high` alias carries the default thinking level (`G-11`).
+const OCR_MODEL: &str = "gemini-neon-high";
+/// Long reviews at high effort outlast OCR's default request timeout.
+const OCR_TIMEOUT_SECS: u64 = 900;
 const RELAY_AGENT_MD: &str = r"---
 name: gemini-relay
 description: Delegate heavy reasoning, large-context synthesis, or web search to the local Gemini-mcp gateway via ask_gemini and async gemini_task_* tools.
@@ -45,6 +52,7 @@ pub struct ExtraSetupRequest {
     pub claude: bool,
     pub cursor: bool,
     pub relay: bool,
+    pub ocr: bool,
     pub pi: bool,
     pub opencode: bool,
     pub use_env_ref: bool,
@@ -53,7 +61,7 @@ pub struct ExtraSetupRequest {
     pub home_dir: PathBuf,
 }
 
-/// Parses `gemini-gateway setup-clients [--pi] [--opencode] [--codex] [--claude] [--cursor] [--relay] [--all] [--remove] [--use-env-ref] [--url ORIGIN] [--key KEY]`
+/// Parses `gemini-gateway setup-clients [--pi] [--opencode] [--codex] [--claude] [--cursor] [--relay] [--ocr] [--all] [--remove] [--use-env-ref] [--url ORIGIN] [--key KEY]`
 /// and updates or cleans up the target client configuration files atomically (`G-10`).
 pub fn run_setup_clients(
     args: &[String],
@@ -67,6 +75,7 @@ pub fn run_setup_clients(
     let mut claude = false;
     let mut cursor = false;
     let mut relay = false;
+    let mut ocr = false;
     let mut remove_mode = false;
     let mut use_env_ref = false;
     let state_settings = StateStore::open(&data_dir, admin_pw.as_deref(), OpenMode::OpenExisting)
@@ -130,6 +139,10 @@ pub fn run_setup_clients(
                 relay = true;
                 tail
             }
+            ("--ocr", _) => {
+                ocr = true;
+                tail
+            }
             ("--remove", _) => {
                 remove_mode = true;
                 tail
@@ -140,6 +153,7 @@ pub fn run_setup_clients(
                 codex = true;
                 claude = true;
                 cursor = true;
+                ocr = true;
                 tail
             }
             ("--use-env-ref", _) => {
@@ -157,7 +171,7 @@ pub fn run_setup_clients(
             _ => return Err(GatewayFault::bad_request("UNSUPPORTED_ARGUMENT")),
         };
     }
-    if !pi && !opencode && !codex && !claude && !cursor && !relay {
+    if !pi && !opencode && !codex && !claude && !cursor && !relay && !ocr {
         pi = true;
         opencode = true;
     }
@@ -171,6 +185,7 @@ pub fn run_setup_clients(
             claude,
             cursor,
             relay,
+            ocr,
             pi,
             opencode,
             use_env_ref,
@@ -193,13 +208,14 @@ pub fn run_setup_clients(
     } else {
         json!({ "ok": true, "origin": origin })
     };
-    if codex || claude || cursor || relay {
+    if codex || claude || cursor || relay || ocr {
         let extra = apply_extra_client_setup(&ExtraSetupRequest {
             action: ClientSyncAction::Install,
             codex,
             claude,
             cursor,
             relay,
+            ocr,
             pi: false,
             opencode: false,
             use_env_ref,
@@ -253,6 +269,15 @@ pub fn apply_extra_client_setup(req: &ExtraSetupRequest) -> Result<Value, Gatewa
                 let paths = install_relay_agents(&req.home_dir)?;
                 updated.extend(paths.into_iter().map(|p| p.display().to_string()));
             }
+            if req.ocr {
+                let p = install_ocr(
+                    &req.home_dir,
+                    origin,
+                    req.api_key.as_deref(),
+                    req.use_env_ref,
+                )?;
+                updated.push(p.display().to_string());
+            }
         }
         ClientSyncAction::Remove => {
             if req.codex
@@ -288,6 +313,11 @@ pub fn apply_extra_client_setup(req: &ExtraSetupRequest) -> Result<Value, Gatewa
             }
             if req.opencode
                 && let Some(p) = remove_opencode(&req.home_dir)?
+            {
+                removed.push(p.display().to_string());
+            }
+            if req.ocr
+                && let Some(p) = remove_ocr(&req.home_dir)?
             {
                 removed.push(p.display().to_string());
             }
@@ -682,4 +712,85 @@ fn remove_opencode(home: &Path) -> Result<Option<PathBuf>, GatewayFault> {
         return Ok(Some(p));
     }
     Ok(None)
+}
+
+fn ocr_config_path(home: &Path) -> PathBuf {
+    home.join(".opencodereview").join("config.json")
+}
+
+/// Adds the `gemini-mcp` OCR custom provider (`OpenAI` protocol, Neon at high effort) and makes
+/// it OCR's default. Keeps every other provider and any extra field of the managed entry, such as
+/// a user-chosen `timeout_sec`. Without an inline key, OCR reads `GEMINI_GATEWAY_API_KEY` from
+/// its environment through `api_key_cmd`.
+fn install_ocr(
+    home: &Path,
+    origin: &str,
+    api_key: Option<&str>,
+    use_env_ref: bool,
+) -> Result<PathBuf, GatewayFault> {
+    let path = ocr_config_path(home);
+    let mut doc = read_json_map(&path)?;
+    let providers = doc
+        .entry("custom_providers".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| GatewayFault::bad_request("INVALID_CLIENT_JSON"))?;
+    let entry = providers
+        .entry(OCR_PROVIDER.to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| GatewayFault::bad_request("INVALID_CLIENT_JSON"))?;
+    entry.insert("url".into(), Value::String(format!("{origin}/v1")));
+    entry.insert("protocol".into(), Value::String("openai".into()));
+    entry.insert("model".into(), Value::String(OCR_MODEL.into()));
+    entry
+        .entry("timeout_sec".to_string())
+        .or_insert_with(|| Value::from(OCR_TIMEOUT_SECS));
+    let inline_key = api_key.filter(|k| !use_env_ref && !k.trim().is_empty());
+    if let Some(key) = inline_key {
+        entry.remove("api_key_cmd");
+        entry.insert("api_key".into(), Value::String(key.trim().to_string()));
+    } else {
+        entry.remove("api_key");
+        entry.insert(
+            "api_key_cmd".into(),
+            Value::String("printenv GEMINI_GATEWAY_API_KEY".into()),
+        );
+    }
+    doc.insert("provider".into(), Value::String(OCR_PROVIDER.into()));
+    let txt = serde_json::to_string_pretty(&Value::Object(doc))
+        .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?
+        + "\n";
+    // OCR keeps provider credentials in this file, so it stays private whatever the key source.
+    atomic_write_text(&path, &txt, true)?;
+    Ok(path)
+}
+
+/// Removes the `gemini-mcp` OCR provider, and the default provider only when it still names it.
+fn remove_ocr(home: &Path) -> Result<Option<PathBuf>, GatewayFault> {
+    let path = ocr_config_path(home);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut doc = read_json_map(&path)?;
+    let mut touched = false;
+    if let Some(providers) = doc
+        .get_mut("custom_providers")
+        .and_then(Value::as_object_mut)
+        && providers.remove(OCR_PROVIDER).is_some()
+    {
+        touched = true;
+    }
+    if doc.get("provider").and_then(Value::as_str) == Some(OCR_PROVIDER) {
+        doc.remove("provider");
+        touched = true;
+    }
+    if !touched {
+        return Ok(None);
+    }
+    let txt = serde_json::to_string_pretty(&Value::Object(doc))
+        .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?
+        + "\n";
+    atomic_write_text(&path, &txt, true)?;
+    Ok(Some(path))
 }
