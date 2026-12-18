@@ -5,6 +5,21 @@ Releases follow Semantic Versioning (`0.Y.Z` pre-1.0) automated via Release Plea
 
 > **Disclaimer:** Independent open-source software provided "AS IS" without warranty. Use at your own risk.
 
+## [0.5.0](https://github.com/PyModel/gemini-mcp/compare/v0.4.0...v0.5.0) (2026-12-18)
+
+
+### Features
+
+* adopt wave 1 hardening, transport recovery, and modal close UX ([988485e](https://github.com/PyModel/gemini-mcp/commit/988485e2a0e324810e283e044e618ed9a3493aba))
+* adopt wave 1 hardening, transport recovery, and modal close UX ([86d3ea0](https://github.com/PyModel/gemini-mcp/commit/86d3ea08fd89ae67b5f5eabc5c94a468dc563641))
+* **setup-clients:** add --ocr target for Open Code Review ([ab164aa](https://github.com/PyModel/gemini-mcp/commit/ab164aad8fe40a4c272efb7b238b71cfca434f6c))
+* **setup-clients:** add --ocr target for Open Code Review ([602de1e](https://github.com/PyModel/gemini-mcp/commit/602de1ed6dc09baf0a685cac34d610bace0f9957))
+
+
+### Bug Fixes
+
+* **gateway:** harden OAuth rotation, transport recovery, and media checks ([961cc8e](https://github.com/PyModel/gemini-mcp/commit/961cc8ef977494ca5c449da77db58b162b680970))
+
 ## [0.4.0](https://github.com/PyModel/gemini-mcp/compare/v0.3.0...v0.4.0) (2026-12-17)
 
 
