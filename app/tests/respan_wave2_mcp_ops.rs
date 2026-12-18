@@ -37,6 +37,16 @@ use tokio::sync::Barrier;
 use key_support::{chat, harness, harness_with_env, two_accounts};
 use support::TempDir;
 
+fn isolated_cli_cmd(cwd: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gemini-gateway"));
+    cmd.env_clear().current_dir(cwd);
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        cmd.env("SystemRoot", root);
+    }
+    cmd
+}
+
 #[test]
 fn redaction_and_secret_free_debug_and_formula_escape() {
     let diag = redact_diagnostic(
@@ -154,6 +164,21 @@ async fn cors_preflight_admin_exclusion_and_head_probes() {
         .await;
     assert!(adm.headers().get("access-control-allow-origin").is_none());
 
+    // Dot-segment traversal into /admin/* must never receive CORS headers.
+    let trav = gw
+        .handle_with_remote(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri("/v1/../admin/api/overview")
+                .header("Host", "127.0.0.1:47821")
+                .header("Origin", "https://app.example.com")
+                .body(Body::empty())
+                .unwrap(),
+            None,
+        )
+        .await;
+    assert!(trav.headers().get("access-control-allow-origin").is_none());
+
     // HEAD /health -> 200 empty body; HEAD /ready -> 503 empty body (no accounts).
     let hh = gw
         .handle_with_remote(
@@ -192,6 +217,26 @@ async fn cors_preflight_admin_exclusion_and_head_probes() {
             .unwrap()
             .is_empty()
     );
+
+    // HEAD /ready with rejected Host -> 403 empty body.
+    let hr_bad = gw
+        .handle_with_remote(
+            axum::http::Request::builder()
+                .method("HEAD")
+                .uri("/ready")
+                .header("Host", "evil.example.com")
+                .body(Body::empty())
+                .unwrap(),
+            None,
+        )
+        .await;
+    assert_eq!(hr_bad.status(), StatusCode::FORBIDDEN);
+    assert!(
+        axum::body::to_bytes(hr_bad.into_body(), 1024)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -201,7 +246,7 @@ async fn telemetry_export_explain_reload_and_cli_check_models() {
         tmp,
         two_accounts(),
         None,
-        EnvSnapshot::from_pairs([("GATEWAY_TOKEN_PRICES", "gemini-neon=1.0:2.0")]),
+        EnvSnapshot::from_pairs([("GATEWAY_TOKEN_PRICES", "gemini-neon=1.0/2.0")]),
     )
     .await;
     let (_, key) = h.issue_key(&json!({ "label": "k" })).await;
@@ -233,6 +278,11 @@ async fn telemetry_export_explain_reload_and_cli_check_models() {
         )
         .await;
     assert_eq!(st, StatusCode::OK);
+
+    let (st, bad_st) = h
+        .admin("GET", "/admin/api/requests?status=oops", None)
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_st}");
 
     let (st, list) = h
         .admin("GET", "/admin/api/requests?status=200&limit=10", None)
@@ -288,8 +338,7 @@ async fn telemetry_export_explain_reload_and_cli_check_models() {
     assert_eq!(st, StatusCode::OK, "{rel}");
 
     // CLI check --json and models --json against temp GATEWAY_DATA_DIR.
-    let bin = env!("CARGO_BIN_EXE_gemini-gateway");
-    let chk = Command::new(bin)
+    let chk = isolated_cli_cmd(h.tmp.path())
         .args(["check", "--json"])
         .env("GATEWAY_DATA_DIR", h.tmp.path().join("state"))
         .output()
@@ -298,7 +347,7 @@ async fn telemetry_export_explain_reload_and_cli_check_models() {
     let chk_j: Value = serde_json::from_slice(&chk.stdout).unwrap();
     assert!(chk_j.is_object());
 
-    let mods = Command::new(bin)
+    let mods = isolated_cli_cmd(h.tmp.path())
         .args(["models", "--json"])
         .env("GATEWAY_DATA_DIR", h.tmp.path().join("state"))
         .output()
@@ -306,6 +355,36 @@ async fn telemetry_export_explain_reload_and_cli_check_models() {
     assert!(mods.status.success(), "{:?}", mods.stderr);
     let mods_j: Value = serde_json::from_slice(&mods.stdout).unwrap();
     assert!(mods_j.is_object());
+
+    let mods_txt = isolated_cli_cmd(h.tmp.path())
+        .args(["models"])
+        .env("GATEWAY_DATA_DIR", h.tmp.path().join("state"))
+        .env("GATEWAY_TOKEN_PRICES", "gemini-neon=1.0/2.0")
+        .output()
+        .unwrap();
+    assert!(mods_txt.status.success(), "{:?}", mods_txt.stderr);
+    let mods_out = String::from_utf8(mods_txt.stdout).unwrap();
+    assert!(mods_out.contains("price=$1/2/1M"), "{mods_out}");
+
+    let corrupt_dir = h.tmp.path().join("corrupt-state");
+    std::fs::create_dir_all(&corrupt_dir).unwrap();
+    std::fs::write(corrupt_dir.join("state.json"), "{not-json").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&corrupt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(
+            corrupt_dir.join("state.json"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    let corrupt_mods = isolated_cli_cmd(h.tmp.path())
+        .args(["models"])
+        .env("GATEWAY_DATA_DIR", &corrupt_dir)
+        .output()
+        .unwrap();
+    assert!(!corrupt_mods.status.success());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -537,7 +616,15 @@ async fn mcp_sessions_isolation_replay_annotations_cancellation_and_stdio_cleanu
 
     // Wait until upstream sees the turn.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while h.upstream.turns().is_empty() && tokio::time::Instant::now() < deadline {
+    while h.upstream.turns().is_empty() {
+        assert!(
+            !in_flight.is_finished(),
+            "in-flight MCP request exited before reaching upstream"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for upstream turn"
+        );
         tokio::task::yield_now().await;
     }
 
@@ -650,7 +737,7 @@ async fn mcp_sessions_isolation_replay_annotations_cancellation_and_stdio_cleanu
     let srv = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    let mut child = Command::new(env!("CARGO_BIN_EXE_gemini-gateway"))
+    let mut child = isolated_cli_cmd(h.tmp.path())
         .arg("mcp")
         .env("GEMINI_GATEWAY_URL", format!("http://{addr}"))
         .stdin(Stdio::piped())

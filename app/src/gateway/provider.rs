@@ -2,7 +2,7 @@
 //! single-deadline budget enforcement, centralized multi-account failover & downgrade backoff,
 //! tool-choice & structured-output validation, and telemetry/audit integration.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -17,7 +17,7 @@ pub use crate::gateway::image_gen::{
     GeneratedImage, MAX_GENERATED_IMAGE_BYTES, execute_image_generation,
     validate_generated_image_url,
 };
-use crate::gateway::media_turn::{DEFAULT_CLEANUP_TIMEOUT, delete_native_conversation};
+use crate::gateway::media_turn::{ConversationCleanupGuard, DEFAULT_CLEANUP_TIMEOUT};
 use crate::gateway::media_upload::{ResolvedAttachments, is_stale_blob_rejection};
 use crate::gateway::native_tool_diag::{
     MAX_NATIVE_TOOL_PROMPT_BYTES, NativeToolMode, NativeToolTurnTracker, native_search_instruction,
@@ -304,7 +304,7 @@ pub(crate) fn prepare_chat_turn(
 #[expect(clippy::too_many_arguments, reason = "internal execution pipeline")]
 pub async fn execute_chat_turn(
     store_mu: &Mutex<StateStore>,
-    accounts_mu: &Mutex<AccountManager>,
+    accounts_mu: &Arc<Mutex<AccountManager>>,
     telemetry_mu: Option<&Mutex<TelemetryStore>>,
     pool: &AccountPool,
     endpoints: &UpstreamEndpoints,
@@ -404,14 +404,11 @@ pub async fn execute_chat_turn(
                                 );
                                 let retryable = should_failover_fault(&pool.policy, &e);
                                 prev_failed = Some((candidate.id.clone(), e.code.clone()));
-                                retained.record(e, false);
+                                retained.record_open_failure(e, Some(candidate.id.clone()));
                                 if !retryable {
-                                    return Err(turn_err(
-                                        retained.into_fault(),
-                                        Some(candidate.id.clone()),
-                                        attempts,
-                                        failover_events,
-                                    ));
+                                    let (fault, acct) =
+                                        retained.into_pair(Some(candidate.id.clone()));
+                                    return Err(turn_err(fault, acct, attempts, failover_events));
                                 }
                                 break;
                             }
@@ -499,14 +496,11 @@ pub async fn execute_chat_turn(
                                 );
                                 let retryable = should_failover_fault(&pool.policy, &e);
                                 prev_failed = Some((candidate.id.clone(), e.code.clone()));
-                                retained.record(e, false);
+                                retained.record_open_failure(e, Some(candidate.id.clone()));
                                 if !retryable {
-                                    return Err(turn_err(
-                                        retained.into_fault(),
-                                        Some(candidate.id.clone()),
-                                        attempts,
-                                        failover_events,
-                                    ));
+                                    let (fault, acct) =
+                                        retained.into_pair(Some(candidate.id.clone()));
+                                    return Err(turn_err(fault, acct, attempts, failover_events));
                                 }
                                 break;
                             }
@@ -539,6 +533,16 @@ pub async fn execute_chat_turn(
                         NativeToolMode::Google
                     })
                 });
+            let mut yt_cleanup = normalized.native_youtube.then(|| {
+                ConversationCleanupGuard::new(
+                    Arc::clone(accounts_mu),
+                    prep.profile.clone(),
+                    CandidateAccount::clone(candidate),
+                    endpoints.clone(),
+                    DEFAULT_CLEANUP_TIMEOUT,
+                    env.clone(),
+                )
+            });
             let mut stream_err = None;
             let mut hit_eof = false;
             let mut partial_fallback = false;
@@ -582,6 +586,9 @@ pub async fn execute_chat_turn(
                                 }
                                 if let Some(ref mut tracker) = native_tracker {
                                     tracker.observe_frame(frame);
+                                    if let Some(ref mut g) = yt_cleanup {
+                                        g.set(tracker.cleanup_conversation_id());
+                                    }
                                 }
                                 match decode_process_query_frame(frame) {
                                     Ok(Some(decoded)) => {
@@ -753,26 +760,9 @@ pub async fn execute_chat_turn(
 
             // Best-effort DeleteConversation cleanup for non-temporary native_youtube turns on both
             // success and error paths.
-            let yt_cleaned_up = if normalized.native_youtube
-                && let Some(cid) = native_tracker
-                    .as_ref()
-                    .and_then(NativeToolTurnTracker::cleanup_conversation_id)
-                    .map(str::to_string)
-            {
-                Some(
-                    delete_native_conversation(
-                        accounts_mu,
-                        prep.profile.as_ref(),
-                        candidate,
-                        endpoints,
-                        &cid,
-                        DEFAULT_CLEANUP_TIMEOUT,
-                        env,
-                    )
-                    .await,
-                )
-            } else {
-                None
+            let yt_cleaned_up = match yt_cleanup {
+                Some(g) => g.finish_now().await,
+                None => None,
             };
 
             if let Some(e) = stream_err {
@@ -837,14 +827,10 @@ pub async fn execute_chat_turn(
                     pool.stats()
                         .record_provider_failure(&candidate.id, normalized.model.id, &e);
                     prev_failed = Some((candidate.id.clone(), e.code.clone()));
-                    retained.record(e, true);
+                    retained.record(e, Some(candidate.id.clone()), true);
                     if !retryable {
-                        return Err(turn_err(
-                            retained.into_fault(),
-                            Some(candidate.id.clone()),
-                            attempts,
-                            failover_events,
-                        ));
+                        let (fault, acct) = retained.into_pair(Some(candidate.id.clone()));
+                        return Err(turn_err(fault, acct, attempts, failover_events));
                     }
                     break;
                 }
@@ -971,10 +957,6 @@ pub async fn execute_chat_turn(
         }
     }
 
-    Err(turn_err(
-        retained.into_fault(),
-        last_account_id,
-        attempts,
-        failover_events,
-    ))
+    let (fault, acct) = retained.into_pair(last_account_id);
+    Err(turn_err(fault, acct, attempts, failover_events))
 }

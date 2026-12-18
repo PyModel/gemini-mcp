@@ -51,6 +51,38 @@ fn is_url_like(token: &str) -> bool {
         || lower.contains('@') && lower.contains('/')
 }
 
+enum AuthTokenKind {
+    None,
+    RedactSelf,
+    RedactSelfAndNext,
+}
+
+fn classify_auth_token(trimmed_lower: &str) -> AuthTokenKind {
+    let candidate = trimmed_lower
+        .strip_prefix("authorization:")
+        .or_else(|| trimmed_lower.strip_prefix("authorization="))
+        .unwrap_or(trimmed_lower);
+    if matches!(candidate, "bearer" | "basic") {
+        return AuthTokenKind::RedactSelfAndNext;
+    }
+    if let Some(rest) = candidate.strip_prefix("bearer") {
+        return if rest == "=" || rest == ":" {
+            AuthTokenKind::RedactSelfAndNext
+        } else {
+            AuthTokenKind::RedactSelf
+        };
+    }
+    if let Some(rest) = candidate.strip_prefix("basic") {
+        if rest == "=" || rest == ":" {
+            return AuthTokenKind::RedactSelfAndNext;
+        }
+        if rest.starts_with('=') || rest.starts_with(':') {
+            return AuthTokenKind::RedactSelf;
+        }
+    }
+    AuthTokenKind::None
+}
+
 /// Redacts credential-like tokens, auth-header values (`Bearer <tok>`, `Basic <tok>`), URL
 /// userinfo/query/fragments, and inline punctuated secrets, then escapes control characters.
 #[must_use]
@@ -70,27 +102,61 @@ pub fn redact_diagnostic(text: &str) -> String {
         let trimmed_lower = lower.trim_matches(|c: char| {
             matches!(c, '"' | '\'' | '(' | ')' | ',' | ';' | ':' | '[' | ']')
         });
-        if matches!(trimmed_lower, "bearer" | "basic") {
-            out.push_str("[REDACTED]");
-            redact_next = true;
-            continue;
+        match classify_auth_token(trimmed_lower) {
+            AuthTokenKind::RedactSelfAndNext => {
+                out.push_str("[REDACTED]");
+                redact_next = true;
+                continue;
+            }
+            AuthTokenKind::RedactSelf => {
+                out.push_str("[REDACTED]");
+                continue;
+            }
+            AuthTokenKind::None => {}
         }
-        if lower.starts_with("http://") || lower.starts_with("https://") {
-            let scrubbed = redact_url(tok);
-            if contains_secret_marker(&scrubbed) {
+        if let Some(idx) = [lower.find("http://"), lower.find("https://")]
+            .into_iter()
+            .flatten()
+            .min()
+            && let Some((prefix, url_and_suffix)) = tok.split_at_checked(idx)
+        {
+            let trimmed = url_and_suffix.trim_end_matches([')', ']', '>', '"', '\'', ',', ';']);
+            let (_, suffix) = url_and_suffix
+                .split_at_checked(trimmed.len())
+                .unwrap_or((trimmed, ""));
+            let scrubbed = redact_url(trimmed);
+            let prefix_lower = prefix.to_ascii_lowercase();
+            let scrubbed_lower = scrubbed.to_ascii_lowercase();
+            if contains_secret_marker(prefix)
+                || contains_secret_query_param(&prefix_lower)
+                || contains_secret_marker(&scrubbed)
+                || contains_secret_query_param(&scrubbed_lower)
+            {
                 out.push_str("[REDACTED]");
             } else {
+                out.push_str(prefix);
                 out.push_str(&scrubbed);
+                out.push_str(suffix);
             }
             continue;
         }
         if is_url_like(tok) {
-            let scrubbed = redact_url(&format!("https://{tok}"));
+            let after_lead = tok.trim_start_matches(['(', '[', '<', '"', '\'']);
+            let lead_len = tok.len().saturating_sub(after_lead.len());
+            let (lead, _) = tok.split_at_checked(lead_len).unwrap_or(("", after_lead));
+            let core = after_lead.trim_end_matches([')', ']', '>', '"', '\'', ',', ';']);
+            let (_, trail) = after_lead
+                .split_at_checked(core.len())
+                .unwrap_or((core, ""));
+            let scrubbed = redact_url(&format!("https://{core}"));
             let stripped = scrubbed.strip_prefix("https://").unwrap_or(&scrubbed);
-            if contains_secret_marker(stripped) {
+            let stripped_lower = stripped.to_ascii_lowercase();
+            if contains_secret_marker(stripped) || contains_secret_query_param(&stripped_lower) {
                 out.push_str("[REDACTED]");
             } else {
+                out.push_str(lead);
                 out.push_str(stripped);
+                out.push_str(trail);
             }
             continue;
         }
@@ -104,13 +170,16 @@ pub fn redact_diagnostic(text: &str) -> String {
 }
 
 fn contains_secret_query_param(lower: &str) -> bool {
-    const KEYS: [&str; 6] = [
+    const KEYS: [&str; 9] = [
         "key=",
         "api_key=",
         "apikey=",
         "token=",
         "access_token=",
         "refresh_token=",
+        "authorization=",
+        "bearer=",
+        "basic=",
     ];
     KEYS.iter().any(|k| {
         lower.starts_with(k) || lower.contains(&format!("?{k}")) || lower.contains(&format!("&{k}"))
@@ -141,5 +210,26 @@ mod tests {
             "hi\\u{1b}[31mred line"
         );
         assert_eq!(escape_controls("a\nb\x1bc"), "a\\nb\\u{1b}c");
+    }
+
+    #[test]
+    fn redacts_wrapped_urls_and_attached_auth_tokens() {
+        assert_eq!(
+            redact_diagnostic("(https://user:pass@example.com/v1)"),
+            "(https://example.com/v1)"
+        );
+        assert_eq!(
+            redact_diagnostic("url=https://u:p@host/p?k=1"),
+            "url=https://host/p"
+        );
+        assert_eq!(redact_diagnostic("Bearer=secret"), "[REDACTED]");
+        assert_eq!(redact_diagnostic("Bearer:secret"), "[REDACTED]");
+        assert_eq!(redact_diagnostic("BearerSecret"), "[REDACTED]");
+        assert_eq!(
+            redact_diagnostic("Authorization:Bearer=secret"),
+            "[REDACTED]"
+        );
+        assert_eq!(redact_diagnostic("Basic=dXNlcjpwYXNz"), "[REDACTED]");
+        assert_eq!(redact_diagnostic("basically fine"), "basically fine");
     }
 }

@@ -645,7 +645,7 @@ pub(crate) async fn emit_chat_terminal_sse(
     can_stream_deltas: bool,
     emitted_text: &str,
     turn: &crate::openai::response::TurnResult,
-) {
+) -> bool {
     let tail = if can_stream_deltas {
         compute_unsent_suffix(&turn.content, emitted_text)
     } else {
@@ -661,7 +661,7 @@ pub(crate) async fn emit_chat_terminal_sse(
             include_usage,
         );
         if !sse.send(evt).await {
-            return;
+            return false;
         }
     }
     for (idx, call) in turn.calls.iter().enumerate() {
@@ -679,14 +679,13 @@ pub(crate) async fn emit_chat_terminal_sse(
             include_usage,
         );
         if !sse.send(Bytes::from(evt)).await {
-            return;
+            return false;
         }
     }
     // A-022: incomplete Chat Completions streams emit the incomplete error marker without `[DONE]`.
     if turn.incomplete {
         let err_line = json!({ "error": turn.output_error, "incomplete": true });
-        sse.send(Bytes::from(format!("data: {err_line}\n\n"))).await;
-        return;
+        return sse.send(Bytes::from(format!("data: {err_line}\n\n"))).await;
     }
     let finish = if turn.calls.is_empty() {
         "stop"
@@ -706,7 +705,7 @@ pub(crate) async fn emit_chat_terminal_sse(
         16,
     );
     if !sse.send(end_evt).await {
-        return;
+        return false;
     }
     if include_usage {
         let usage_chunk = json!({
@@ -721,10 +720,10 @@ pub(crate) async fn emit_chat_terminal_sse(
             .send(Bytes::from(format!("data: {usage_chunk}\n\n")))
             .await
         {
-            return;
+            return false;
         }
     }
-    sse.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
+    sse.send(Bytes::from_static(b"data: [DONE]\n\n")).await
 }
 
 #[cfg(test)]

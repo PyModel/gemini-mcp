@@ -5,6 +5,8 @@
 //! `functionResponse` splitting, `inlineData`/`fileData`/nested `functionResponse.parts`
 //! multimodal extraction, `thinkingConfig`, and `stopSequences`.
 
+use std::collections::HashSet;
+
 use axum::http::HeaderMap;
 use axum::response::Response;
 use serde_json::{Map, Value, json};
@@ -204,12 +206,29 @@ pub(crate) fn translate_vertex_request(
     if contents.is_empty() {
         return Err(GatewayFault::bad_request("MESSAGES_REQUIRED"));
     }
+    let mut used_ids: HashSet<String> = contents
+        .iter()
+        .filter_map(|e| e.get("parts").and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter_map(|po| {
+            po.get("functionCall")
+                .or_else(|| po.get("function_call"))
+                .or_else(|| po.get("functionResponse"))
+                .or_else(|| po.get("function_response"))
+                .and_then(|v| v.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .collect();
     let mut pending_calls: Vec<(String, String, bool)> = Vec::new();
     let mut next_call_seq = 0usize;
     for entry in contents {
         translate_vertex_content_turn(
             entry,
             &mut pending_calls,
+            &mut used_ids,
             &mut next_call_seq,
             &mut messages,
         )?;
@@ -404,42 +423,69 @@ pub(crate) fn translate_vertex_request(
 /// Converts Vertex uppercase schema types (`OBJECT`, `STRING`, `INTEGER`, `NUMBER`, `BOOLEAN`, `ARRAY`)
 /// into standard JSON Schema lowercase types expected by `prompt-tool-schema-rs`.
 fn normalize_vertex_schema_types(v: &Value) -> Value {
-    match v {
-        Value::Object(map) => {
-            let nullable = map
-                .get("nullable")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let mut out = Map::new();
-            for (k, val) in map {
-                if k == "propertyOrdering"
-                    || k == "property_ordering"
-                    || (k == "nullable" && nullable)
-                {
-                    continue;
+    let Value::Object(map) = v else {
+        return v.clone();
+    };
+    let mut out = Map::new();
+    for (k, val) in map {
+        match k.as_str() {
+            "propertyOrdering" | "property_ordering" => {}
+            "type" => {
+                if let Some(s) = val.as_str() {
+                    out.insert(k.clone(), Value::String(s.to_ascii_lowercase()));
+                } else if let Some(arr) = val.as_array() {
+                    let lowered = arr
+                        .iter()
+                        .map(|item| match item.as_str() {
+                            Some(s) => Value::String(s.to_ascii_lowercase()),
+                            None => item.clone(),
+                        })
+                        .collect();
+                    out.insert(k.clone(), Value::Array(lowered));
+                } else {
+                    out.insert(k.clone(), val.clone());
                 }
-                if k == "type"
-                    && let Some(s) = val.as_str()
-                {
-                    let lower = s.to_ascii_lowercase();
-                    if nullable && lower != "null" {
-                        out.insert(k.clone(), json!([lower, "null"]));
-                    } else {
-                        out.insert(k.clone(), Value::String(lower));
-                    }
+            }
+            "properties" | "$defs" | "definitions" | "patternProperties" => {
+                if let Some(props) = val.as_object() {
+                    let mapped = props
+                        .iter()
+                        .map(|(pk, pv)| (pk.clone(), normalize_vertex_schema_types(pv)))
+                        .collect();
+                    out.insert(k.clone(), Value::Object(mapped));
+                } else {
+                    out.insert(k.clone(), val.clone());
+                }
+            }
+            "additionalProperties" | "additionalItems" | "not" => {
+                out.insert(k.clone(), normalize_vertex_schema_types(val));
+            }
+            "items" => {
+                if let Some(arr) = val.as_array() {
+                    out.insert(
+                        k.clone(),
+                        Value::Array(arr.iter().map(normalize_vertex_schema_types).collect()),
+                    );
                 } else {
                     out.insert(k.clone(), normalize_vertex_schema_types(val));
                 }
             }
-            if nullable && !out.contains_key("type") && !out.is_empty() {
-                let inner = Value::Object(out);
-                return json!({ "anyOf": [inner, { "type": "null" }] });
+            "prefixItems" | "anyOf" | "oneOf" | "allOf" => {
+                if let Some(arr) = val.as_array() {
+                    out.insert(
+                        k.clone(),
+                        Value::Array(arr.iter().map(normalize_vertex_schema_types).collect()),
+                    );
+                } else {
+                    out.insert(k.clone(), val.clone());
+                }
             }
-            Value::Object(out)
+            _ => {
+                out.insert(k.clone(), val.clone());
+            }
         }
-        Value::Array(arr) => Value::Array(arr.iter().map(normalize_vertex_schema_types).collect()),
-        _ => v.clone(),
     }
+    Value::Object(out)
 }
 
 fn extract_vertex_text(val: &Value) -> String {
@@ -469,7 +515,7 @@ fn vertex_audio_format_for_mime(mime: &str) -> Option<&'static str> {
     }
 }
 
-fn vertex_media_part_to_openai(part: &Map<String, Value>) -> Option<Value> {
+fn vertex_media_part_to_openai(part: &Map<String, Value>) -> Result<Option<Value>, GatewayFault> {
     if let Some(inline) = part
         .get("inlineData")
         .or_else(|| part.get("inline_data"))
@@ -484,27 +530,27 @@ fn vertex_media_part_to_openai(part: &Map<String, Value>) -> Option<Value> {
             .trim()
             .to_ascii_lowercase();
         if mime == "application/pdf" {
-            return Some(json!({
+            return Ok(Some(json!({
                 "type": "file",
                 "file": { "filename": "document.pdf", "file_data": format!("data:application/pdf;base64,{data}") }
-            }));
+            })));
         }
         if let Some(fmt) = vertex_audio_format_for_mime(&mime) {
-            return Some(json!({
+            return Ok(Some(json!({
                 "type": "input_audio",
                 "input_audio": { "data": data, "format": fmt }
-            }));
+            })));
         }
         if mime.starts_with("video/") {
-            return Some(json!({
+            return Ok(Some(json!({
                 "type": "video_url",
                 "video_url": { "url": format!("data:{mime};base64,{data}") }
-            }));
+            })));
         }
-        return Some(json!({
+        return Ok(Some(json!({
             "type": "image_url",
             "image_url": { "url": format!("data:{mime};base64,{data}") }
-        }));
+        })));
     }
     if let Some(fdata) = part
         .get("fileData")
@@ -523,26 +569,59 @@ fn vertex_media_part_to_openai(part: &Map<String, Value>) -> Option<Value> {
             .trim()
             .to_ascii_lowercase();
         if mime == "application/pdf" {
-            return Some(json!({
+            if !uri.starts_with("data:") {
+                return Err(GatewayFault::bad_request("UNSUPPORTED_DOCUMENT_URL")
+                    .with_public_message(
+                        "Remote document URLs are not supported; pass inlineData or a data: URI instead.",
+                    ));
+            }
+            return Ok(Some(json!({
                 "type": "file",
                 "file": { "filename": "document.pdf", "file_data": uri }
-            }));
+            })));
         }
         if mime.starts_with("video/") {
-            return Some(json!({
+            if !uri.starts_with("data:") {
+                return Err(GatewayFault::bad_request("UNSUPPORTED_VIDEO_URL")
+                    .with_public_message(
+                        "Remote video URLs are not supported; pass inlineData or a data: URI instead.",
+                    ));
+            }
+            return Ok(Some(json!({
                 "type": "video_url",
                 "video_url": { "url": uri }
-            }));
+            })));
         }
         if let Some(fmt) = vertex_audio_format_for_mime(&mime) {
-            return Some(json!({
-                "type": "input_audio",
-                "input_audio": { "data": uri, "format": fmt }
-            }));
+            if let Some((header, b64)) = uri.strip_prefix("data:").and_then(|s| s.split_once(',')) {
+                if !header.ends_with(";base64") || b64.is_empty() {
+                    return Err(GatewayFault::bad_request("INVALID_AUDIO_DATA")
+                        .with_public_message(
+                            "Audio data URIs must use base64 encoding (data:<mime>;base64,<data>).",
+                        ));
+                }
+                return Ok(Some(json!({
+                    "type": "input_audio",
+                    "input_audio": { "data": b64, "format": fmt }
+                })));
+            }
+            if uri.starts_with("data:") {
+                return Err(
+                    GatewayFault::bad_request("INVALID_AUDIO_DATA").with_public_message(
+                        "Audio data URIs must use base64 encoding (data:<mime>;base64,<data>).",
+                    ),
+                );
+            }
+            return Err(GatewayFault::bad_request("UNSUPPORTED_AUDIO_URL")
+                .with_public_message(
+                    "Remote audio URLs are not supported; pass inlineData or a base64 data: URI instead.",
+                ));
         }
-        return Some(json!({ "type": "image_url", "image_url": { "url": uri } }));
+        return Ok(Some(
+            json!({ "type": "image_url", "image_url": { "url": uri } }),
+        ));
     }
-    None
+    Ok(None)
 }
 
 /// Splits Vertex `contents` turns cleanly, including `agy`-style `functionResponse` parts sent
@@ -550,6 +629,7 @@ fn vertex_media_part_to_openai(part: &Map<String, Value>) -> Option<Value> {
 fn translate_vertex_content_turn(
     entry: &Value,
     pending_calls: &mut Vec<(String, String, bool)>,
+    used_ids: &mut HashSet<String>,
     next_call_seq: &mut usize,
     out: &mut Vec<Value>,
 ) -> Result<(), GatewayFault> {
@@ -587,9 +667,13 @@ fn translate_vertex_content_turn(
             {
                 explicit.to_string()
             } else {
-                let generated = format!("call_vtx_{}", *next_call_seq);
-                *next_call_seq = next_call_seq.saturating_add(1);
-                generated
+                loop {
+                    let candidate = format!("call_vtx_{}", *next_call_seq);
+                    *next_call_seq = next_call_seq.saturating_add(1);
+                    if used_ids.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                }
             };
             pending_calls.push((id.clone(), name.to_string(), false));
             let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
@@ -612,7 +696,15 @@ fn translate_vertex_content_turn(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                Some(explicit) => explicit.to_string(),
+                Some(explicit) => {
+                    if let Some(slot) = pending_calls
+                        .iter_mut()
+                        .find(|(cid, _, used)| !*used && cid == explicit)
+                    {
+                        slot.2 = true;
+                    }
+                    explicit.to_string()
+                }
                 None => {
                     if let Some(slot) = pending_calls
                         .iter_mut()
@@ -637,7 +729,7 @@ fn translate_vertex_content_turn(
             if let Some(sub_parts) = fr.get("parts").and_then(Value::as_array) {
                 for sp in sub_parts {
                     if let Some(spo) = sp.as_object()
-                        && let Some(m) = vertex_media_part_to_openai(spo)
+                        && let Some(m) = vertex_media_part_to_openai(spo)?
                     {
                         extra_media.push(m);
                     }
@@ -645,7 +737,7 @@ fn translate_vertex_content_turn(
             }
             continue;
         }
-        if let Some(m) = vertex_media_part_to_openai(po) {
+        if let Some(m) = vertex_media_part_to_openai(po)? {
             content_parts.push(m);
             continue;
         }
@@ -697,6 +789,46 @@ fn translate_vertex_content_turn(
     Ok(())
 }
 
+/// Builds Vertex `usageMetadata`, splitting `thoughtsTokenCount` out of `completion_tokens` so
+/// `promptTokenCount + candidatesTokenCount + thoughtsTokenCount == totalTokenCount`.
+#[must_use]
+pub(crate) fn build_vertex_usage_metadata(input_tokens: u64, turn: &TurnResult) -> Value {
+    let total_out = turn
+        .usage
+        .as_ref()
+        .and_then(|u| u.get("completion_tokens").and_then(Value::as_u64))
+        .unwrap_or(1)
+        .max(1);
+    let raw_thoughts = turn
+        .reasoning_content
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .and_then(|r| {
+            openai_usage_rs::port::estimate_usage(&json!({ "outputBytes": r.len() })).ok()
+        })
+        .and_then(|u| u.get("completion_tokens").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let has_candidate = !turn.content.is_empty() || !turn.calls.is_empty();
+    let max_thoughts = if has_candidate && total_out > 1 {
+        total_out.saturating_sub(1)
+    } else {
+        total_out
+    };
+    let thoughts_toks = raw_thoughts.min(max_thoughts);
+    let candidates_toks = total_out.saturating_sub(thoughts_toks);
+    let mut meta = json!({
+        "promptTokenCount": input_tokens,
+        "candidatesTokenCount": candidates_toks,
+        "totalTokenCount": input_tokens.saturating_add(total_out),
+    });
+    if thoughts_toks > 0
+        && let Some(u) = meta.as_object_mut()
+    {
+        u.insert("thoughtsTokenCount".into(), Value::from(thoughts_toks));
+    }
+    meta
+}
+
 /// Builds a Vertex/Gemini `:generateContent` JSON response payload (`G-08`).
 #[must_use]
 pub(crate) fn build_vertex_generate_json(
@@ -731,27 +863,8 @@ pub(crate) fn build_vertex_generate_json(
             "functionCall": { "id": cid, "name": name, "args": args }
         }));
     }
-    let out_toks = turn
-        .usage
-        .as_ref()
-        .and_then(|u| u.get("completion_tokens").and_then(Value::as_u64))
-        .unwrap_or(1)
-        .max(1);
     let finish_reason = if turn.incomplete { "OTHER" } else { "STOP" };
-    let mut usage_meta = json!({
-        "promptTokenCount": input_tokens,
-        "candidatesTokenCount": out_toks,
-        "totalTokenCount": input_tokens.saturating_add(out_toks)
-    });
-    if let Some(ref th) = turn.reasoning_content
-        && !th.is_empty()
-        && let Some(u) = usage_meta.as_object_mut()
-    {
-        u.insert(
-            "thoughtsTokenCount".into(),
-            Value::from(u64::try_from(th.len().div_ceil(4)).unwrap_or(u64::MAX)),
-        );
-    }
+    let usage_meta = build_vertex_usage_metadata(input_tokens, turn);
     json!({
         "candidates": [{
             "index": 0,

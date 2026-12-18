@@ -225,6 +225,7 @@ impl GatewayApp {
                                 status: e.fault.http_status(),
                                 duration_ms: ms,
                                 error_code: Some(e.fault.code.clone()),
+                                key_id: credit.key_id().map(Box::from),
                                 ..Default::default()
                             },
                             0,
@@ -276,6 +277,7 @@ impl GatewayApp {
                             status: e.fault.http_status(),
                             duration_ms: ms,
                             error_code: Some(e.fault.code.clone()),
+                            key_id: credit.key_id().map(Box::from),
                             ..Default::default()
                         },
                         0,
@@ -341,6 +343,7 @@ impl GatewayApp {
                             status: fail.fault.http_status(),
                             duration_ms: ms,
                             error_code: Some(fail.fault.code.clone()),
+                            key_id: credit.key_id().map(Box::from),
                             ..Default::default()
                         },
                         0,

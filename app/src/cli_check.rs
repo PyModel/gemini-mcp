@@ -10,12 +10,13 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::cli::{CliOutcome, write_cli_output};
-use crate::gateway::account_meta::{fetch_account_quota, fetch_account_subscription};
+use crate::gateway::account_meta::{probe_account_quota, probe_account_subscription};
 use crate::gateway::accounts::AccountManager;
-use crate::gateway::environment::{EnvSnapshot, parse_bool_env};
+use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::generate_timeouts::GenerateTimeouts;
 use crate::gateway::generic_replies::GenericReplies;
+use crate::gateway::http::validate_listener_config;
 use crate::gateway::provider::UpstreamEndpoints;
 use crate::gateway::state::{OpenMode, StateStore, TokenPrices};
 use crate::openai::models::MODEL_SPECS;
@@ -82,34 +83,30 @@ pub async fn run_check_cmd(
     if let Some(ca) = env
         .get("GATEWAY_CA_CERT_FILE")
         .filter(|s| !s.trim().is_empty())
-        && let Err(err) = crate::wire::proxy::load_ca_certs_from_pem_file(Path::new(ca.trim()))
     {
-        issues.push(json!({ "check": "ca_cert_file", "code": err.code }));
+        match crate::wire::proxy::load_ca_certs_from_pem_file(Path::new(ca.trim())) {
+            Ok(certs) => crate::wire::transport::register_extra_ca_certs(certs),
+            Err(err) => issues.push(json!({ "check": "ca_cert_file", "code": err.code })),
+        }
     }
 
-    let host = env
-        .get("GATEWAY_HOST")
-        .or_else(|| store.as_ref().map(|s| s.settings().host))
-        .unwrap_or_else(|| "127.0.0.1".to_string());
-    let allow_remote = parse_bool_env(
-        env.get("GATEWAY_ALLOW_REMOTE").as_deref(),
-        "INVALID_ALLOW_REMOTE",
-    )
-    .unwrap_or(None)
-    .unwrap_or(false);
-    let external = !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
-    if external && !allow_remote {
-        issues.push(json!({
-            "check": "remote_bind",
-            "code": "EXPLICIT_REMOTE_CONFIGURATION_REQUIRED",
-        }));
+    let (base_host, base_port) = store.as_ref().map_or_else(
+        || ("127.0.0.1".to_string(), 47821),
+        |s| {
+            let st = s.settings();
+            (st.host, st.port)
+        },
+    );
+    let admin_required = store.as_ref().map_or_else(
+        || admin_pw.as_deref().is_some_and(|s| !s.trim().is_empty()),
+        |s| s.runtime_admin_required,
+    );
+    let (listener, listener_issues) =
+        validate_listener_config(env, &base_host, base_port, admin_required);
+    for (check, err) in listener_issues {
+        issues.push(json!({ "check": check, "code": err.code }));
     }
-    if external && admin_pw.as_deref().is_none_or(str::is_empty) {
-        issues.push(json!({
-            "check": "remote_admin_password",
-            "code": "ADMIN_PASSWORD_REQUIRED_FOR_REMOTE",
-        }));
-    }
+    let host = listener.host;
 
     let mut online_results: Vec<Value> = Vec::new();
     let mut online_failed = false;
@@ -148,12 +145,12 @@ pub async fn run_check_cmd(
                 let _permit = sem.acquire_owned().await.ok();
                 let sub = tokio::time::timeout(
                     Duration::from_secs(15),
-                    fetch_account_subscription(&s_arc, &a_arc, &ep, &env_c, &id),
+                    probe_account_subscription(&s_arc, &a_arc, &ep, &env_c, &id),
                 )
                 .await;
                 let quota = tokio::time::timeout(
                     Duration::from_secs(15),
-                    fetch_account_quota(&s_arc, &a_arc, &ep, &env_c, &id),
+                    probe_account_quota(&s_arc, &a_arc, &ep, &env_c, &id),
                 )
                 .await;
                 let sub_ok = matches!(sub, Ok(Ok(_)));
@@ -233,10 +230,8 @@ pub fn run_models_cmd(
         }
     }
     let prices = TokenPrices::from_env(env);
-    let mappings = StateStore::open(data_dir, None, OpenMode::OpenExisting)
-        .ok()
-        .and_then(|mut s| s.reload().ok().map(|()| s.data.model_mappings.clone()))
-        .unwrap_or_default();
+    let store = StateStore::open(data_dir, None, OpenMode::OpenExisting)?;
+    let mappings = store.data.model_mappings.clone();
 
     let native: Vec<Value> = MODEL_SPECS
         .iter()
@@ -261,9 +256,12 @@ pub fn run_models_cmd(
         write_cli_output(payload)?;
     } else {
         for s in MODEL_SPECS {
+            let price_suffix = prices.get(s.id).map_or_else(String::new, |p| {
+                format!(", price=${}/{}/1M", p.input, p.output)
+            });
             write_cli_output(format!(
-                "{} (mode={}, context={})",
-                s.id, s.mode_category, s.context_window
+                "{} (mode={}, context={}{})",
+                s.id, s.mode_category, s.context_window, price_suffix
             ))?;
         }
         for m in &mappings {

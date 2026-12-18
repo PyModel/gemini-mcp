@@ -57,6 +57,7 @@ struct LoginAttempt {
 pub struct Security {
     pub secure_cookies: bool,
     pub admin_auth_required: bool,
+    credential_generation: u64,
     sessions: BTreeMap<String, AdminSession>,
     session_order: VecDeque<String>,
     attempts: BTreeMap<String, LoginAttempt>,
@@ -80,6 +81,7 @@ impl Security {
         Self {
             secure_cookies: cookie_security == CookieSecurity::SecureHttps,
             admin_auth_required: auth_mode == AdminAuthMode::Required,
+            credential_generation: 0,
             sessions: BTreeMap::new(),
             session_order: VecDeque::new(),
             attempts: BTreeMap::new(),
@@ -140,13 +142,36 @@ impl Security {
         Ok(())
     }
 
+    #[must_use]
+    pub const fn credential_generation(&self) -> u64 {
+        self.credential_generation
+    }
+
+    /// Updates admin-auth state on reload, rotating `credential_generation` and clearing active
+    /// sessions whenever credentials change or auth transitions from disabled to required.
+    pub fn apply_admin_auth_reload(
+        &mut self,
+        admin_auth_required: bool,
+        credentials_changed: bool,
+    ) {
+        let newly_enabled = !self.admin_auth_required && admin_auth_required;
+        self.admin_auth_required = admin_auth_required;
+        if credentials_changed || newly_enabled {
+            self.credential_generation = self.credential_generation.wrapping_add(1);
+            self.sessions.clear();
+            self.session_order.clear();
+        }
+    }
+
     /// Completes login after out-of-lock password verification.
     pub fn finish_login(
         &mut self,
         remote: &str,
         valid: bool,
+        expected_generation: u64,
     ) -> Result<AdminSession, GatewayFault> {
-        if !valid {
+        if !valid || !self.admin_auth_required || self.credential_generation != expected_generation
+        {
             return Err(GatewayFault::new("INVALID_ADMIN_LOGIN", 401));
         }
         self.attempts.remove(remote);

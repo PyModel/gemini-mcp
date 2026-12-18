@@ -171,6 +171,9 @@ impl CorsConfig {
 /// Returns `true` for API routes eligible for CORS (strictly excluding `/admin/*`).
 #[must_use]
 pub fn is_api_route(path: &str) -> bool {
+    if path.split('/').any(|seg| seg == "." || seg == "..") {
+        return false;
+    }
     if path == "/admin" || path.starts_with("/admin/") {
         return false;
     }

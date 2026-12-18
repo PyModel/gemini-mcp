@@ -23,7 +23,7 @@ use crate::gateway::api_auth::UsageCredit;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::mcp::{McpToolOutcome, json_rpc_error, json_rpc_result};
-use crate::gateway::mcp_sessions::InFlightRequestGuard;
+use crate::gateway::mcp_sessions::{InFlightRequestGuard, McpSessionManager};
 use crate::gateway::mcp_tools::{
     MAX_HTTP_MCP_INLINE_MUSIC_BYTES, MAX_HTTP_MCP_INLINE_VIDEO_BYTES, PreparedMcpTool,
     format_mcp_image_result, format_mcp_music_result, format_mcp_video_result,
@@ -32,7 +32,7 @@ use crate::gateway::music_gen::execute_music_generation_with_limit;
 use crate::gateway::native_tool_diag::format_mcp_citations_markdown;
 use crate::gateway::pool::AccountPool;
 use crate::gateway::provider::{UpstreamEndpoints, execute_chat_turn, execute_image_generation};
-use crate::gateway::state::{StateStore, TokenTally, random_hex};
+use crate::gateway::state::{StateStore, TokenTally};
 use crate::gateway::streaming::OwnedActiveGuard;
 use crate::gateway::streaming_format::SseSender;
 use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample, TelemetryStore, now_iso};
@@ -171,6 +171,7 @@ pub(crate) async fn run_prepared_mcp_tool(
                 status: err.map_or(200, GatewayFault::http_status),
                 duration_ms: elapsed_ms,
                 error_code: err.map(|e| e.code.clone()),
+                key_id: credit.key_id().map(Box::from),
                 ..Default::default()
             },
             u64::try_from(output_bytes).unwrap_or(u64::MAX),
@@ -188,7 +189,7 @@ pub(crate) async fn run_prepared_mcp_tool(
         } => {
             let _model_flight =
                 ModelInFlightGuard::enter(Arc::clone(&telemetry), norm.model.id, None);
-            match execute_chat_turn(
+            match Box::pin(execute_chat_turn(
                 &store,
                 &accounts,
                 Some(&telemetry),
@@ -198,7 +199,7 @@ pub(crate) async fn run_prepared_mcp_tool(
                 &chat_body,
                 &norm,
                 None,
-            )
+            ))
             .await
             {
                 Ok(out) => {
@@ -218,6 +219,7 @@ pub(crate) async fn run_prepared_mcp_tool(
                                 status: 200,
                                 duration_ms: elapsed_ms,
                                 error_code: None,
+                                key_id: credit.key_id().map(Box::from),
                                 ..Default::default()
                             },
                             out.turn.output_bytes(),
@@ -305,6 +307,7 @@ pub(crate) async fn run_prepared_mcp_tool(
                                 status: e.fault.http_status(),
                                 duration_ms: elapsed_ms,
                                 error_code: Some(e.fault.code.clone()),
+                                key_id: credit.key_id().map(Box::from),
                                 ..Default::default()
                             },
                             0,
@@ -317,7 +320,7 @@ pub(crate) async fn run_prepared_mcp_tool(
             }
         }
         PreparedMcpTool::Image(req) => {
-            match execute_image_generation(
+            match Box::pin(execute_image_generation(
                 &store,
                 &accounts,
                 Some(&telemetry),
@@ -325,7 +328,7 @@ pub(crate) async fn run_prepared_mcp_tool(
                 &endpoints,
                 &env,
                 &req,
-            )
+            ))
             .await
             {
                 Ok(img) => match format_mcp_image_result(&img) {
@@ -368,7 +371,7 @@ pub(crate) async fn run_prepared_mcp_tool(
             }
         }
         PreparedMcpTool::Music(req) => {
-            match execute_music_generation_with_limit(
+            match Box::pin(execute_music_generation_with_limit(
                 &store,
                 &accounts,
                 Some(&telemetry),
@@ -377,7 +380,7 @@ pub(crate) async fn run_prepared_mcp_tool(
                 &env,
                 &req,
                 Some(MAX_HTTP_MCP_INLINE_MUSIC_BYTES),
-            )
+            ))
             .await
             {
                 Ok(music) => match format_mcp_music_result(&music, &rpc_id) {
@@ -430,7 +433,7 @@ pub(crate) async fn run_prepared_mcp_tool(
             }
         }
         PreparedMcpTool::Video(req) => {
-            match execute_video_generation(
+            match Box::pin(execute_video_generation(
                 &store,
                 &accounts,
                 Some(&telemetry),
@@ -439,7 +442,7 @@ pub(crate) async fn run_prepared_mcp_tool(
                 &env,
                 &req,
                 MAX_HTTP_MCP_INLINE_VIDEO_BYTES,
-            )
+            ))
             .await
             {
                 Ok(video) => match format_mcp_video_result(&video, &rpc_id) {
@@ -494,6 +497,22 @@ pub(crate) async fn run_prepared_mcp_tool(
     }
 }
 
+/// Session binding used to stamp replayable `id: {sid}:{seq}` SSE frames on stateful `POST /mcp`.
+pub(crate) struct McpStreamSession {
+    pub manager: Arc<McpSessionManager>,
+    pub session_id: String,
+    pub owner: String,
+}
+
+fn format_sse_event_frame(session: Option<&McpStreamSession>, encoded: &str) -> Bytes {
+    session
+        .and_then(|sess| {
+            sess.manager
+                .record_sse_event(&sess.session_id, &sess.owner, encoded)
+        })
+        .unwrap_or_else(|| Bytes::from(format!("event: message\ndata: {encoded}\n\n")))
+}
+
 /// Commits an MCP `200 OK text/event-stream` response immediately, sends `: keepalive` (and
 /// `notifications/progress` if `progress_token` is present) while the tool runs, cancels upstream
 /// work immediately on client disconnect, and emits the final JSON-RPC response as `event: message`.
@@ -501,7 +520,7 @@ pub(crate) fn spawn_mcp_sse_tool_response(
     ctx: McpToolRunContext,
     prepared: PreparedMcpTool,
     progress_token: Option<Value>,
-    session_id: Option<&str>,
+    session: Option<McpStreamSession>,
     keepalive_interval: Duration,
     sse_send_timeout: Duration,
     in_flight: Option<(InFlightRequestGuard, tokio::sync::oneshot::Receiver<()>)>,
@@ -516,21 +535,19 @@ pub(crate) fn spawn_mcp_sse_tool_response(
         .header("X-Content-Type-Options", "nosniff")
         .header("Referrer-Policy", "no-referrer")
         .header("X-Frame-Options", "DENY");
-    if let Some(sid) = session_id {
-        builder = builder.header("Mcp-Session-Id", sid);
+    if let Some(ref sess) = session {
+        builder = builder.header("Mcp-Session-Id", sess.session_id.as_str());
     }
     let response = builder
         .body(Body::from_stream(stream))
         .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
 
     let rpc_id = ctx.rpc_id.clone();
-    let stream_tag = random_hex(8);
     tokio::spawn(async move {
         let (_in_flight_guard, mut cancel_rx) = match in_flight {
             Some((g, rx)) => (Some(g), Some(rx)),
             None => (None, None),
         };
-        let mut event_seq = 0u64;
         if !sse.send(Bytes::from_static(b": connected\n\n")).await {
             return;
         }
@@ -568,10 +585,7 @@ pub(crate) fn spawn_mcp_sse_tool_response(
                             }
                         });
                         if let Ok(encoded) = serde_json::to_string(&note) {
-                            event_seq = event_seq.saturating_add(1);
-                            let frame = Bytes::from(format!(
-                                "id: {stream_tag}:{event_seq}\nevent: message\ndata: {encoded}\n\n"
-                            ));
+                            let frame = format_sse_event_frame(session.as_ref(), &encoded);
                             if !sse.send(frame).await {
                                 return;
                             }
@@ -588,11 +602,8 @@ pub(crate) fn spawn_mcp_sse_tool_response(
             Err(err) => json_rpc_error(rpc_id, -32603, err.format_mcp_error_text()),
         };
         if let Ok(encoded) = serde_json::to_string(&reply) {
-            event_seq = event_seq.saturating_add(1);
             let _ = sse
-                .send(Bytes::from(format!(
-                    "id: {stream_tag}:{event_seq}\nevent: message\ndata: {encoded}\n\n"
-                )))
+                .send(format_sse_event_frame(session.as_ref(), &encoded))
                 .await;
         }
     });

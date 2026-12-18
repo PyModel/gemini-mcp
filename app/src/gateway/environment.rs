@@ -78,12 +78,16 @@ pub fn current_euid() -> Option<u32> {
 #[derive(Clone, Default)]
 pub struct EnvSnapshot {
     dotenv: BTreeMap<String, String>,
+    isolated: bool,
 }
 
 impl fmt::Debug for EnvSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let keys: Vec<&str> = self.dotenv.keys().map(String::as_str).collect();
-        f.debug_struct("EnvSnapshot").field("keys", &keys).finish()
+        f.debug_struct("EnvSnapshot")
+            .field("keys", &keys)
+            .field("isolated", &self.isolated)
+            .finish()
     }
 }
 
@@ -100,13 +104,18 @@ impl EnvSnapshot {
         for (k, v) in pairs {
             dotenv.insert(k.into(), v.into());
         }
-        Self { dotenv }
+        Self {
+            dotenv,
+            isolated: true,
+        }
     }
 
-    /// Returns process env value if present (even empty), otherwise `.env` value.
+    /// Returns process env value if present (unless isolated), otherwise `.env` value.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<String> {
-        if let Ok(val) = std::env::var(key) {
+        if !self.isolated
+            && let Ok(val) = std::env::var(key)
+        {
             return Some(val);
         }
         self.dotenv.get(key).cloned()
@@ -174,7 +183,10 @@ pub fn load_env_file_at(path: &Path, mode: EnvFileMode) -> Result<EnvSnapshot, G
     for (k, v) in pairs {
         dotenv.insert(k, v);
     }
-    Ok(EnvSnapshot { dotenv })
+    Ok(EnvSnapshot {
+        dotenv,
+        isolated: false,
+    })
 }
 
 /// Parses `.env` content matching Node `process.loadEnvFile` (preserving `#` in values).

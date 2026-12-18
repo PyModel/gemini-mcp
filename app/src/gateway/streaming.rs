@@ -100,6 +100,8 @@ pub(crate) async fn start_streaming_chat_or_responses(
                     status: 200,
                     duration_ms: elapsed_ms,
                     error_code: None,
+                    stream: Some(true),
+                    key_id: credit.key_id().map(Box::from),
                     ..Default::default()
                 },
                 out.turn.output_bytes(),

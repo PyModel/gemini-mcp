@@ -557,8 +557,8 @@ pub async fn execute_image_generation(
                 }
                 let retryable = should_failover_fault(&pool.policy, &e);
                 prev_failed = Some((candidate.id.clone(), e.code.clone()));
-                let opened = e.is_generation_committed();
-                retained.record(e, opened);
+                let opened = e.is_generation_committed() || e.is_upstream_response();
+                retained.record(e, None, opened);
                 if !retryable {
                     break;
                 }
@@ -566,5 +566,5 @@ pub async fn execute_image_generation(
         }
     }
 
-    Err(retained.into_fault_or(GatewayFault::new("NO_AVAILABLE_ACCOUNTS", 503)))
+    Err(retained.into_fault())
 }

@@ -1,7 +1,7 @@
 //! Shared Robin `ProcessQuery` stream lifecycle & phase diagnostics for native media generation
 //! (Nano Banana images & Lyria 3.5 music), plus shared best-effort `DeleteConversation` cleanup.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -644,6 +644,87 @@ pub(crate) async fn delete_native_conversation(
         return false;
     }
     false
+}
+
+/// RAII guard running best-effort `DeleteConversation` cleanup on [`Self::finish_now`], or
+/// spawning a detached cleanup task on the current Tokio runtime if dropped/cancelled earlier.
+pub(crate) struct ConversationCleanupGuard {
+    accounts_mu: Arc<Mutex<AccountManager>>,
+    profile: Option<OAuthProfile>,
+    candidate: CandidateAccount,
+    endpoints: UpstreamEndpoints,
+    conversation_id: Option<String>,
+    timeout: Duration,
+    env: EnvSnapshot,
+}
+
+impl ConversationCleanupGuard {
+    pub(crate) fn new(
+        accounts_mu: Arc<Mutex<AccountManager>>,
+        profile: Option<OAuthProfile>,
+        candidate: CandidateAccount,
+        endpoints: UpstreamEndpoints,
+        timeout: Duration,
+        env: EnvSnapshot,
+    ) -> Self {
+        Self {
+            accounts_mu,
+            profile,
+            candidate,
+            endpoints,
+            conversation_id: None,
+            timeout,
+            env,
+        }
+    }
+
+    pub(crate) fn set(&mut self, cid: Option<&str>) {
+        self.conversation_id = cid.map(str::to_string);
+    }
+
+    pub(crate) async fn finish_now(mut self) -> Option<bool> {
+        let cid = self.conversation_id.as_deref()?;
+        let ok = delete_native_conversation(
+            &self.accounts_mu,
+            self.profile.as_ref(),
+            &self.candidate,
+            &self.endpoints,
+            cid,
+            self.timeout,
+            &self.env,
+        )
+        .await;
+        // Disarm Drop only after completion so mid-cleanup cancellation still schedules deletion.
+        self.conversation_id = None;
+        Some(ok)
+    }
+}
+
+impl Drop for ConversationCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(cid) = self.conversation_id.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let accounts_mu = Arc::clone(&self.accounts_mu);
+            let profile = self.profile.take();
+            let candidate = self.candidate.clone();
+            let endpoints = self.endpoints.clone();
+            let timeout = self.timeout;
+            let env = self.env.clone();
+            handle.spawn(async move {
+                let _ = delete_native_conversation(
+                    &accounts_mu,
+                    profile.as_ref(),
+                    &candidate,
+                    &endpoints,
+                    &cid,
+                    timeout,
+                    &env,
+                )
+                .await;
+            });
+        }
+    }
 }
 
 #[cfg(test)]

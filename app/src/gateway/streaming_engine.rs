@@ -12,7 +12,6 @@
 //!   and single-account downgrade backoff (`A-013`, `A-023`).
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use bytes::{Bytes, BytesMut};
 
@@ -26,10 +25,10 @@ use crate::gateway::provider::{
     open_streaming_candidate, record_account_turn_failure, remaining_budget, should_failover_fault,
     verify_native_output,
 };
-use crate::gateway::streaming_channel::record_stream_telemetry;
 use crate::gateway::streaming_format::{
     AbortTelemetryGuard, ThoughtAccumulator, next_chunk_or_disconnect, safe_tool_raw_prefix_end,
 };
+use crate::gateway::streaming_protocol::DeltaEmit;
 pub(crate) use crate::gateway::streaming_protocol::{StreamEngineContext, StreamProtocol};
 use crate::gateway::telemetry::ModelInFlightGuard;
 use crate::gateway::transport_recovery::{
@@ -107,6 +106,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             mut used_cached_keys,
             account_slot,
             attempts,
+            mut retained,
             ..
         } = opened;
         let mut account_id = active_candidate.id.clone();
@@ -294,16 +294,21 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                         && let Some(td) = thought_acc.push(&decoded.thoughts)
                                         && protocol.emits_thoughts()
                                     {
-                                        if !protocol.emit_thought_delta(&sse, &td).await {
-                                            return;
+                                        match protocol.emit_thought_delta(&sse, &td).await {
+                                            DeltaEmit::Emitted => {
+                                                if ttfb_ms.is_none() {
+                                                    let ms = u64::try_from(
+                                                        started.elapsed().as_millis(),
+                                                    )
+                                                    .unwrap_or(u64::MAX);
+                                                    ttfb_ms = Some(ms);
+                                                    abort_telem.ttfb_ms = Some(ms);
+                                                }
+                                                any_thought_emitted = true;
+                                            }
+                                            DeltaEmit::Skipped => {}
+                                            DeltaEmit::Failed => return,
                                         }
-                                        if ttfb_ms.is_none() {
-                                            let ms = u64::try_from(started.elapsed().as_millis())
-                                                .unwrap_or(u64::MAX);
-                                            ttfb_ms = Some(ms);
-                                            abort_telem.ttfb_ms = Some(ms);
-                                        }
-                                        any_thought_emitted = true;
                                     }
                                     if let Some(t) = decoded.text {
                                         if let Err(e) = TurnWireBudget::check_output_len(t.len()) {
@@ -694,6 +699,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                         .record_provider_failure(&account_id, normalized.model.id, err);
                     let prev_id = account_id.clone();
                     let prev_code = err.code.clone();
+                    retained.record(err.clone(), Some(prev_id.clone()), true);
                     acct_slot = None;
                     if is_transport {
                         deadline = refreshed_attempt_deadline(progress_budget, progress_ceiling);
@@ -740,6 +746,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                     telem.record_failover(from_id, to_id, reason, &request_id);
                                 }
                             }
+                            retained.merge(next.retained);
                             candidate_idx = next.candidate_idx;
                             active_candidate = next.candidate;
                             account_id = active_candidate.id.clone();
@@ -758,6 +765,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                         Err(StreamOpenFailure {
                             fault: final_err,
                             account_id: failed_acct,
+                            opened: fail_opened,
                             failover_events: fo_events,
                             ..
                         }) => {
@@ -766,11 +774,14 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                     telem.record_failover(from_id, to_id, reason, &request_id);
                                 }
                             }
-                            if let Some(id) = failed_acct {
-                                account_id = id;
-                                abort_telem.account_id.clone_from(&account_id);
-                            }
-                            stream_err = Some(final_err);
+                            let resolved = retained.resolve_into(
+                                final_err,
+                                failed_acct,
+                                fail_opened,
+                                &mut account_id,
+                            );
+                            abort_telem.account_id.clone_from(&account_id);
+                            stream_err = Some(resolved);
                             failure_recorded = true;
                             break;
                         }
@@ -905,15 +916,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             &final_text,
         );
         let result = match stream_err {
-            Some(err) => {
-                if !failure_recorded {
-                    record_account_turn_failure(&store_mu, &accounts_mu, &account_id, &err);
-                    pool_bg
-                        .stats()
-                        .record_provider_failure(&account_id, normalized.model.id, &err);
-                }
-                Err(err)
-            }
+            Some(err) => Err(err),
             None => finalize_turn_result(
                 &effective_final,
                 (!thought_acc.is_empty()).then_some(thought_acc.as_str()),
@@ -938,8 +941,9 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             }),
         };
 
-        if result.is_ok() {
-            record_completed_turn_account(
+        // A-009 / A-029: only mark model verified when explicitly completed (not purely idle timeout).
+        match &result {
+            Ok(_) => record_completed_turn_account(
                 &store_mu,
                 &accounts_mu,
                 Some(&telemetry_mu),
@@ -949,11 +953,20 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                 normalized.model.id,
                 partial_fallback,
                 completed && !idle_completed && !effective_final.is_empty(),
-            );
+            ),
+            Err(err) if !failure_recorded => {
+                record_account_turn_failure(&store_mu, &accounts_mu, &account_id, err);
+                pool_bg
+                    .stats()
+                    .record_provider_failure(&account_id, normalized.model.id, err);
+            }
+            Err(_) => {}
         }
-        // A-009 / A-029: only mark model verified when explicitly completed (not purely idle timeout).
-        // The response is already committed. Telemetry must not truncate the stream.
-        abort_telem.recorded = true;
+        let result = result.map_err(|err| {
+            let best = retained.resolve_into(err, Some(account_id.clone()), true, &mut account_id);
+            abort_telem.account_id.clone_from(&account_id);
+            best
+        });
         let total_retries = u64::try_from(
             attempts
                 .saturating_sub(1)
@@ -962,32 +975,15 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                 .saturating_add(transport_retries),
         )
         .unwrap_or(u64::MAX);
-        let tokens = result.as_ref().ok().map(|turn| protocol.tokens(turn));
-        record_stream_telemetry(
-            &store_mu,
-            &telemetry_mu,
-            &credit,
-            request_id,
-            telemetry_path,
-            normalized.model.id,
-            account_id,
-            elapsed_ms,
-            &result,
-            tokens,
-            total_retries,
-            ttfb_ms,
-        );
-
-        match result {
-            Ok(turn) => {
-                protocol
-                    .emit_terminal(&sse, turn, &emitted_text, can_stream_deltas)
-                    .await;
-            }
-            Err(err) => {
-                total_errors.fetch_add(1, Ordering::Relaxed);
-                protocol.emit_error(&sse, &err).await;
-            }
-        }
+        protocol
+            .finish_stream(
+                &sse,
+                result,
+                (&emitted_text, can_stream_deltas),
+                (&store_mu, &credit),
+                &mut abort_telem,
+                (elapsed_ms, total_retries),
+            )
+            .await;
     });
 }

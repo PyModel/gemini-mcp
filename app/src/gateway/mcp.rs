@@ -281,23 +281,25 @@ fn validate_mcp_protocol_header(
     Ok(())
 }
 
-async fn await_mcp_outcome_with_cancel<F>(
+fn await_mcp_outcome_with_cancel<'a, F>(
     fut: F,
     cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
-) -> McpToolOutcome
+) -> impl std::future::Future<Output = McpToolOutcome> + 'a
 where
-    F: std::future::Future<Output = McpToolOutcome>,
+    F: std::future::Future<Output = McpToolOutcome> + 'a,
 {
-    let Some(rx) = cancel_rx else {
-        return Box::pin(fut).await;
-    };
     let mut fut = Box::pin(fut);
-    tokio::select! {
-        biased;
-        _ = rx => McpToolOutcome::ExecutionError(
-            crate::gateway::error::GatewayFault::new("REQUEST_CANCELLED", 499),
-        ),
-        outcome = &mut fut => outcome,
+    async move {
+        let Some(rx) = cancel_rx else {
+            return fut.await;
+        };
+        tokio::select! {
+            biased;
+            _ = rx => McpToolOutcome::ExecutionError(
+                crate::gateway::error::GatewayFault::new("REQUEST_CANCELLED", 499),
+            ),
+            outcome = &mut fut => outcome,
+        }
     }
 }
 
@@ -384,12 +386,12 @@ impl crate::gateway::http::GatewayApp {
                 &[("Allow", "POST, GET, DELETE")],
             ));
         }
-        self.execute_mcp_jsonrpc_post(
+        Box::pin(self.execute_mcp_jsonrpc_post(
             headers,
             body,
             &grant,
             crate::gateway::mcp_sessions::McpSessionMint::MintOnInitialize,
-        )
+        ))
         .await
     }
 
@@ -532,7 +534,7 @@ impl crate::gateway::http::GatewayApp {
                     }
                 };
                 let args = self.map_tool_args(tool_name, args)?;
-                let in_flight = if let (Some(sid), Some(key)) =
+                let mut in_flight = if let (Some(sid), Some(key)) =
                     (req_session_id.as_deref(), rpc_id_key(&id))
                 {
                     match self
@@ -605,7 +607,17 @@ impl crate::gateway::http::GatewayApp {
                     }
                 };
                 grant.check_model(prepared.native_model())?;
-                let slot = match self.acquire_concurrency_slot(grant.owner()).await {
+                let slot_res = if let Some((_, cancel_rx)) = &mut in_flight {
+                    let acquire_fut = self.acquire_concurrency_slot(grant.owner());
+                    tokio::select! {
+                        biased;
+                        _ = cancel_rx => Err(GatewayFault::new("REQUEST_CANCELLED", 499)),
+                        res = acquire_fut => res,
+                    }
+                } else {
+                    self.acquire_concurrency_slot(grant.owner()).await
+                };
+                let slot = match slot_res {
                     Ok(slot) => slot,
                     Err(e)
                         if e.code == "SERVER_SHUTDOWN"
@@ -649,7 +661,13 @@ impl crate::gateway::http::GatewayApp {
                         run_ctx,
                         prepared,
                         progress_token,
-                        req_session_id.as_deref(),
+                        req_session_id.map(|session_id| {
+                            crate::gateway::mcp_stream::McpStreamSession {
+                                manager: std::sync::Arc::clone(&self.mcp_sessions),
+                                session_id,
+                                owner: grant.owner().to_string(),
+                            }
+                        }),
                         keepalive,
                         send_timeout,
                         in_flight,

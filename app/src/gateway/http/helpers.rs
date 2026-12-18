@@ -8,10 +8,13 @@ use axum::http::header::{self, HeaderName, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use http_body_util::BodyExt;
-use serde_json::Value;
+use serde_json::{Value, json};
+use url::Url;
 
+use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::security::single_header_str;
+use crate::gateway::state::{SettingsScope, validate_settings_value};
 
 const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 pub(in crate::gateway) const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -323,4 +326,111 @@ pub(in crate::gateway) fn empty_response(status: u16, extra: &[(&str, &str)]) ->
     }
     b.body(Body::empty())
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+#[must_use]
+pub(crate) fn is_remote_bind_host(host: &str) -> bool {
+    !matches!(host, "127.0.0.1" | "::1")
+}
+
+#[must_use]
+pub(crate) fn is_remote_origin(origin: &str) -> bool {
+    Url::parse(origin)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .is_some_and(|h| !matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]"))
+}
+
+pub(crate) fn parse_public_origin(raw: &str) -> Result<String, GatewayFault> {
+    let u = Url::parse(raw).map_err(|_| GatewayFault::bad_request("INVALID_PUBLIC_ORIGIN"))?;
+    if !matches!(u.scheme(), "http" | "https")
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.path() != "/"
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
+        return Err(GatewayFault::bad_request("INVALID_PUBLIC_ORIGIN"));
+    }
+    let host = u.host_str().unwrap_or("");
+    if u.scheme() == "http" && !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+        return Err(GatewayFault::bad_request("TLS_REQUIRED"));
+    }
+    Ok(u.origin().ascii_serialization())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidatedListenerConfig {
+    pub host: String,
+    pub port: u16,
+    pub allow_remote: bool,
+    pub external: bool,
+    pub public_origin: Option<String>,
+    pub remote_origin: bool,
+}
+
+#[must_use]
+pub(crate) fn validate_listener_config(
+    env: &EnvSnapshot,
+    base_host: &str,
+    base_port: u16,
+    admin_required: bool,
+) -> (ValidatedListenerConfig, Vec<(&'static str, GatewayFault)>) {
+    let mut issues = Vec::new();
+    let host = env
+        .get("GATEWAY_HOST")
+        .unwrap_or_else(|| base_host.to_string());
+    let port = match env.get("PORT") {
+        Some(p_raw) => {
+            if let Ok(parsed) = p_raw.parse::<u16>() {
+                parsed
+            } else {
+                issues.push(("port", GatewayFault::bad_request("INVALID_SETTINGS")));
+                base_port
+            }
+        }
+        None => base_port,
+    };
+    if let Err(err) =
+        validate_settings_value(&json!({ "host": host, "port": port }), SettingsScope::Full)
+    {
+        issues.push(("listener", err));
+    }
+
+    let external = is_remote_bind_host(&host);
+    let allow_remote = env.get("GATEWAY_ALLOW_REMOTE").as_deref() == Some("1");
+    let public_origin = match env.get("GATEWAY_PUBLIC_ORIGIN").filter(|s| !s.is_empty()) {
+        Some(raw) => match parse_public_origin(&raw) {
+            Ok(origin) => Some(origin),
+            Err(err) => {
+                issues.push(("public_origin", err));
+                None
+            }
+        },
+        None => None,
+    };
+    if external && (!allow_remote || public_origin.is_none()) {
+        issues.push((
+            "remote_bind",
+            GatewayFault::bad_request("EXPLICIT_REMOTE_CONFIGURATION_REQUIRED"),
+        ));
+    }
+    let remote_origin = public_origin.as_deref().is_some_and(is_remote_origin);
+    if !admin_required && (external || remote_origin) {
+        issues.push((
+            "remote_admin_password",
+            GatewayFault::new("ADMIN_PASSWORD_REQUIRED_FOR_REMOTE", 503),
+        ));
+    }
+    (
+        ValidatedListenerConfig {
+            host,
+            port,
+            allow_remote,
+            external,
+            public_origin,
+            remote_origin,
+        },
+        issues,
+    )
 }

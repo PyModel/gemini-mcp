@@ -8,6 +8,7 @@ use std::path::Path;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use rustls::pki_types::CertificateDer;
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::gateway::environment::{EnvSnapshot, check_no_symlink_ancestors};
@@ -171,6 +172,7 @@ pub fn load_ca_certs_from_pem_file(
     }
     let text = fs::read_to_string(&clean_path).map_err(|_| invalid())?;
     let mut certs = Vec::new();
+    let mut roots = rustls::RootCertStore::empty();
     let mut in_block = false;
     let mut b64 = String::new();
     for raw_line in text.lines() {
@@ -189,7 +191,9 @@ pub fn load_ca_certs_from_pem_file(
             if der.is_empty() {
                 return Err(invalid());
             }
-            certs.push(CertificateDer::from(der));
+            let cert = CertificateDer::from(der);
+            roots.add(cert.clone()).map_err(|_| invalid())?;
+            certs.push(cert);
             in_block = false;
             b64.clear();
         } else if in_block && !line.is_empty() {
@@ -200,6 +204,18 @@ pub fn load_ca_certs_from_pem_file(
         return Err(invalid());
     }
     Ok(certs)
+}
+
+/// Computes a length-prefixed SHA-256 fingerprint over DER-encoded CA certificates.
+#[must_use]
+pub fn ca_certs_fingerprint(certs: &[CertificateDer<'_>]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for cert in certs {
+        let bytes = cert.as_ref();
+        hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+        hasher.update(bytes);
+    }
+    hasher.finalize().into()
 }
 
 pub(crate) fn percent_decode(s: &str) -> String {

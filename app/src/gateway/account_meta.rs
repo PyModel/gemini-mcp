@@ -110,9 +110,8 @@ pub async fn refresh_account_identity(
     Err(last_err)
 }
 
-/// Calls live Google `GetUserStatus` to detect subscription tier (`free`/`plus`/`pro`/`ultra`/`ultra_neon`)
-/// and persists the verified snapshot into `state.json`.
-pub async fn fetch_account_subscription(
+/// Probes live Google `GetUserStatus` without persisting into `state.json`.
+pub async fn probe_account_subscription(
     store_mu: &Mutex<StateStore>,
     accounts_mu: &Mutex<AccountManager>,
     endpoints: &UpstreamEndpoints,
@@ -149,7 +148,7 @@ pub async fn fetch_account_subscription(
         .map_err(|_| GatewayFault::new("SUBSCRIPTION_FETCH_FAILED", 502))?;
     let now = now_iso();
     let now_epoch_ms = now_ms();
-    let sub_val = json!({
+    Ok(json!({
         "source": "official",
         "provider": "google-robin",
         "rpc": "GetUserStatus",
@@ -161,16 +160,27 @@ pub async fn fetch_account_subscription(
         "policy": decoded.policy,
         "updatedAt": now,
         "updatedAtMs": now_epoch_ms,
-    });
+    }))
+}
+
+/// Calls live Google `GetUserStatus` to detect subscription tier (`free`/`plus`/`pro`/`ultra`/`ultra_neon`)
+/// and persists the verified snapshot into `state.json`.
+pub async fn fetch_account_subscription(
+    store_mu: &Mutex<StateStore>,
+    accounts_mu: &Mutex<AccountManager>,
+    endpoints: &UpstreamEndpoints,
+    env: &EnvSnapshot,
+    id: &str,
+) -> Result<Value, GatewayFault> {
+    let sub_val = probe_account_subscription(store_mu, accounts_mu, endpoints, env, id).await?;
     let mut store = store_mu.lock()?;
     let mut accts = accounts_mu.lock()?;
     flush_rotated_rt(&mut store, &mut accts, id)?;
     accts.record_subscription(&mut store, id, sub_val)
 }
 
-/// Calls live Google `GetUsageInfo` to retrieve current 5-hour & weekly usage percentages,
-/// refresh window timestamps, and unit budgets, persisting the snapshot into `state.json`.
-pub async fn fetch_account_quota(
+/// Probes live Google `GetUsageInfo` without persisting into `state.json`.
+pub async fn probe_account_quota(
     store_mu: &Mutex<StateStore>,
     accounts_mu: &Mutex<AccountManager>,
     endpoints: &UpstreamEndpoints,
@@ -241,7 +251,7 @@ pub async fn fetch_account_quota(
     } else {
         None
     };
-    let quota_val = json!({
+    Ok(json!({
         "source": "official",
         "provider": "google-robin",
         "status": "ok",
@@ -252,7 +262,19 @@ pub async fn fetch_account_quota(
         "usageRows": usage_rows,
         "budgets": budgets,
         "refills": [],
-    });
+    }))
+}
+
+/// Calls live Google `GetUsageInfo` to retrieve current 5-hour & weekly usage percentages,
+/// refresh window timestamps, and unit budgets, persisting the snapshot into `state.json`.
+pub async fn fetch_account_quota(
+    store_mu: &Mutex<StateStore>,
+    accounts_mu: &Mutex<AccountManager>,
+    endpoints: &UpstreamEndpoints,
+    env: &EnvSnapshot,
+    id: &str,
+) -> Result<Value, GatewayFault> {
+    let quota_val = probe_account_quota(store_mu, accounts_mu, endpoints, env, id).await?;
     let mut store = store_mu.lock()?;
     let mut accts = accounts_mu.lock()?;
     flush_rotated_rt(&mut store, &mut accts, id)?;

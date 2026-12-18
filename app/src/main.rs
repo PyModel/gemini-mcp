@@ -178,8 +178,9 @@ async fn main() {
         }
     };
 
-    let grace_secs = std::env::var("GATEWAY_SHUTDOWN_GRACE_SECS")
-        .ok()
+    let grace_secs = runtime
+        .env
+        .get("GATEWAY_SHUTDOWN_GRACE_SECS")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .map_or(15, |v| v.clamp(1, 300));
     let grace = Duration::from_secs(grace_secs);
@@ -191,7 +192,7 @@ async fn main() {
             sig = os_signals.wait_event() => {
                 match sig {
                     SignalEvent::Reload => {
-                        match runtime.reload_env() {
+                        match runtime.reload_env().await {
                             Ok(report) => eprintln!("{}", serde_json::json!({ "event": "gateway.reloaded", "report": report })),
                             Err(err) => eprintln!("{}", serde_json::json!({ "event": "gateway.reload_failed", "code": err.code })),
                         }

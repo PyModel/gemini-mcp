@@ -386,34 +386,53 @@ fn flatten_anthropic_text_or_blocks(val: &Value) -> Result<String, GatewayFault>
     }
 }
 
-fn translate_anthropic_document(bo: &Map<String, Value>) -> Option<Value> {
-    let src = bo.get("source").and_then(Value::as_object)?;
-    match src.get("type").and_then(Value::as_str)? {
+fn translate_anthropic_document(bo: &Map<String, Value>) -> Result<Option<Value>, GatewayFault> {
+    let Some(src) = bo.get("source").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let Some(src_type) = src.get("type").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    match src_type {
         "base64" => {
-            let mt = src.get("media_type").and_then(Value::as_str)?;
-            let data = src.get("data").and_then(Value::as_str)?;
+            let (Some(mt), Some(data)) = (
+                src.get("media_type").and_then(Value::as_str),
+                src.get("data").and_then(Value::as_str),
+            ) else {
+                return Ok(None);
+            };
             let fname = bo
                 .get("title")
                 .and_then(Value::as_str)
                 .unwrap_or("document.pdf");
-            Some(json!({
+            Ok(Some(json!({
                 "type": "file",
                 "file": { "filename": fname, "file_data": format!("data:{mt};base64,{data}") }
-            }))
+            })))
         }
         "url" => {
-            let url = src.get("url").and_then(Value::as_str)?;
+            let Some(url) = src.get("url").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            if !url.starts_with("data:") {
+                return Err(GatewayFault::bad_request("UNSUPPORTED_DOCUMENT_URL")
+                    .with_public_message(
+                        "Remote document URLs are not supported; pass inline base64 or text document sources instead.",
+                    ));
+            }
             let fname = bo
                 .get("title")
                 .and_then(Value::as_str)
                 .unwrap_or("document.pdf");
-            Some(json!({
+            Ok(Some(json!({
                 "type": "file",
                 "file": { "filename": fname, "file_data": url }
-            }))
+            })))
         }
         "text" => {
-            let data = src.get("data").and_then(Value::as_str)?;
+            let Some(data) = src.get("data").and_then(Value::as_str) else {
+                return Ok(None);
+            };
             let text = match bo
                 .get("title")
                 .and_then(Value::as_str)
@@ -422,9 +441,9 @@ fn translate_anthropic_document(bo: &Map<String, Value>) -> Option<Value> {
                 Some(title) => format!("[{title}]\n{data}"),
                 None => data.to_string(),
             };
-            Some(json!({ "type": "text", "text": text }))
+            Ok(Some(json!({ "type": "text", "text": text })))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -482,7 +501,7 @@ fn translate_anthropic_message(
                 }
             }
             "document" => {
-                if let Some(part) = translate_anthropic_document(bo) {
+                if let Some(part) = translate_anthropic_document(bo)? {
                     content_parts.push(part);
                 }
             }
@@ -542,7 +561,7 @@ fn translate_anthropic_message(
                                 }
                             }
                             Some("document") => {
-                                if let Some(part) = translate_anthropic_document(so) {
+                                if let Some(part) = translate_anthropic_document(so)? {
                                     content_parts.push(part);
                                 }
                             }
@@ -700,13 +719,13 @@ pub(crate) async fn finish_anthropic_stream(
     next_block_idx: &mut usize,
     emitted_text: &str,
     turn: &TurnResult,
-) {
+) -> bool {
     let tail = compute_unsent_suffix(&turn.content, emitted_text);
     if !tail.is_empty() && !emit_anthropic_text(sse, active_block, next_block_idx, tail).await {
-        return;
+        return false;
     }
     if !close_anthropic_block(sse, active_block).await {
-        return;
+        return false;
     }
     for call in &turn.calls {
         let idx = *next_block_idx;
@@ -744,7 +763,7 @@ pub(crate) async fn finish_anthropic_stream(
             || !sse.send(Bytes::from(delta_b)).await
             || !sse.send(Bytes::from(stop_b)).await
         {
-            return;
+            return false;
         }
     }
 
@@ -772,8 +791,7 @@ pub(crate) async fn finish_anthropic_stream(
         }),
     );
     let ms_ev = format_anthropic_sse("message_stop", &json!({ "type": "message_stop" }));
-    let _ = sse.send(Bytes::from(md)).await;
-    let _ = sse.send(Bytes::from(ms_ev)).await;
+    sse.send(Bytes::from(md)).await && sse.send(Bytes::from(ms_ev)).await
 }
 
 pub(crate) async fn close_anthropic_block(

@@ -27,7 +27,8 @@ use gemini_gateway::gateway::pool::PoolPolicy;
 use gemini_gateway::gateway::streaming::{ChannelByteStream, SseSender};
 use gemini_gateway::openai::contract::{ToolChoice, normalize_chat_request};
 use gemini_gateway::openai::response::{
-    TurnResult, UsageInclusion, build_chat_sse_body, build_responses_json, build_responses_sse_body,
+    TurnResult, UsageInclusion, build_chat_sse_body, build_responses_json,
+    build_responses_sse_body, format_responses_terminal_sse,
 };
 use gemini_gateway::wire::protobuf::{length_delimited, varint_field};
 use gemini_gateway::wire::robin::encode_grpc_frame;
@@ -93,6 +94,14 @@ fn responses_json_and_sse_reasoning_lifecycle_and_chat_reasoning_sse() {
     assert_eq!(output[1]["type"], "message");
 
     let sse = build_responses_sse_body(&turn);
+    let created_line = sse
+        .lines()
+        .find(|l| l.contains("\"type\":\"response.created\""))
+        .unwrap();
+    let created_val: Value =
+        serde_json::from_str(created_line.trim_start_matches("data: ")).unwrap();
+    assert!(created_val["response"]["completed_at"].is_null());
+    assert!(created_val["response"]["usage"].is_null());
     assert!(sse.contains("event: response.output_item.added"));
     assert!(sse.contains("\"type\":\"reasoning\""));
     assert!(sse.contains("\"output_index\":0"));
@@ -127,6 +136,18 @@ fn responses_json_and_sse_reasoning_lifecycle_and_chat_reasoning_sse() {
     let added: Value = serde_json::from_str(added_line.trim_start_matches("data: ")).unwrap();
     assert_eq!(added["item"]["status"], "in_progress");
     assert_eq!(added["item"]["arguments"], "");
+
+    // T42: format_responses_terminal_sse offsets message output_index when reasoning is present.
+    let mut seq = 0;
+    let term_with_rs = format_responses_terminal_sse(&turn, "msg_w2", false, "", &mut seq).join("");
+    assert!(
+        term_with_rs.contains("\"output_index\":1"),
+        "{term_with_rs}"
+    );
+    let mut seq2 = 0;
+    let term_no_rs =
+        format_responses_terminal_sse(&fc_turn, "msg_w2", false, "", &mut seq2).join("");
+    assert!(term_no_rs.contains("\"output_index\":0"), "{term_no_rs}");
 }
 
 async fn next_stream_item(s: &mut ChannelByteStream) -> Option<Result<Bytes, std::io::Error>> {
@@ -155,8 +176,14 @@ async fn channel_byte_stream_yields_err_on_send_timeout_abort() {
     assert!(next_stream_item(&mut stream).await.is_none());
 }
 
+enum MockH2Reply {
+    Frames(Vec<u8>),
+    ImmediateGrpc(&'static str, &'static str),
+    TrailerGrpc(Vec<u8>, &'static str, &'static str),
+}
+
 async fn spawn_recording_h2(
-    reply_fn: impl Fn(String) -> Vec<u8> + Send + Sync + 'static,
+    reply_fn: impl Fn(String) -> MockH2Reply + Send + Sync + 'static,
 ) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -183,28 +210,46 @@ async fn spawn_recording_h2(
                         }
                         let text = String::from_utf8_lossy(&raw).to_string();
                         seen.lock().unwrap().push(text.clone());
-                        let payload = reply_fn(text);
-                        if payload.is_empty() {
-                            let resp = Response::builder()
-                                .status(200)
-                                .header("content-type", "application/grpc")
-                                .header("grpc-status", "14")
-                                .header("grpc-message", "backend down")
-                                .body(())
-                                .unwrap();
-                            let _ = respond.send_response(resp, true);
-                            return;
-                        }
-                        let resp = Response::builder()
-                            .status(200)
-                            .header("content-type", "application/grpc")
-                            .body(())
-                            .unwrap();
-                        if let Ok(mut send) = respond.send_response(resp, false) {
-                            let _ = send.send_data(Bytes::from(payload), false);
-                            let mut tr = HeaderMap::new();
-                            tr.insert("grpc-status", HeaderValue::from_static("0"));
-                            let _ = send.send_trailers(tr);
+                        match reply_fn(text) {
+                            MockH2Reply::ImmediateGrpc(code, msg) => {
+                                let resp = Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header("grpc-status", code)
+                                    .header("grpc-message", msg)
+                                    .body(())
+                                    .unwrap();
+                                let _ = respond.send_response(resp, true);
+                            }
+                            MockH2Reply::Frames(payload) => {
+                                let resp = Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .body(())
+                                    .unwrap();
+                                if let Ok(mut send) = respond.send_response(resp, false) {
+                                    let _ = send.send_data(Bytes::from(payload), false);
+                                    let mut tr = HeaderMap::new();
+                                    tr.insert("grpc-status", HeaderValue::from_static("0"));
+                                    let _ = send.send_trailers(tr);
+                                }
+                            }
+                            MockH2Reply::TrailerGrpc(payload, code, msg) => {
+                                let resp = Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .body(())
+                                    .unwrap();
+                                if let Ok(mut send) = respond.send_response(resp, false) {
+                                    if !payload.is_empty() {
+                                        let _ = send.send_data(Bytes::from(payload), false);
+                                    }
+                                    let mut tr = HeaderMap::new();
+                                    tr.insert("grpc-status", HeaderValue::from_static(code));
+                                    tr.insert("grpc-message", HeaderValue::from_static(msg));
+                                    let _ = send.send_trailers(tr);
+                                }
+                            }
                         }
                     });
                 }
@@ -218,7 +263,10 @@ async fn spawn_recording_h2(
 async fn live_sse_reasoning_indices_error_ordering_and_anthropic_vertex_extensions() {
     let (addr, seen) = spawn_recording_h2(|prompt| {
         if prompt.contains("FAIL_DOWN") {
-            return Vec::new();
+            return MockH2Reply::ImmediateGrpc("14", "backend down");
+        }
+        if prompt.contains("FAIL_TRAILER") {
+            return MockH2Reply::TrailerGrpc(done_frame(), "14", "backend down");
         }
         let body_text = if prompt.contains("check weather") {
             r#"{"temp":20}"#
@@ -228,7 +276,7 @@ async fn live_sse_reasoning_indices_error_ordering_and_anthropic_vertex_extensio
         let mut p = thought_frame("step 1");
         p.extend_from_slice(&text_frame(body_text, Some(3), None));
         p.extend_from_slice(&done_frame());
-        p
+        MockH2Reply::Frames(p)
     })
     .await;
 
@@ -287,8 +335,15 @@ async fn live_sse_reasoning_indices_error_ordering_and_anthropic_vertex_extensio
     assert!(rs_idx.contains("\"output_index\":0"), "{rs_idx}");
     assert!(msg_idx.contains("\"output_index\":1"), "{msg_idx}");
     assert!(sse.contains("\"logprobs\":[]"));
+    let live_created = sse
+        .lines()
+        .find(|l| l.contains("\"type\":\"response.created\""))
+        .unwrap();
+    let live_created_v: Value =
+        serde_json::from_str(live_created.trim_start_matches("data: ")).unwrap();
+    assert!(live_created_v["response"]["completed_at"].is_null());
 
-    // 2. Responses SSE error emits `event: error` before `event: response.failed`.
+    // 2. Responses SSE mid-stream trailer error emits `event: error` before `event: response.failed`.
     let err_resp = gw
         .handle_with_remote(
             Request::builder()
@@ -298,13 +353,14 @@ async fn live_sse_reasoning_indices_error_ordering_and_anthropic_vertex_extensio
                 .header("Authorization", format!("Bearer {key}"))
                 .header("Content-Type", "application/json")
                 .body(Body::from(
-                    json!({ "model": "gemini-neon", "stream": true, "input": "FAIL_DOWN" })
+                    json!({ "model": "gemini-neon", "stream": true, "input": "FAIL_TRAILER" })
                         .to_string(),
                 ))
                 .unwrap(),
             LO,
         )
         .await;
+    assert_eq!(err_resp.status(), StatusCode::OK);
     let err_sse = String::from_utf8(
         axum::body::to_bytes(err_resp.into_body(), 1 << 20)
             .await
@@ -312,15 +368,16 @@ async fn live_sse_reasoning_indices_error_ordering_and_anthropic_vertex_extensio
             .to_vec(),
     )
     .unwrap();
-    if let (Some(e_pos), Some(f_pos)) = (
-        err_sse.find("event: error"),
-        err_sse.find("event: response.failed"),
-    ) {
-        assert!(
-            e_pos < f_pos,
-            "expected event: error before response.failed: {err_sse}"
-        );
-    }
+    let e_pos = err_sse
+        .find("event: error")
+        .unwrap_or_else(|| panic!("missing event: error in SSE: {err_sse}"));
+    let f_pos = err_sse
+        .find("event: response.failed")
+        .unwrap_or_else(|| panic!("missing event: response.failed in SSE: {err_sse}"));
+    assert!(
+        e_pos < f_pos,
+        "expected event: error before response.failed: {err_sse}"
+    );
 
     // 3. Vertex: ID-less functionCall/functionResponse, parametersJsonSchema, nullable + propertyOrdering,
     // responseMimeType/responseSchema, thinkingLevel, thoughtsTokenCount.
@@ -374,10 +431,15 @@ async fn live_sse_reasoning_indices_error_ordering_and_anthropic_vertex_extensio
             .unwrap(),
     )
     .unwrap();
-    assert!(
-        v_json
-            .pointer("/usageMetadata/thoughtsTokenCount")
-            .is_some(),
+    let usage = &v_json["usageMetadata"];
+    let prompt_toks = usage["promptTokenCount"].as_u64().unwrap();
+    let cand_toks = usage["candidatesTokenCount"].as_u64().unwrap();
+    let thought_toks = usage["thoughtsTokenCount"].as_u64().unwrap_or(0);
+    let total_toks = usage["totalTokenCount"].as_u64().unwrap();
+    assert!(thought_toks > 0, "{v_json}");
+    assert_eq!(
+        prompt_toks + cand_toks + thought_toks,
+        total_toks,
         "{v_json}"
     );
     let last_prompt = seen.lock().unwrap().last().cloned().unwrap_or_default();
@@ -595,4 +657,178 @@ fn tool_choice_allowed_tools_parses_subset() {
             required: true,
         }
     );
+}
+
+#[tokio::test]
+async fn vertex_schema_preservation_call_ids_and_remote_media_fail_closed() {
+    let (addr, seen) = spawn_recording_h2(|_| {
+        let mut p = text_frame("ok", Some(3), None);
+        p.extend_from_slice(&done_frame());
+        MockH2Reply::Frames(p)
+    })
+    .await;
+    let tmp = TempDir::new("w2-proto-vtx");
+    let (gw, key) = make_gw(
+        tmp.path(),
+        addr,
+        PoolPolicy::default(),
+        &json!({ "timeoutMs": 5000 }),
+        two_accounts(),
+        EnvSnapshot::default(),
+    );
+
+    // T35/T36: preserve nullable enum & property literally named propertyOrdering; strip schema-level propertyOrdering.
+    // T38: ID-less call avoids colliding with explicit call_vtx_0.
+    // T39: explicit functionResponse ID marks matching pending call used.
+    let v_req = json!({
+        "contents": [
+            { "role": "user", "parts": [{ "text": "go" }] },
+            { "role": "model", "parts": [
+                { "functionCall": { "name": "lookup", "args": {} } },
+                { "functionCall": { "id": "call_vtx_0", "name": "lookup", "args": {} } },
+                { "functionCall": { "id": "explicit_call_one", "name": "dup", "args": {} } },
+                { "functionCall": { "id": "explicit_call_two", "name": "dup", "args": {} } }
+            ]},
+            { "role": "user", "parts": [
+                { "functionResponse": { "id": "call_vtx_0", "name": "lookup", "response": { "a": 1 } } },
+                { "functionResponse": { "name": "lookup", "response": { "a": 2 } } },
+                { "functionResponse": { "id": "explicit_call_one", "name": "dup", "response": { "v": 1 } } },
+                { "functionResponse": { "name": "dup", "response": { "v": 2 } } }
+            ]}
+        ],
+        "tools": [{
+            "functionDeclarations": [{
+                "name": "cfg",
+                "parameters": {
+                    "type": "OBJECT",
+                    "propertyOrdering": ["propertyOrdering"],
+                    "properties": {
+                        "mode": { "type": "STRING", "nullable": true, "enum": ["a", "b"] },
+                        "propertyOrdering": { "type": "STRING" }
+                    }
+                }
+            }]
+        }]
+    });
+    let resp = gw
+        .handle_with_remote(
+            Request::builder()
+                .method("POST")
+                .uri("/v1beta/models/gemini-neon:generateContent")
+                .header("Host", HOST)
+                .header("x-goog-api-key", &key)
+                .header("Content-Type", "application/json")
+                .body(Body::from(v_req.to_string()))
+                .unwrap(),
+            LO,
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let prompt = seen.lock().unwrap().last().cloned().unwrap_or_default();
+    assert!(prompt.contains("\"nullable\":true"), "{prompt}");
+    assert!(!prompt.contains("[\"string\",\"null\"]"), "{prompt}");
+    assert!(!prompt.contains("[\"propertyOrdering\"]"), "{prompt}");
+    assert!(
+        prompt.contains("\"propertyOrdering\":{\"type\":\"string\"}"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("call_vtx_1"), "{prompt}");
+    assert!(
+        prompt.contains(r#"{"tool_call_id":"explicit_call_one","content":"{\"v\":1}"}"#),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains(r#"{"tool_call_id":"explicit_call_two","content":"{\"v\":2}"}"#),
+        "{prompt}"
+    );
+    assert!(
+        !prompt.contains(r#"{"tool_call_id":"explicit_call_one","content":"{\"v\":2}"}"#),
+        "{prompt}"
+    );
+
+    // T21: Anthropic rejects remote document URL.
+    let a_bad = gw
+        .handle_with_remote(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("Host", HOST)
+                .header("x-api-key", &key)
+                .header("anthropic-version", "2023-06-01")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-neon",
+                        "max_tokens": 64,
+                        "messages": [{ "role": "user", "content": [
+                            { "type": "document", "source": { "type": "url", "url": "https://example.com/a.pdf" } }
+                        ]}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+            LO,
+        )
+        .await;
+    assert_eq!(a_bad.status(), StatusCode::BAD_REQUEST);
+    let a_txt = String::from_utf8(
+        axum::body::to_bytes(a_bad.into_body(), 1 << 20)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(a_txt.contains("UNSUPPORTED_DOCUMENT_URL"), "{a_txt}");
+
+    // T37: Vertex rejects remote PDF/video/audio fileData and malformed audio data URI.
+    for (mime, uri, code) in [
+        (
+            "application/pdf",
+            "https://example.com/a.pdf",
+            "UNSUPPORTED_DOCUMENT_URL",
+        ),
+        (
+            "video/mp4",
+            "https://example.com/a.mp4",
+            "UNSUPPORTED_VIDEO_URL",
+        ),
+        (
+            "audio/mpeg",
+            "https://example.com/a.mp3",
+            "UNSUPPORTED_AUDIO_URL",
+        ),
+        (
+            "audio/mpeg",
+            "data:audio/mpeg,notbase64",
+            "INVALID_AUDIO_DATA",
+        ),
+    ] {
+        let r = gw
+            .handle_with_remote(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1beta/models/gemini-neon:generateContent")
+                    .header("Host", HOST)
+                    .header("x-goog-api-key", &key)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        json!({ "contents": [{ "role": "user", "parts": [
+                            { "fileData": { "mimeType": mime, "fileUri": uri } }
+                        ]}]})
+                        .to_string(),
+                    ))
+                    .unwrap(),
+                LO,
+            )
+            .await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{mime} {uri}");
+        let txt = String::from_utf8(
+            axum::body::to_bytes(r.into_body(), 1 << 20)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(txt.contains(code), "{mime} {uri}: {txt}");
+    }
 }

@@ -337,3 +337,128 @@ async fn stdio_bridge_streams_sse_progress_notifications_and_final_reply() -> io
     assert_eq!(messages[1]["result"]["content"][0]["text"], "SSE_STDIO_OK");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn initialize_error_does_not_store_session_id() -> io::Result<()> {
+    use axum::http::HeaderMap;
+    use serde_json::json;
+    use std::io::{BufRead, BufReader};
+    use std::sync::Arc;
+
+    let ping_sids: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let deleted: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let ps = ping_sids.clone();
+    let ds = deleted.clone();
+    let app = Router::new().route(
+        "/mcp",
+        post(move |headers: HeaderMap, Json(req): Json<Value>| {
+            let ps = ps.clone();
+            async move {
+                if req["method"] == "initialize" {
+                    let body = json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32600,"message":"bad init"}});
+                    (
+                        http::StatusCode::OK,
+                        [("mcp-session-id", "mcp_shouldnotstore1")],
+                        Json(body),
+                    )
+                } else {
+                    let sid = headers
+                        .get("mcp-session-id")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    ps.lock().unwrap().push(sid);
+                    (
+                        http::StatusCode::OK,
+                        [("mcp-session-id", "")],
+                        Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{}})),
+                    )
+                }
+            }
+        })
+        .delete(move |headers: HeaderMap| {
+            let ds = ds.clone();
+            async move {
+                let sid = headers
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                ds.lock().unwrap().push(sid);
+                http::StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    let (mut child, server) = bridge_with_mock(app).await?;
+    let mut input = child.stdin.take().expect("bridge stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("bridge stdout"));
+    writeln!(input, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize"}}"#)?;
+    let mut line = String::new();
+    stdout.read_line(&mut line)?;
+    let init_reply: Value = serde_json::from_str(&line)?;
+    assert_eq!(init_reply["error"]["code"], -32600);
+    writeln!(input, r#"{{"jsonrpc":"2.0","id":2,"method":"ping"}}"#)?;
+    drop(input);
+    line.clear();
+    stdout.read_line(&mut line)?;
+    let status = child.wait()?;
+    server.abort();
+    assert!(status.success());
+    assert_eq!(*ping_sids.lock().unwrap(), vec![None]);
+    assert!(deleted.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closed_stdout_after_initialize_deletes_mcp_session() -> io::Result<()> {
+    use axum::http::HeaderMap;
+    use serde_json::json;
+    use std::io::{BufRead, BufReader};
+    use std::sync::Arc;
+
+    let deleted: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let ds = deleted.clone();
+    let app = Router::new().route(
+        "/mcp",
+        post(|Json(req): Json<Value>| async move {
+            let body = if req["method"] == "initialize" {
+                json!({"jsonrpc":"2.0","id":req["id"],"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"mock","version":"0.1"}}})
+            } else {
+                json!({"jsonrpc":"2.0","id":req["id"],"result":{}})
+            };
+            (
+                http::StatusCode::OK,
+                [("mcp-session-id", "mcp_cleanupafter01")],
+                Json(body),
+            )
+        })
+        .delete(move |headers: HeaderMap| {
+            let ds = ds.clone();
+            async move {
+                let sid = headers
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                ds.lock().unwrap().push(sid);
+                http::StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    let (mut child, server) = bridge_with_mock(app).await?;
+    let mut input = child.stdin.take().expect("bridge stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("bridge stdout"));
+    writeln!(input, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize"}}"#)?;
+    let mut line = String::new();
+    stdout.read_line(&mut line)?;
+    drop(stdout);
+    writeln!(input, r#"{{"jsonrpc":"2.0","id":2,"method":"ping"}}"#)?;
+    drop(input);
+    let output = child.wait_with_output()?;
+    server.abort();
+    assert_eq!(output.status.code(), Some(1));
+    let diagnostic: Value = serde_json::from_slice(&output.stderr)?;
+    assert_eq!(diagnostic["error"]["code"], "MCP_STDOUT_FAILED");
+    assert_eq!(
+        *deleted.lock().unwrap(),
+        vec![Some("mcp_cleanupafter01".to_string())]
+    );
+    Ok(())
+}

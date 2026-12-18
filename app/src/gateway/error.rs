@@ -16,6 +16,10 @@ pub enum FaultKind {
 }
 
 #[derive(Debug, Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent diagnostic flags lazily boxed inside FaultExtra"
+)]
 pub struct FaultExtra {
     pub param: Option<String>,
     pub public_message: Option<String>,
@@ -32,6 +36,7 @@ pub struct FaultExtra {
     pub quota_reason: Option<String>,
     pub tool_protocol_reason: Option<String>,
     pub retry_after_secs: Option<u64>,
+    pub upstream_response: bool,
 }
 
 /// Compact structured gateway fault carrying an uppercase machine code, HTTP status,
@@ -181,6 +186,17 @@ impl GatewayFault {
     #[must_use]
     pub fn retry_after_secs(&self) -> Option<u64> {
         self.extra.as_deref().and_then(|e| e.retry_after_secs)
+    }
+
+    #[must_use]
+    pub fn with_upstream_response(mut self) -> Self {
+        self.extra_mut().upstream_response = true;
+        self
+    }
+
+    #[must_use]
+    pub fn is_upstream_response(&self) -> bool {
+        self.extra.as_deref().is_some_and(|e| e.upstream_response)
     }
 
     /// Returns the curated human-readable error message shared across `OpenAI`, Anthropic, Vertex,

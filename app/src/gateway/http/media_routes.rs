@@ -89,6 +89,7 @@ impl GatewayApp {
                             status: err.http_status(),
                             duration_ms: elapsed_ms,
                             error_code: Some(err.code.clone()),
+                            key_id: grant.usage_credit().key_id().map(Box::from),
                             ..Default::default()
                         },
                         err.media_diagnostics().cloned(),
@@ -107,6 +108,7 @@ impl GatewayApp {
                 status: 200,
                 duration_ms: elapsed_ms,
                 error_code: None,
+                key_id: grant.usage_credit().key_id().map(Box::from),
                 ..Default::default()
             },
             u64::try_from(img.bytes_len).unwrap_or(u64::MAX),
@@ -188,6 +190,7 @@ impl GatewayApp {
                             status: err.http_status(),
                             duration_ms: elapsed_ms,
                             error_code: Some(err.code.clone()),
+                            key_id: grant.usage_credit().key_id().map(Box::from),
                             ..Default::default()
                         },
                         err.media_diagnostics().cloned(),
@@ -206,6 +209,7 @@ impl GatewayApp {
                 status: 200,
                 duration_ms: elapsed_ms,
                 error_code: None,
+                key_id: grant.usage_credit().key_id().map(Box::from),
                 ..Default::default()
             },
             u64::try_from(music.bytes_len).unwrap_or(u64::MAX),
@@ -302,6 +306,7 @@ impl GatewayApp {
                             status: err.http_status(),
                             duration_ms: elapsed_ms,
                             error_code: Some(err.code.clone()),
+                            key_id: grant.usage_credit().key_id().map(Box::from),
                             ..Default::default()
                         },
                         err.media_diagnostics().cloned(),
@@ -320,6 +325,7 @@ impl GatewayApp {
                 status: 200,
                 duration_ms: elapsed_ms,
                 error_code: None,
+                key_id: grant.usage_credit().key_id().map(Box::from),
                 ..Default::default()
             },
             u64::try_from(vid.bytes_len).unwrap_or(u64::MAX),

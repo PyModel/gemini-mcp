@@ -391,7 +391,9 @@ pub fn build_responses_sse_body(result: &TurnResult) -> String {
     let mut created_resp = response.clone();
     if let Some(o) = created_resp.as_object_mut() {
         o.insert("status".into(), Value::String("in_progress".into()));
+        o.insert("completed_at".into(), Value::Null);
         o.insert("output".into(), Value::Array(Vec::new()));
+        o.insert("usage".into(), Value::Null);
     }
     let mut m = Map::new();
     m.insert("response".into(), created_resp.clone());
@@ -612,7 +614,19 @@ pub fn format_responses_terminal_sse(
     unsent_text: &str,
     seq: &mut u64,
 ) -> Vec<String> {
-    format_responses_terminal_sse_at(turn, msg_item_id, msg_opened, unsent_text, seq, 0)
+    let msg_output_index = usize::from(
+        turn.reasoning_content
+            .as_deref()
+            .is_some_and(|r| !r.is_empty()),
+    );
+    format_responses_terminal_sse_at(
+        turn,
+        msg_item_id,
+        msg_opened,
+        unsent_text,
+        seq,
+        msg_output_index,
+    )
 }
 
 /// Like [`format_responses_terminal_sse`], placing the assistant message at `msg_output_index`

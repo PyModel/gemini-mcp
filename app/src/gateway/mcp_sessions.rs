@@ -23,6 +23,9 @@ fn spawn_session_sse_keepalive(
     weak: mpsc::WeakSender<Result<Bytes, std::io::Error>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -63,6 +66,7 @@ struct SessionEntry {
     last_seen: Instant,
     is_legacy_sse: bool,
     sse_tx: Option<mpsc::Sender<Result<Bytes, std::io::Error>>>,
+    sse_send_lock: Arc<tokio::sync::Mutex<()>>,
     next_gen: u64,
     in_flight: BTreeMap<String, (u64, oneshot::Sender<()>)>,
     next_event_id: u64,
@@ -81,6 +85,7 @@ impl SessionEntry {
             last_seen: Instant::now(),
             is_legacy_sse,
             sse_tx,
+            sse_send_lock: Arc::new(tokio::sync::Mutex::new(())),
             next_gen: 0,
             in_flight: BTreeMap::new(),
             next_event_id: 0,
@@ -204,6 +209,9 @@ impl McpSessionManager {
         shutdown_rx: watch::Receiver<bool>,
     ) -> Result<(String, mpsc::Receiver<Result<Bytes, std::io::Error>>), GatewayFault> {
         let mut map = self.sessions.lock()?;
+        if *shutdown_rx.borrow() {
+            return Err(GatewayFault::new("SERVER_SHUTDOWN", 503).with_retry_after_secs(2));
+        }
         sweep_sessions(&mut map);
         if map.len() >= MAX_MCP_SESSIONS {
             return Err(GatewayFault::new("MCP_SESSION_CAPACITY", 429));
@@ -237,6 +245,9 @@ impl McpSessionManager {
         }
         let replay_after = last_event_id.map(|raw| parse_last_event_id(session_id, raw));
         let mut map = self.sessions.lock()?;
+        if *shutdown_rx.borrow() {
+            return Err(GatewayFault::new("SERVER_SHUTDOWN", 503).with_retry_after_secs(2));
+        }
         sweep_sessions(&mut map);
         let entry = map
             .get_mut(session_id)
@@ -248,13 +259,17 @@ impl McpSessionManager {
         entry.last_seen = Instant::now();
         let (tx, rx) = mpsc::channel(64);
         let _ = tx.try_send(Ok(Bytes::from_static(b": connected\n\n")));
-        let _ = tx.try_send(Ok(Bytes::from(format!("id: {session_id}:0\ndata:\n\n"))));
         if let Some(Some(after_seq)) = replay_after {
             for (seq, frame) in &entry.recent_events {
                 if *seq > after_seq {
                     let _ = tx.try_send(Ok(frame.clone()));
                 }
             }
+        } else {
+            let _ = tx.try_send(Ok(Bytes::from(format!(
+                "id: {session_id}:{}\ndata:\n\n",
+                entry.next_event_id
+            ))));
         }
         spawn_session_sse_keepalive(tx.downgrade(), shutdown_rx);
         entry.sse_tx = Some(tx);
@@ -368,12 +383,28 @@ impl McpSessionManager {
     ) -> Result<(), GatewayFault> {
         let encoded =
             serde_json::to_string(payload).map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
+        let send_lock = {
+            let map = self.sessions.lock()?;
+            let entry = map
+                .get(session_id)
+                .filter(|e| e.owner == owner)
+                .ok_or_else(|| GatewayFault::new("MCP_SESSION_NOT_FOUND", 404))?;
+            Arc::clone(&entry.sse_send_lock)
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let _send_guard = tokio::time::timeout_at(deadline, send_lock.lock())
+            .await
+            .map_err(|_| GatewayFault::new("MCP_SSE_DISCONNECTED", 410))?;
         let (tx, frame) = {
             let mut map = self.sessions.lock()?;
             let entry = map
                 .get_mut(session_id)
                 .filter(|e| e.owner == owner)
                 .ok_or_else(|| GatewayFault::new("MCP_SESSION_NOT_FOUND", 404))?;
+            let tx = entry
+                .sse_tx
+                .clone()
+                .ok_or_else(|| GatewayFault::new("MCP_SSE_DISCONNECTED", 410))?;
             entry.last_seen = Instant::now();
             entry.next_event_id = entry.next_event_id.saturating_add(1);
             let seq = entry.next_event_id;
@@ -381,16 +412,32 @@ impl McpSessionManager {
                 "id: {session_id}:{seq}\nevent: message\ndata: {encoded}\n\n"
             ));
             entry.record_event(seq, frame.clone());
-            let tx = entry
-                .sse_tx
-                .clone()
-                .ok_or_else(|| GatewayFault::new("MCP_SSE_DISCONNECTED", 410))?;
             (tx, frame)
         };
-        tokio::time::timeout(Duration::from_secs(5), tx.send(Ok(frame)))
+        tokio::time::timeout_at(deadline, tx.send(Ok(frame)))
             .await
             .map_err(|_| GatewayFault::new("MCP_SSE_DISCONNECTED", 410))?
             .map_err(|_| GatewayFault::new("MCP_SSE_DISCONNECTED", 410))
+    }
+
+    /// Allocates the next monotonic `id: {sid}:{seq}` for an encoded JSON-RPC payload, buffers the
+    /// formatted SSE frame for `Last-Event-ID` replay, and returns it.
+    pub(crate) fn record_sse_event(
+        &self,
+        session_id: &str,
+        owner: &str,
+        encoded_json: &str,
+    ) -> Option<Bytes> {
+        let mut map = self.sessions.lock().ok()?;
+        let entry = map.get_mut(session_id).filter(|e| e.owner == owner)?;
+        entry.last_seen = Instant::now();
+        entry.next_event_id = entry.next_event_id.saturating_add(1);
+        let seq = entry.next_event_id;
+        let frame = Bytes::from(format!(
+            "id: {session_id}:{seq}\nevent: message\ndata: {encoded_json}\n\n"
+        ));
+        entry.record_event(seq, frame.clone());
+        Some(frame)
     }
 
     /// Terminates a session cleanly (cancelling in-flight calls and dropping any SSE sender).
@@ -526,14 +573,13 @@ impl crate::gateway::http::GatewayApp {
                 hv,
             );
         }
-        let resp = self
-            .execute_mcp_jsonrpc_post(
-                &forward_headers,
-                body,
-                &grant,
-                McpSessionMint::ReuseExisting,
-            )
-            .await?;
+        let resp = Box::pin(self.execute_mcp_jsonrpc_post(
+            &forward_headers,
+            body,
+            &grant,
+            McpSessionMint::ReuseExisting,
+        ))
+        .await?;
         let status = resp.status();
         if status == StatusCode::ACCEPTED {
             return Ok(empty_response(202, &[]));

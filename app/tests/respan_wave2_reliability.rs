@@ -110,6 +110,16 @@ where
                             MockReply::Reset => {
                                 respond.send_reset(h2::Reason::INTERNAL_ERROR);
                             }
+                            MockReply::OpenThenReset => {
+                                let resp = Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .body(())
+                                    .unwrap();
+                                if let Ok(mut send) = respond.send_response(resp, false) {
+                                    send.send_reset(h2::Reason::INTERNAL_ERROR);
+                                }
+                            }
                         }
                     });
                 }
@@ -124,6 +134,7 @@ enum MockReply {
     HttpStatus(u16, Option<&'static str>),
     GrpcStatus(i32, &'static str),
     Reset,
+    OpenThenReset,
 }
 
 async fn post_json(
@@ -473,4 +484,112 @@ async fn decoupled_connect_timeout_maps_stalled_dial_to_502() {
     .unwrap_err();
     assert_eq!(err2.code, "NATIVE_TURN_TIMEOUT");
     assert_eq!(err2.http_status(), 504);
+}
+
+#[tokio::test]
+async fn admission_queue_wakes_waiter_when_max_concurrent_increases() {
+    let q = AdmissionQueue::new();
+    let hold = q.acquire("seed", 1, 1000, 16).await.unwrap();
+    let ready = Arc::new(Notify::new());
+    let ready_bg = Arc::clone(&ready);
+    let q_bg = q.clone();
+    let waiter = tokio::spawn(async move {
+        ready_bg.notify_one();
+        q_bg.acquire("key:a", 1, 30_000, 16).await
+    });
+    ready.notified().await;
+    tokio::task::yield_now().await;
+
+    let started = Instant::now();
+    let g_b = q.acquire("key:b", 3, 5000, 16).await.unwrap();
+    let g_a = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("waiter must wake when max_concurrent rises")
+        .unwrap()
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    drop((g_a, g_b, hold));
+}
+
+#[tokio::test]
+async fn quota_429_then_open_stream_reset_retains_quota_fault_and_account_id() {
+    let addr = spawn_scripted_h2(|auth, _, _| async move {
+        if auth.contains("tok_1") {
+            MockReply::HttpStatus(429, Some("45"))
+        } else {
+            MockReply::OpenThenReset
+        }
+    })
+    .await;
+    let tmp = TempDir::new("w2-rel-t45");
+    let (gw, key) = make_gw(
+        tmp.path(),
+        addr,
+        PoolPolicy {
+            allow_failover: true,
+            allow_quota_failover: true,
+            ..Default::default()
+        },
+        &json!({ "timeoutMs": 5000 }),
+        two_accounts(),
+        EnvSnapshot::default(),
+    );
+
+    // Unary: acct_1 429 -> acct_2 opens then resets -> retains NATIVE_QUOTA_EXHAUSTED + acct_1.
+    let (st, hdrs, body) = post_json(
+        &gw,
+        "/v1/chat/completions",
+        &[("Authorization", &format!("Bearer {key}"))],
+        json!({ "model": "gemini-neon", "messages": [{ "role": "user", "content": "hi" }] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["error"]["code"], "NATIVE_QUOTA_EXHAUSTED");
+    let req_id = hdrs.get("x-request-id").unwrap().to_str().unwrap();
+    let sess_resp = gw
+        .handle_with_remote(
+            Request::builder()
+                .method("GET")
+                .uri("/admin/api/session")
+                .header("Host", HOST)
+                .body(Body::empty())
+                .unwrap(),
+            LO,
+        )
+        .await;
+    assert_eq!(sess_resp.status(), StatusCode::OK);
+    let cookie = sess_resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let rec_resp = gw
+        .handle_with_remote(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/admin/api/requests/{req_id}"))
+                .header("Host", HOST)
+                .header("Cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+            LO,
+        )
+        .await;
+    assert_eq!(rec_resp.status(), StatusCode::OK);
+    let rec: Value = serde_json::from_slice(
+        &axum::body::to_bytes(rec_resp.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rec["request"]["accountId"], "acct_1", "{rec}");
+    assert_eq!(
+        rec["request"]["errorCode"], "NATIVE_QUOTA_EXHAUSTED",
+        "{rec}"
+    );
 }

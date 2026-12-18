@@ -30,6 +30,7 @@ impl GatewayApp {
         telemetry_path: &str,
         model_id: &str,
         forced_account_id: Option<&str>,
+        key_id: Option<&str>,
         started: Instant,
         err: &crate::gateway::provider::TurnExecutionError,
     ) -> Result<Response, GatewayFault> {
@@ -52,6 +53,7 @@ impl GatewayApp {
                     status: err.fault.http_status(),
                     duration_ms: elapsed_ms,
                     error_code: Some(err.fault.code.clone()),
+                    key_id: key_id.map(Box::from),
                     ..Default::default()
                 },
                 0,
@@ -138,6 +140,7 @@ impl GatewayApp {
                     telemetry_path,
                     canonical_model_id,
                     forced_account_id,
+                    grant.usage_credit().key_id(),
                     started,
                     &err,
                 ),
@@ -156,7 +159,7 @@ impl GatewayApp {
             started,
             credit.key_id(),
         );
-        let outcome = match execute_chat_turn(
+        let outcome = match Box::pin(execute_chat_turn(
             &self.store,
             &self.accounts,
             Some(&self.telemetry),
@@ -166,7 +169,7 @@ impl GatewayApp {
             raw_body,
             &normalized,
             forced_account_id,
-        )
+        ))
         .await
         {
             Ok(out) => {
@@ -179,6 +182,7 @@ impl GatewayApp {
                     telemetry_path,
                     normalized.model.id,
                     forced_account_id,
+                    credit.key_id(),
                     started,
                     &err,
                 );
@@ -283,8 +287,7 @@ impl GatewayApp {
             } else {
                 "chat"
             };
-            return self
-                .render_chat_or_responses(route, path, &parsed, &grant, None)
+            return Box::pin(self.render_chat_or_responses(route, path, &parsed, &grant, None))
                 .await;
         }
 

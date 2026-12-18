@@ -154,6 +154,31 @@ impl AdmissionInner {
         }
     }
 
+    fn dispatch_waiters_locked(self: &Arc<Self>, state: &mut QueueState, cap: u64) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        while self.active.load(Ordering::Acquire) < cap {
+            let Some(waiter) = state.pop_next() else {
+                break;
+            };
+            self.pending_queue
+                .store(state.total_pending, Ordering::Release);
+            if waiter.tx.is_closed() {
+                continue;
+            }
+            self.active.fetch_add(1, Ordering::AcqRel);
+            let guard = OwnedActiveGuard::new(Arc::clone(self));
+            if let Err(mut returned) = waiter.tx.send(guard) {
+                returned.disarm();
+                let prev = self.active.fetch_sub(1, Ordering::AcqRel);
+                if prev <= 1 {
+                    self.idle_notify.notify_waiters();
+                }
+            }
+        }
+    }
+
     fn release_slot(self: &Arc<Self>) {
         let mut state = self
             .state
@@ -172,7 +197,10 @@ impl AdmissionInner {
                 }
                 let guard = OwnedActiveGuard::new(Arc::clone(self));
                 match waiter.tx.send(guard) {
-                    Ok(()) => return,
+                    Ok(()) => {
+                        self.dispatch_waiters_locked(&mut state, cap);
+                        return;
+                    }
                     Err(mut returned) => returned.disarm(),
                 }
             }
@@ -253,17 +281,33 @@ impl AdmissionQueue {
         drop(drained);
     }
 
-    /// Attempts to acquire a slot immediately without waiting or barging ahead of queued callers.
-    #[must_use]
-    pub(crate) fn try_acquire_now(&self, max_concurrent: u64) -> Option<OwnedActiveGuard> {
+    /// Updates the concurrency ceiling and wakes queued waiters if capacity increased.
+    pub(crate) fn update_max_concurrent(&self, max_concurrent: u64) {
         let cap = max_concurrent.max(1);
-        self.inner.max_concurrent.store(cap, Ordering::Release);
-        let state = self
+        let mut state = self
             .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.inner.shutting_down.load(Ordering::Acquire) || state.total_pending > 0 {
+        self.inner.max_concurrent.store(cap, Ordering::Release);
+        self.inner.dispatch_waiters_locked(&mut state, cap);
+    }
+
+    /// Attempts to acquire a slot immediately without waiting or barging ahead of queued callers.
+    #[must_use]
+    pub(crate) fn try_acquire_now(&self, max_concurrent: u64) -> Option<OwnedActiveGuard> {
+        let cap = max_concurrent.max(1);
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.inner.max_concurrent.store(cap, Ordering::Release);
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inner.dispatch_waiters_locked(&mut state, cap);
+        if state.total_pending > 0 {
             return None;
         }
         let active = self.inner.active.load(Ordering::Acquire);
@@ -285,16 +329,17 @@ impl AdmissionQueue {
         queue_max_pending: u64,
     ) -> Result<OwnedActiveGuard, GatewayFault> {
         let cap = max_concurrent.max(1);
-        self.inner.max_concurrent.store(cap, Ordering::Release);
         let (waiter_id, rx) = {
             let mut state = self
                 .inner
                 .state
                 .lock()
                 .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
+            self.inner.max_concurrent.store(cap, Ordering::Release);
             if self.inner.shutting_down.load(Ordering::Acquire) {
                 return Err(shutdown_fault());
             }
+            self.inner.dispatch_waiters_locked(&mut state, cap);
             let active = self.inner.active.load(Ordering::Acquire);
             if state.total_pending == 0 && active < cap {
                 self.inner.active.fetch_add(1, Ordering::AcqRel);

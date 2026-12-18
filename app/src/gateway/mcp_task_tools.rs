@@ -10,6 +10,26 @@ use crate::gateway::mcp_tasks::{MAX_WAIT_SECONDS, is_valid_task_id};
 use crate::gateway::state::TokenTally;
 use crate::gateway::telemetry::now_iso;
 
+struct CancelTaskOnDrop {
+    tasks: Arc<crate::gateway::mcp_tasks::McpTaskManager>,
+    task_id: Option<String>,
+    owner: String,
+}
+
+impl CancelTaskOnDrop {
+    fn disarm(&mut self) {
+        self.task_id = None;
+    }
+}
+
+impl Drop for CancelTaskOnDrop {
+    fn drop(&mut self) {
+        if let Some(id) = self.task_id.take() {
+            let _ = self.tasks.cancel_task(&id, &self.owner);
+        }
+    }
+}
+
 impl crate::gateway::http::GatewayApp {
     pub(crate) async fn execute_mcp_task_tool(
         &self,
@@ -255,6 +275,7 @@ impl crate::gateway::http::GatewayApp {
                                         status: 200,
                                         duration_ms: ms,
                                         error_code: None,
+                                        key_id: credit.key_id().map(Box::from),
                                         ..Default::default()
                                     },
                                     out.turn.output_bytes(),
@@ -289,6 +310,7 @@ impl crate::gateway::http::GatewayApp {
                                         status: e.fault.http_status(),
                                         duration_ms: ms,
                                         error_code: Some(e.fault.code.clone()),
+                                        key_id: credit.key_id().map(Box::from),
                                         ..Default::default()
                                     },
                                     0,
@@ -307,12 +329,20 @@ impl crate::gateway::http::GatewayApp {
                 });
 
                 self.mcp_tasks.attach_abort(&task_id, handle.abort_handle());
+                let mut cancel_on_drop = CancelTaskOnDrop {
+                    tasks: Arc::clone(&self.mcp_tasks),
+                    task_id: Some(task_id.clone()),
+                    owner: grant.owner().to_string(),
+                };
                 let final_rec = match self
                     .mcp_tasks
                     .wait_for_task(&task_id, grant.owner(), wait_secs)
                     .await
                 {
-                    Ok(r) => r,
+                    Ok(r) => {
+                        cancel_on_drop.disarm();
+                        r
+                    }
                     Err(e) => return McpToolOutcome::ExecutionError(e),
                 };
                 let pub_json = final_rec.to_public_json();

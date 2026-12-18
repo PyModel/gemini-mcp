@@ -7,7 +7,9 @@ use axum::response::Response;
 use serde_json::{Value, json};
 
 use crate::gateway::error::GatewayFault;
-use crate::gateway::http::{GatewayApp, json_response};
+use crate::gateway::http::{
+    GatewayApp, is_remote_bind_host, is_remote_origin, json_response, parse_public_origin,
+};
 use crate::gateway::model_mapping::MappedTarget;
 use crate::gateway::pool::account_supports_model;
 use crate::gateway::state::{canonical_key_model, now_ms};
@@ -55,13 +57,13 @@ struct RequestFilter {
 }
 
 impl RequestFilter {
-    fn from_query(query: Option<&str>) -> Self {
+    fn from_query(query: Option<&str>) -> Result<Self, GatewayFault> {
         let mut f = Self {
             limit: DEFAULT_LIMIT,
             ..Self::default()
         };
         let Some(q) = query else {
-            return f;
+            return Ok(f);
         };
         for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
             let val = v.trim();
@@ -69,7 +71,16 @@ impl RequestFilter {
                 continue;
             }
             match k.as_ref() {
-                "status" => f.status = val.parse::<u16>().ok(),
+                "status" => {
+                    let parsed = val
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|code| (100..=599).contains(code))
+                        .ok_or_else(|| {
+                            GatewayFault::bad_request("INVALID_STATUS_FILTER").with_param("status")
+                        })?;
+                    f.status = Some(parsed);
+                }
                 "model" => f.model = Some(val.to_ascii_lowercase()),
                 "accountId" => f.account_id = Some(val.to_string()),
                 "keyId" => f.key_id = Some(val.to_string()),
@@ -83,7 +94,7 @@ impl RequestFilter {
                 _ => {}
             }
         }
-        f
+        Ok(f)
     }
 
     fn matches(&self, s: &RequestSample) -> bool {
@@ -138,7 +149,7 @@ impl GatewayApp {
         &self,
         query: Option<&str>,
     ) -> Result<Response, GatewayFault> {
-        let filter = RequestFilter::from_query(query);
+        let filter = RequestFilter::from_query(query)?;
         let samples = self.telemetry.lock()?.request_samples();
         let total = samples.len();
         let items: Vec<Value> = samples
@@ -174,7 +185,7 @@ impl GatewayApp {
         &self,
         query: Option<&str>,
     ) -> Result<Response, GatewayFault> {
-        let filter = RequestFilter::from_query(query);
+        let filter = RequestFilter::from_query(query)?;
         let format = query
             .and_then(|q| {
                 url::form_urlencoded::parse(q.as_bytes())
@@ -325,9 +336,23 @@ impl GatewayApp {
             if self.pool.stats().is_soft_cooling(id, spec.id) {
                 reasons.push("soft_cooling");
             }
+            let eligible = reasons
+                .iter()
+                .all(|r| matches!(*r, "soft_cooling" | "cooling_down" | "terms_required"));
+            let is_fallback = reasons
+                .iter()
+                .any(|r| matches!(*r, "cooling_down" | "terms_required"));
+            let tier = if !eligible {
+                "excluded"
+            } else if is_fallback {
+                "fallback"
+            } else {
+                "healthy"
+            };
             candidates.push(json!({
                 "id": id,
-                "eligible": reasons.is_empty() || reasons.iter().all(|r| *r == "soft_cooling"),
+                "eligible": eligible,
+                "tier": tier,
                 "skipReasons": reasons,
                 "inFlight": self.pool.in_flight_count(id),
                 "ewmaHeadMs": self.pool.stats().ewma_head_ms(id, spec.id),
@@ -361,7 +386,8 @@ impl GatewayApp {
 
     /// Atomically reloads `.env` and validates runtime configuration tables without dropping live
     /// traffic; rejects invalid config with `422` leaving existing state untouched (`Wave 2`).
-    pub fn reload_env(&self) -> Result<Value, GatewayFault> {
+    pub async fn reload_env(&self) -> Result<Value, GatewayFault> {
+        let _reload_guard = self.reload_lock.lock().await;
         let to_422 = |e: GatewayFault| {
             let mut f = GatewayFault::new(e.code, 422);
             if let Some(m) = e.extra.as_deref().and_then(|x| x.public_message.clone()) {
@@ -372,7 +398,8 @@ impl GatewayApp {
         let next_env = crate::gateway::environment::load_local_environment().map_err(to_422)?;
         let oauth_profile =
             crate::wire::oauth::parse_oauth_profile_from_env(&next_env).map_err(to_422)?;
-        let _ = crate::wire::transport::H2Keepalive::from_env(&next_env).map_err(to_422)?;
+        let next_keepalive =
+            crate::wire::transport::H2Keepalive::from_env(&next_env).map_err(to_422)?;
         let next_probes = match next_env.get("GATEWAY_ALLOWED_PROBE_HOSTS") {
             Some(raw) if !raw.trim().is_empty() => {
                 let mut list = Vec::new();
@@ -385,15 +412,35 @@ impl GatewayApp {
             }
             _ => Vec::new(),
         };
-        let next_admin_pw = match next_env
+        let next_pw_raw = next_env
             .get("GATEWAY_ADMIN_PASSWORD")
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty());
+        let admin_required = next_pw_raw.is_some();
+        if !admin_required
+            && (is_remote_bind_host(&self.bind_host)
+                || self.public_origin.as_deref().is_some_and(is_remote_origin))
         {
-            Some(pw) if !pw.trim().is_empty() => {
-                Some(crate::gateway::state::password_record(&pw).map_err(to_422)?)
-            }
-            Some(_) => return Err(GatewayFault::new("ADMIN_PASSWORD_MIN_12_CHARS", 422)),
+            return Err(GatewayFault::new("ADMIN_PASSWORD_REQUIRED_FOR_REMOTE", 422));
+        }
+        let next_origin = match next_env
+            .get("GATEWAY_PUBLIC_ORIGIN")
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(raw) => Some(parse_public_origin(raw.trim()).map_err(to_422)?),
             None => None,
+        };
+        let next_ca_state = if let Some(ca_raw) = next_env
+            .get("GATEWAY_CA_CERT_FILE")
+            .filter(|s| !s.trim().is_empty())
+        {
+            let trimmed = ca_raw.trim().to_string();
+            let certs =
+                crate::wire::proxy::load_ca_certs_from_pem_file(std::path::Path::new(&trimmed))
+                    .map_err(to_422)?;
+            let fp = crate::wire::proxy::ca_certs_fingerprint(&certs);
+            Some((trimmed, fp))
+        } else {
+            None
         };
         let next_native_yt = crate::gateway::environment::parse_bool_env(
             next_env.get("GATEWAY_NATIVE_YOUTUBE").as_deref(),
@@ -426,12 +473,57 @@ impl GatewayApp {
             "INVALID_EXTENDED_THINKING",
         )
         .map_err(to_422)?;
-        let next_prices = crate::gateway::state::TokenPrices::from_env(&next_env);
-        let next_timeouts =
-            crate::gateway::generate_timeouts::GenerateTimeouts::from_env(&next_env);
+        let prices_raw = next_env.get("GATEWAY_TOKEN_PRICES").unwrap_or_default();
+        let (next_prices, ignored_prices) = crate::gateway::state::TokenPrices::parse(&prices_raw);
+        if !ignored_prices.is_empty() {
+            return Err(GatewayFault::new("INVALID_TOKEN_PRICES", 422));
+        }
+        let timeouts_raw = next_env
+            .get("GATEWAY_GENERATE_TIMEOUTS")
+            .unwrap_or_default();
+        let (next_timeouts, ignored_timeouts) =
+            crate::gateway::generate_timeouts::GenerateTimeouts::parse(&timeouts_raw);
+        if !ignored_timeouts.is_empty() {
+            return Err(GatewayFault::new("INVALID_GENERATE_TIMEOUTS", 422));
+        }
         let next_replies = crate::gateway::generic_replies::GenericReplies::from_env(&next_env);
         let next_telem_cap =
             crate::gateway::telemetry::TelemetryStore::capacity_from_env(&next_env);
+
+        let (next_admin_update, credentials_changed) = if let Some(pw) = next_pw_raw {
+            if pw.trim().is_empty() || !(12..=256).contains(&pw.len()) {
+                return Err(GatewayFault::new("ADMIN_PASSWORD_MIN_12_CHARS", 422));
+            }
+            let (unchanged, next_fp) = {
+                let store = self.store.lock()?;
+                (
+                    store.runtime_admin.is_some() && store.admin_password_matches_fingerprint(&pw),
+                    store.fingerprint_admin_password(&pw),
+                )
+            };
+            if unchanged {
+                (None, false)
+            } else {
+                let _permit = self
+                    .scrypt_permits
+                    .acquire()
+                    .await
+                    .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
+                let record = tokio::task::spawn_blocking(move || {
+                    crate::gateway::state::password_record(&pw)
+                })
+                .await
+                .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?
+                .map_err(to_422)?;
+                (Some((Some(record), Some(next_fp))), true)
+            }
+        } else {
+            let had_admin = {
+                let store = self.store.lock()?;
+                store.runtime_admin.is_some() || store.runtime_admin_required
+            };
+            (Some((None, None)), had_admin)
+        };
 
         let mut restart_required: Vec<&'static str> = Vec::new();
         if next_env
@@ -448,21 +540,26 @@ impl GatewayApp {
         {
             restart_required.push("listenPort");
         }
-        let next_origin = next_env
-            .get("GATEWAY_PUBLIC_ORIGIN")
-            .filter(|s| !s.trim().is_empty());
         if next_origin != self.public_origin {
             restart_required.push("publicOrigin");
         }
-        if next_env.get("GATEWAY_CA_CERT_FILE") != self.env.get("GATEWAY_CA_CERT_FILE") {
+        if next_ca_state != self.startup_ca_cert_state {
             restart_required.push("caCertFile");
         }
+        if next_keepalive != self.startup_h2_keepalive {
+            restart_required.push("http2PingIntervalMs");
+        }
 
-        let admin_required = next_admin_pw.is_some();
         {
             let mut store = self.store.lock()?;
+            let mut sec = self.security.lock()?;
+            let mut telem = self.telemetry.lock()?;
+            let mut probes = self.probe_hosts.lock()?;
             store.runtime_oauth_profile = oauth_profile;
-            store.runtime_admin = next_admin_pw;
+            if let Some((next_admin, next_fp)) = next_admin_update {
+                store.runtime_admin = next_admin;
+                store.runtime_admin_fp = next_fp;
+            }
             store.runtime_admin_required = admin_required;
             store.native_youtube_default = next_native_yt;
             store.prefix_cache_default = next_prefix_cache;
@@ -474,10 +571,7 @@ impl GatewayApp {
             store.runtime_token_prices = next_prices;
             store.runtime_generate_timeouts = next_timeouts;
             store.runtime_generic_replies = next_replies;
-        }
-        self.security.lock()?.admin_auth_required = admin_required;
-        {
-            let mut telem = self.telemetry.lock()?;
+            sec.apply_admin_auth_reload(admin_required, credentials_changed);
             telem.set_capacity(next_telem_cap);
             telem.record_audit(
                 "gateway.reload",
@@ -487,8 +581,8 @@ impl GatewayApp {
                     "restart_required"
                 },
             );
+            *probes = next_probes;
         }
-        *self.probe_hosts.lock()? = next_probes;
         Ok(json!({
             "ok": true,
             "reloadedAt": crate::gateway::telemetry::now_iso(),

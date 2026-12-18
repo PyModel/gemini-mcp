@@ -33,7 +33,7 @@ use crate::gateway::provider::UpstreamEndpoints;
 use crate::gateway::security::{
     AdminAuthMode, CookieSecurity, ParsedHost, Security, is_internal_probe_host, parse_host_header,
 };
-use crate::gateway::state::{OpenMode, SettingsScope, StateStore, validate_settings_value};
+use crate::gateway::state::{OpenMode, StateStore};
 use crate::gateway::streaming::OwnedActiveGuard;
 use crate::gateway::telemetry::{GatewayMetrics, TelemetryStore};
 use crate::gateway::tokens::ScopedTokenManager;
@@ -61,6 +61,9 @@ use helpers::{
 pub(super) use helpers::{
     empty_response, fault_response_headers, json_response, json_response_owned, only_keys,
     read_json_object, sse_security_headers,
+};
+pub(crate) use helpers::{
+    is_remote_bind_host, is_remote_origin, parse_public_origin, validate_listener_config,
 };
 pub use listener::{
     DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_KEEPALIVE_IDLE_TIMEOUT, LimitedListener, PermittedStream,
@@ -92,6 +95,9 @@ pub struct GatewayApp {
     pub(super) in_flight_body: Arc<InFlightBodyTracker>,
     pub(super) body_read_timeout: Duration,
     pub cors: CorsConfig,
+    pub(crate) startup_h2_keepalive: crate::wire::transport::H2Keepalive,
+    pub(crate) startup_ca_cert_state: Option<(String, [u8; 32])>,
+    pub(crate) reload_lock: tokio::sync::Mutex<()>,
 }
 
 impl fmt::Debug for GatewayApp {
@@ -190,6 +196,9 @@ impl GatewayApp {
             in_flight_body: Arc::new(InFlightBodyTracker::new(cap)),
             body_read_timeout: BODY_READ_TIMEOUT,
             cors: CorsConfig::default(),
+            startup_h2_keepalive: crate::wire::transport::H2Keepalive::default(),
+            startup_ca_cert_state: None,
+            reload_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -205,71 +214,35 @@ impl GatewayApp {
         store.reload()?;
 
         store.runtime_oauth_profile = crate::wire::oauth::parse_oauth_profile_from_env(&env)?;
-        let _ = crate::wire::transport::H2Keepalive::from_env(&env)?;
-        if let Some(ca_raw) = env
+        let startup_h2_keepalive = crate::wire::transport::H2Keepalive::from_env(&env)?;
+        let startup_ca_cert_state = if let Some(ca_raw) = env
             .get("GATEWAY_CA_CERT_FILE")
             .filter(|s| !s.trim().is_empty())
         {
-            let certs = crate::wire::proxy::load_ca_certs_from_pem_file(std::path::Path::new(
-                ca_raw.trim(),
-            ))?;
+            let trimmed = ca_raw.trim().to_string();
+            let certs =
+                crate::wire::proxy::load_ca_certs_from_pem_file(std::path::Path::new(&trimmed))?;
+            let fp = crate::wire::proxy::ca_certs_fingerprint(&certs);
             crate::wire::transport::register_extra_ca_certs(certs);
-        }
+            Some((trimmed, fp))
+        } else {
+            None
+        };
         let cors = CorsConfig::from_env(&env);
         apply_settings_env_defaults(&mut store, &env)?;
 
-        let mut settings = store.settings();
-        if let Some(h) = env.get("GATEWAY_HOST") {
-            settings.host = h;
+        let settings = store.settings();
+        let (listener, listener_issues) = validate_listener_config(
+            &env,
+            &settings.host,
+            settings.port,
+            store.runtime_admin_required,
+        );
+        if let Some((_, err)) = listener_issues.into_iter().next() {
+            return Err(err);
         }
-        if let Some(p_raw) = env.get("PORT") {
-            let parsed_port = p_raw
-                .parse::<u16>()
-                .map_err(|_| GatewayFault::bad_request("INVALID_SETTINGS"))?;
-            settings.port = parsed_port;
-        }
-        validate_settings_value(
-            &json!({ "host": settings.host, "port": settings.port }),
-            SettingsScope::Full,
-        )?;
-
-        let external = !matches!(settings.host.as_str(), "127.0.0.1" | "::1");
-        let allow_remote = env.get("GATEWAY_ALLOW_REMOTE").as_deref() == Some("1");
-        let public_origin = match env.get("GATEWAY_PUBLIC_ORIGIN").filter(|s| !s.is_empty()) {
-            Some(raw) => {
-                let u = Url::parse(&raw)
-                    .map_err(|_| GatewayFault::bad_request("INVALID_PUBLIC_ORIGIN"))?;
-                if !matches!(u.scheme(), "http" | "https")
-                    || !u.username().is_empty()
-                    || u.password().is_some()
-                    || u.path() != "/"
-                    || u.query().is_some()
-                    || u.fragment().is_some()
-                {
-                    return Err(GatewayFault::bad_request("INVALID_PUBLIC_ORIGIN"));
-                }
-                let host = u.host_str().unwrap_or("");
-                if u.scheme() == "http" && !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
-                    return Err(GatewayFault::bad_request("TLS_REQUIRED"));
-                }
-                Some(u.origin().ascii_serialization())
-            }
-            None => None,
-        };
-        if external && (!allow_remote || public_origin.is_none()) {
-            return Err(GatewayFault::bad_request(
-                "EXPLICIT_REMOTE_CONFIGURATION_REQUIRED",
-            ));
-        }
-        let remote_origin = public_origin.as_deref().is_some_and(|o| {
-            Url::parse(o)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .is_some_and(|h| !matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]"))
-        });
-        if !store.runtime_admin_required && (external || remote_origin) {
-            return Err(GatewayFault::new("ADMIN_PASSWORD_REQUIRED_FOR_REMOTE", 503));
-        }
+        let allow_remote = listener.allow_remote;
+        let public_origin = listener.public_origin;
 
         let callback_host = match env.get("GATEWAY_CALLBACK_HOST").filter(|s| !s.is_empty()) {
             Some(h) if h == "127.0.0.1" => h,
@@ -376,8 +349,8 @@ impl GatewayApp {
             pool,
             endpoints,
             env,
-            bind_host: settings.host,
-            listen_port: settings.port,
+            bind_host: listener.host,
+            listen_port: listener.port,
             public_origin,
             probe_hosts: Mutex::new(probe_hosts),
             started_at: Instant::now(),
@@ -389,6 +362,9 @@ impl GatewayApp {
             in_flight_body: Arc::new(InFlightBodyTracker::new(body_cap)),
             body_read_timeout: BODY_READ_TIMEOUT,
             cors,
+            startup_h2_keepalive,
+            startup_ca_cert_state,
+            reload_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -444,7 +420,7 @@ impl GatewayApp {
     /// and stops any pending OAuth loopback callback listeners.
     pub fn begin_shutdown(&self) {
         self.closing.store(true, Ordering::Release);
-        let _ = self.stopping_tx.send(true);
+        self.stopping_tx.send_replace(true);
         self.metrics.mark_shutting_down();
         self.mcp_tasks.abort_all();
         self.mcp_sessions.close_all();
@@ -468,7 +444,11 @@ impl GatewayApp {
 
     /// Subscribes to the graceful-shutdown watch channel (flipped to `true` in `begin_shutdown`).
     pub(crate) fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.stopping_tx.subscribe()
+        let mut rx = self.stopping_tx.subscribe();
+        if *rx.borrow() {
+            rx.mark_changed();
+        }
+        rx
     }
 
     /// Creates a drop guard that records `499 CLIENT_DISCONNECTED` if a unary turn future is
@@ -593,7 +573,11 @@ impl GatewayApp {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .is_some_and(|n| n > 0 && n <= 65_536);
         let mut body_slot = Some(body);
-        let mut response = match self.dispatch(&parts, &mut body_slot, peer_ip).await {
+        let mut cors_path: Option<String> = None;
+        let mut response = match self
+            .dispatch(&parts, &mut body_slot, peer_ip, &mut cors_path)
+            .await
+        {
             Ok(resp) => resp,
             Err(fault) => {
                 let status = fault.http_status();
@@ -604,9 +588,14 @@ impl GatewayApp {
                 json_response_owned(status, &fault.to_error_payload(), &hdrs)
             }
         };
-        if parts.method != Method::OPTIONS {
+        if parts.method != Method::OPTIONS
+            && let Some(norm_path) = cors_path.as_deref()
+        {
             self.cors
-                .apply_to_response(parts.uri.path(), &parts.headers, &mut response);
+                .apply_to_response(norm_path, &parts.headers, &mut response);
+        }
+        if parts.method == Method::HEAD {
+            *response.body_mut() = Body::empty();
         }
         // Drain small unread request bodies under a strict timeout (`A-016`) so HTTP/1.1 peers
         // do not see TCP RST while slowloris senders cannot pin handler tasks.
@@ -625,6 +614,7 @@ impl GatewayApp {
         parts: &axum::http::request::Parts,
         body: &mut Option<Body>,
         peer_ip: Option<IpAddr>,
+        cors_path: &mut Option<String>,
     ) -> Result<Response, GatewayFault> {
         let headers = &parts.headers;
         let method = &parts.method;
@@ -722,6 +712,7 @@ impl GatewayApp {
             return Err(GatewayFault::new("HOST_REJECTED", 403));
         }
 
+        *cors_path = Some(full_url.path().to_string());
         if let Some(preflight) = self.cors.maybe_preflight(method, full_url.path(), headers) {
             return Ok(preflight);
         }
@@ -747,11 +738,7 @@ impl GatewayApp {
                 "emptyResponseFailoverEnabled": p.allow_empty_response_failover,
                 "automaticRecoveryEnabled": p.allow_automatic_recovery,
             });
-            let mut resp = json_response(200, &body, &[]);
-            if method == Method::HEAD {
-                *resp.body_mut() = Body::empty();
-            }
-            return Ok(resp);
+            return Ok(json_response(200, &body, &[]));
         }
 
         if (method == Method::GET || method == Method::HEAD) && path == "/ready" {
@@ -771,11 +758,7 @@ impl GatewayApp {
                 );
                 body = Value::Object(ordered);
             }
-            let mut resp = json_response(if ready { 200 } else { 503 }, &body, &[]);
-            if method == Method::HEAD {
-                *resp.body_mut() = Body::empty();
-            }
-            return Ok(resp);
+            return Ok(json_response(if ready { 200 } else { 503 }, &body, &[]));
         }
 
         if method == Method::GET && (path == "/" || path == "/admin") {
