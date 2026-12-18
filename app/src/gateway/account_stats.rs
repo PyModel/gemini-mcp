@@ -21,11 +21,26 @@ struct AccountModelStat {
     last_fail_at: Option<Instant>,
 }
 
+/// Callback invoked when capacity changes (e.g., pacing expires or an account slot frees).
+pub(crate) type CapacityCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// Thread-safe ephemeral stats shared across an [`AccountPool`](crate::gateway::pool::AccountPool)
 /// and its `restricted_to` clones.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct EphemeralAccountStats {
     entries: Arc<Mutex<HashMap<(String, String), AccountModelStat>>>,
+    pacing: Arc<Mutex<HashMap<(String, String), Instant>>>,
+    downgrade_cool: Arc<Mutex<HashMap<(String, String), Instant>>>,
+    capacity_cb: Arc<Mutex<Option<CapacityCallback>>>,
+}
+
+impl std::fmt::Debug for EphemeralAccountStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EphemeralAccountStats")
+            .field("entries", &self.entries)
+            .field("pacing_len", &self.pacing.lock().map_or(0, |m| m.len()))
+            .finish_non_exhaustive()
+    }
 }
 
 impl EphemeralAccountStats {
@@ -63,19 +78,34 @@ impl EphemeralAccountStats {
         stat.last_head_at = Some(now);
     }
 
-    /// Resets the consecutive failure streak for `(account_id, model_id)`.
+    /// Resets the consecutive failure streak and clears active RAM pacing for `(account_id, model_id)`.
     pub(crate) fn record_success(&self, account_id: &str, model_id: &str) {
         if account_id.is_empty() || model_id.is_empty() {
             return;
         }
-        let mut map = self
-            .entries
+        let key = (account_id.to_string(), model_id.to_string());
+        {
+            let mut map = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(stat) = map.get_mut(&key) {
+                stat.streak = 0;
+                stat.last_fail_at = None;
+            }
+        }
+        {
+            let mut pacing = self
+                .pacing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pacing.remove(&key);
+        }
+        let mut dc = self
+            .downgrade_cool
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(stat) = map.get_mut(&(account_id.to_string(), model_id.to_string())) {
-            stat.streak = 0;
-            stat.last_fail_at = None;
-        }
+        dc.remove(&key);
     }
 
     /// Increments the consecutive failure streak for provider/gateway faults; ignores client and
@@ -93,23 +123,31 @@ impl EphemeralAccountStats {
             return;
         }
         let now = Instant::now();
-        let mut map = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        maybe_evict(&mut map, now);
-        let stat = map
-            .entry((account_id.to_string(), model_id.to_string()))
-            .or_default();
-        let expired = stat
-            .last_fail_at
-            .is_some_and(|t| now.saturating_duration_since(t) >= SOFT_COOL_DURATION);
-        if expired {
-            stat.streak = 1;
-        } else {
-            stat.streak = stat.streak.saturating_add(1);
+        let streak = {
+            let mut map = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            maybe_evict(&mut map, now);
+            let stat = map
+                .entry((account_id.to_string(), model_id.to_string()))
+                .or_default();
+            let expired = stat
+                .last_fail_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= SOFT_COOL_DURATION);
+            if expired {
+                stat.streak = 1;
+            } else {
+                stat.streak = stat.streak.saturating_add(1);
+            }
+            stat.last_fail_at = Some(now);
+            stat.streak
+        };
+        if fault.code == "MODEL_DOWNGRADE_REJECTED" {
+            let shift = streak.saturating_sub(1).min(3);
+            let pace_secs = 15u64.saturating_mul(1u64 << shift).min(120);
+            self.set_downgrade_cooling(account_id, model_id, now + Duration::from_secs(pace_secs));
         }
-        stat.last_fail_at = Some(now);
     }
 
     /// Returns `true` when `(account_id, model_id)` has hit `streak >= 3` within the last 30s.
@@ -146,6 +184,139 @@ impl EphemeralAccountStats {
             return u64::MAX;
         };
         ewma / 100
+    }
+
+    /// Registers a wakeup callback invoked when RAM pacing expires.
+    pub(crate) fn set_capacity_callback(&self, cb: CapacityCallback) {
+        if let Ok(mut guard) = self.capacity_cb.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    /// Sets RAM-only per-`(account_id, model_id)` pacing until `until` (only extends if later).
+    /// Spawns an expiry wakeup timer when a Tokio runtime is active.
+    pub(crate) fn set_pacing(&self, account_id: &str, model_id: &str, until: Instant) {
+        if account_id.is_empty() || model_id.is_empty() {
+            return;
+        }
+        let key = (account_id.to_string(), model_id.to_string());
+        let extended = {
+            let mut map = self
+                .pacing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match map.get(&key).copied() {
+                Some(existing) if existing >= until => false,
+                _ => {
+                    map.insert(key.clone(), until);
+                    true
+                }
+            }
+        };
+        if extended && let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let pacing = Arc::clone(&self.pacing);
+            let cb_mu = Arc::clone(&self.capacity_cb);
+            handle.spawn(async move {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(until)).await;
+                {
+                    let mut map = pacing
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if map.get(&key).copied().is_some_and(|t| t <= Instant::now()) {
+                        map.remove(&key);
+                    }
+                }
+                let cb = cb_mu.lock().ok().and_then(|g| g.clone());
+                if let Some(f) = cb {
+                    f();
+                }
+            });
+        }
+    }
+
+    /// Returns `true` when `(account_id, model_id)` is currently RAM-paced (lazily expiring stale entries).
+    #[must_use]
+    pub(crate) fn is_paced(&self, account_id: &str, model_id: &str) -> bool {
+        if account_id.is_empty() || model_id.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let key = (account_id.to_string(), model_id.to_string());
+        let mut map = self
+            .pacing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match map.get(&key).copied() {
+            Some(until) if until > now => true,
+            Some(_) => {
+                map.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Sets RAM-only per-`(account_id, model_id)` downgrade cooling so multi-account pools route
+    /// around the downgraded account for this model without blocking single-account dispatch.
+    pub(crate) fn set_downgrade_cooling(&self, account_id: &str, model_id: &str, until: Instant) {
+        if account_id.is_empty() || model_id.is_empty() {
+            return;
+        }
+        let key = (account_id.to_string(), model_id.to_string());
+        let mut map = self
+            .downgrade_cool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map
+            .get(&key)
+            .copied()
+            .is_none_or(|existing| existing < until)
+        {
+            map.insert(key, until);
+        }
+    }
+
+    /// Returns `true` when `(account_id, model_id)` is currently downgrade-cooling in RAM.
+    #[must_use]
+    pub(crate) fn is_downgrade_cooling(&self, account_id: &str, model_id: &str) -> bool {
+        if account_id.is_empty() || model_id.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let key = (account_id.to_string(), model_id.to_string());
+        let mut map = self
+            .downgrade_cool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match map.get(&key).copied() {
+            Some(until) if until > now => true,
+            Some(_) => {
+                map.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Removes all ephemeral stats and RAM pacing entries for a deleted account.
+    pub(crate) fn forget_account(&self, account_id: &str) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.retain(|(acct, _), _| acct != account_id);
+        drop(entries);
+        let mut pacing = self
+            .pacing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pacing.retain(|(acct, _), _| acct != account_id);
+        drop(pacing);
+        let mut dc = self
+            .downgrade_cool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        dc.retain(|(acct, _), _| acct != account_id);
     }
 
     /// Returns the fresh EWMA head latency in milliseconds for `(account_id, model_id)`.

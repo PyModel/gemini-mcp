@@ -274,7 +274,7 @@ fn wave1_turn_caps_tool_choice_none_soft_errors_and_context_window() {
         Some(GenericReplyClass::Failure)
     );
 
-    for id in ["gemini-neon", "gemini-carbon", "gemini-hydrogen"] {
+    for id in ["gemini-neon", "gemini-carbon", "gemini-helium"] {
         let spec = MODEL_SPECS.iter().find(|m| m.id == id).unwrap();
         assert_eq!(spec.context_window, 256_000, "{id}");
     }

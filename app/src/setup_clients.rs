@@ -277,8 +277,8 @@ fn build_pi_writes(
             "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
         }),
         json!({
-            "id": "gemini-hydrogen",
-            "name": "Gemini Hydrogen (Gemini-mcp Rust)",
+            "id": "gemini-helium",
+            "name": "Gemini Helium (Gemini-mcp Rust)",
             "reasoning": true,
             "thinkingLevelMap": thinking_map,
             "input": ["text", "image"],
@@ -341,7 +341,7 @@ fn build_pi_writes(
     for model in [
         "gemini-mcp/gemini-neon",
         "gemini-mcp/gemini-carbon",
-        "gemini-mcp/gemini-hydrogen",
+        "gemini-mcp/gemini-helium",
         "gemini-mcp/gemini-flash-lite",
     ] {
         let val = Value::String(model.into());
@@ -475,9 +475,9 @@ fn build_opencode_write(
             }),
         ),
         (
-            "gemini-hydrogen",
+            "gemini-helium",
             json!({
-                "name": "Gemini Hydrogen (Gemini-mcp)",
+                "name": "Gemini Helium (Gemini-mcp)",
                 "modalities": modalities,
                 "cost": { "input": 0, "output": 0 },
                 "limit": { "context": 256_000, "output": 65_536 }

@@ -23,19 +23,14 @@ fn validate_output_schema_via_wave0(schema: &Value) -> Result<Value, GatewayFaul
         &mut seen,
     )
     .map_err(|_| GatewayFault::bad_request("INVALID_RESPONSE_FORMAT"))?;
-    prompt_tool_schema_rs::port::compile_output_schema(&stripped)
+    prompt_tool_schema_rs::compile_output_schema_detailed(&stripped)
         .map(|compiled| unescape_wire_markers(&compiled))
-        .map_err(|msg| {
-            if msg.contains("256 KiB") || msg == "TOOL_SIZE_LIMIT" {
-                GatewayFault::bad_request("OUTPUT_SCHEMA_SIZE_LIMIT")
-            } else if msg.starts_with("Output schema must be")
-                || msg.starts_with("Non-finite")
-                || msg.starts_with("Value is not plain JSON")
-            {
-                GatewayFault::bad_request("INVALID_RESPONSE_FORMAT")
-            } else {
-                GatewayFault::bad_request("UNSUPPORTED_OUTPUT_SCHEMA")
+        .map_err(|err| {
+            let mut fault = GatewayFault::new(err.code, err.status);
+            if let Some(p) = err.param {
+                fault = fault.with_param(p);
             }
+            fault
         })
 }
 

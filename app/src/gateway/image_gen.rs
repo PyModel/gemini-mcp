@@ -27,16 +27,17 @@ use crate::gateway::media_turn::{
 use crate::gateway::media_upload::{
     ExtractedMediaItem, MediaSource, ResolvedAttachments, ScottyCacheKey, is_stale_blob_rejection,
 };
-use crate::gateway::pool::AccountPool;
+use crate::gateway::pool::{AccountPool, CandidateSelectionOpts, TierOrder};
 use crate::gateway::provider::{
-    CandidateAccount, UpstreamEndpoints, eligible_candidates_for_model, extract_grpc_message,
-    extract_grpc_status_strict, map_grpc_status_with_message, open_h2_with_token_retry,
-    record_account_turn_failure, record_account_turn_success, remaining_budget,
-    should_failover_fault, upload_turn_media_for_candidate_detailed,
+    CandidateAccount, UpstreamEndpoints, extract_grpc_message, extract_grpc_status_strict,
+    map_grpc_status_with_message, open_h2_with_token_retry, record_account_turn_failure,
+    record_account_turn_success, remaining_budget, should_failover_fault,
+    upload_turn_media_for_candidate_detailed,
 };
+use crate::gateway::provider_pool::eligible_candidates_with_opts;
 use crate::gateway::state::StateStore;
 use crate::gateway::telemetry::TelemetryStore;
-use crate::openai::contract::NormalizedImageGenRequest;
+use crate::openai::contract::{ImageQuality, NormalizedImageGenRequest};
 use crate::wire::oauth::OAuthProfile;
 use crate::wire::robin::{NATIVE_RPC_PATH, attachment_extension_for_mime};
 use crate::wire::robin_media::{
@@ -66,6 +67,8 @@ pub struct GeneratedImage {
     pub height: u32,
     pub bytes_len: usize,
     pub model: String,
+    pub quality: ImageQuality,
+    pub routing_label: &'static str,
     pub attribution: Option<String>,
 }
 
@@ -81,7 +84,7 @@ fn image_model_spec(model: &str) -> (&'static str, Option<u8>, Option<u8>, bool)
     match model {
         "gemini-neon" | "nano-banana-pro" => ("gemini-neon", Some(3), Some(2), false),
         "gemini-auto" => ("gemini-auto", None, None, true),
-        _ => ("gemini-hydrogen", Some(1), Some(0), false),
+        _ => ("gemini-helium", Some(1), Some(0), false),
     }
 }
 
@@ -157,6 +160,11 @@ pub async fn execute_image_generation(
 ) -> Result<GeneratedImage, GatewayFault> {
     let (routing_model, mode_category, thinking_level, smart_model_selection) =
         image_model_spec(&req.model);
+    let (require_high_res, prefer_tier_order) = match req.quality {
+        ImageQuality::High => (true, TierOrder::HighFirst),
+        ImageQuality::Standard => (false, TierOrder::StandardFirst),
+        ImageQuality::Auto => (false, TierOrder::HighFirst),
+    };
     let (candidates, profile, timeout_ms) = {
         let store = store_mu.lock()?;
         let model_filter = if routing_model == "gemini-auto" {
@@ -164,7 +172,17 @@ pub async fn execute_image_generation(
         } else {
             Some(routing_model)
         };
-        let list = eligible_candidates_for_model(&store, pool, model_filter, None);
+        let list = eligible_candidates_with_opts(
+            &store,
+            pool,
+            model_filter,
+            None,
+            CandidateSelectionOpts {
+                require_confirmed_high_res: require_high_res,
+                prefer_tier_order: Some(prefer_tier_order),
+                ..Default::default()
+            },
+        );
         let prof = AccountManager::profile_from_store(&store).ok();
         let settings = store.settings();
         (list, prof, settings.timeout_ms)
@@ -536,6 +554,8 @@ pub async fn execute_image_generation(
                 height: downloaded.height,
                 bytes_len: downloaded.bytes.len(),
                 model: req.model.clone(),
+                quality: req.quality,
+                routing_label: req.quality.routing_label(),
                 attribution: final_attr,
             })
         }

@@ -554,10 +554,11 @@ impl AccountManager {
             fault.code.as_str(),
             "NATIVE_QUOTA_EXHAUSTED" | "NATIVE_QUOTA_INSUFFICIENT"
         );
+        let is_downgrade = fault.code == "MODEL_DOWNGRADE_REJECTED";
         let is_auth = fault.code == "NATIVE_PERMISSION_OR_AUTH";
         let is_terms = fault.code == "NATIVE_TERMS_REQUIRED";
         let is_transient = fault.code == "NATIVE_UPSTREAM_UNAVAILABLE";
-        if !is_quota && !is_auth && !is_terms && !is_transient {
+        if !is_quota && !is_downgrade && !is_auth && !is_terms && !is_transient {
             return Ok(());
         }
         let now = now_ms();
@@ -601,7 +602,7 @@ impl AccountManager {
                     "cooldownUntil".into(),
                     Value::from(now.saturating_add(300_000)),
                 );
-            } else {
+            } else if !is_downgrade {
                 let shift = u32::try_from(prev_fails.min(4)).unwrap_or(4);
                 let base_ms: u64 = if is_quota { 15_000 } else { 10_000 };
                 let cap_ms: u64 = if is_quota { 300_000 } else { 60_000 };
@@ -693,6 +694,33 @@ impl AccountManager {
         id: &str,
     ) -> Result<(), GatewayFault> {
         require_account(persist_account_edit(store, id, clear_failure_state)?)
+    }
+
+    pub fn record_model_downgrade(
+        &self,
+        store: &mut StateStore,
+        account_id: &str,
+        model: &str,
+    ) -> Result<(), GatewayFault> {
+        let now = now_ms();
+        persist_account_edit(store, account_id, |acc| {
+            let states = acc
+                .entry("modelStates")
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(ms) = states.as_object_mut() {
+                let entry = ms
+                    .entry(model.to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert(
+                        "lastErrorCode".into(),
+                        Value::String("MODEL_DOWNGRADE_REJECTED".into()),
+                    );
+                    obj.insert("lastErrorAt".into(), Value::from(now));
+                }
+            }
+        })?;
+        Ok(())
     }
 
     pub fn mark_model_verified(
@@ -840,18 +868,23 @@ impl AccountManager {
         Ok(subscription)
     }
 
-    /// Persists a normalized Google `GetUsageInfo` quota snapshot in `state.json`.
+    /// Persists a normalized Google `GetUsageInfo` or passive quota snapshot in `state.json`,
+    /// merging non-empty `budgets`, `refills`, and `usageRows` without clobbering existing data.
     pub fn record_quota(
         &self,
         store: &mut StateStore,
         id: &str,
         quota: Value,
     ) -> Result<Value, GatewayFault> {
+        let mut merged_out: Option<Value> = None;
         require_account(persist_account_edit(store, id, |acc| {
-            acc.insert("quota".into(), quota.clone());
+            let merged =
+                crate::wire::passive_quota::merge_quota_observation(acc.get("quota"), &quota);
+            merged_out = Some(merged.clone());
+            acc.insert("quota".into(), merged);
             acc.insert("updatedAt".into(), Value::from(now_ms()));
         })?)?;
-        Ok(quota)
+        Ok(merged_out.unwrap_or(quota))
     }
 }
 

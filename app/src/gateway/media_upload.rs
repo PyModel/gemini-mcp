@@ -2,7 +2,6 @@
 //! intra-batch deduplication, bounded `NATIVE_IMAGE_UPLOAD_RESET` recovery, pre-frame stale-blob
 //! eviction, structural media extraction, and SSRF-safe remote image fetch (`G-09`).
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -33,8 +32,6 @@ pub const DEFAULT_SCOTTY_UPLOAD_ENDPOINT: &str = "https://push.clients6.google.c
 pub const MAX_MEDIA_ITEM_BYTES: usize = MAX_MEDIA_BYTES;
 pub const MAX_TURN_MEDIA_TOTAL_BYTES: usize = MAX_TOTAL_MEDIA_BYTES;
 const SCOTTY_PUSH_ID: &str = "feeds/mcudyrk2a4khkz";
-const MAX_UPLOAD_RESET_RETRIES: usize = 2;
-const UPLOAD_RESET_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 /// Upstream rejection codes eligible for pre-frame stale-blob cache eviction.
 pub const STALE_BLOB_REJECTION_CODES: [&str; 4] = [
@@ -388,7 +385,7 @@ async fn send_scotty_request(
 }
 
 /// Uploads a single resolved byte buffer to Google Scotty resumable upload (`POST` start + `PUT` finalize).
-async fn upload_resolved_blob(
+pub(crate) async fn upload_resolved_blob(
     access_token: &str,
     upload_endpoint: &str,
     allow_insecure_test_downloads: bool,
@@ -561,136 +558,18 @@ pub async fn resolve_native_image_attachments(
     deadline: Instant,
     env: &EnvSnapshot,
 ) -> Result<ResolvedAttachments, GatewayFault> {
-    if items.is_empty() {
-        return Ok(ResolvedAttachments::default());
-    }
-    // Resolve remote images & compute hashes once.
-    let mut resolved: Vec<(Bytes, String, ScottyCacheKey)> = Vec::with_capacity(items.len());
-    let mut total_bytes = 0usize;
-    for item in items {
-        let rem = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or_else(|| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?;
-        let (bytes, mime) = match &item.source {
-            MediaSource::InlineBytes(b) => (b.clone(), item.mime_type.clone()),
-            MediaSource::RemoteHttpsUrl(u) => {
-                let (b, ct) =
-                    fetch_remote_media_ssrf_safe(u, allow_insecure_test_downloads, rem, env)
-                        .await?;
-                let m = ct
-                    .as_deref()
-                    .filter(|m| attachment_extension_for_mime(m).is_some())
-                    .or_else(|| sniff_mime_type(&b))
-                    .unwrap_or(item.mime_type.as_str())
-                    .to_string();
-                (Bytes::from(b), m)
-            }
-        };
-        if bytes.is_empty() {
-            return Err(GatewayFault::bad_request("INVALID_MEDIA_BYTES"));
-        }
-        if bytes.len() > MAX_MEDIA_ITEM_BYTES {
-            return Err(GatewayFault::new("MEDIA_TOO_LARGE", 413));
-        }
-        total_bytes = total_bytes.saturating_add(bytes.len());
-        if total_bytes > MAX_TURN_MEDIA_TOTAL_BYTES {
-            return Err(GatewayFault::new("IMAGES_TOO_LARGE", 413));
-        }
-        let digest = sha256_hex(&bytes);
-        let key = ScottyCacheKey::new(account_id, access_token, &mime, &digest);
-        resolved.push((bytes, mime, key));
-    }
-
-    let mut slots: Vec<Option<NativeAttachment>> = vec![None; resolved.len()];
-    let mut used_cached_keys: Vec<ScottyCacheKey> = Vec::new();
-    let mut batch_blobs: HashMap<ScottyCacheKey, String> = HashMap::new();
-
-    // Populate slots from cache first (unless bypass_cache).
-    if !bypass_cache {
-        for (idx, (_, mime, key)) in resolved.iter().enumerate() {
-            if let Some(blob_id) = cache.get_scoped(key) {
-                if !used_cached_keys.contains(key) {
-                    used_cached_keys.push(key.clone());
-                }
-                batch_blobs.insert(key.clone(), blob_id.clone());
-                if let Some(slot) = slots.get_mut(idx) {
-                    *slot = Some(NativeAttachment {
-                        blob_id,
-                        mime_type: mime.clone(),
-                    });
-                }
-            }
-        }
-    }
-
-    for attempt in 0..=MAX_UPLOAD_RESET_RETRIES {
-        let mut reset_err: Option<GatewayFault> = None;
-        for (idx, (bytes, mime, key)) in resolved.iter().enumerate() {
-            if slots.get(idx).is_some_and(Option::is_some) {
-                continue;
-            }
-            if let Some(blob_id) = batch_blobs.get(key) {
-                if let Some(slot) = slots.get_mut(idx) {
-                    *slot = Some(NativeAttachment {
-                        blob_id: blob_id.clone(),
-                        mime_type: mime.clone(),
-                    });
-                }
-                continue;
-            }
-            let rem = deadline
-                .checked_duration_since(Instant::now())
-                .filter(|d| !d.is_zero())
-                .ok_or_else(|| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?;
-            match upload_resolved_blob(
-                access_token,
-                upload_endpoint,
-                allow_insecure_test_downloads,
-                mime,
-                bytes.clone(),
-                rem,
-                env,
-            )
-            .await
-            {
-                Ok(blob_id) => {
-                    // Preserve completed slot and cache immediately so retries never re-upload it.
-                    cache.put_scoped(key.clone(), blob_id.clone());
-                    batch_blobs.insert(key.clone(), blob_id.clone());
-                    if let Some(slot) = slots.get_mut(idx) {
-                        *slot = Some(NativeAttachment {
-                            blob_id,
-                            mime_type: mime.clone(),
-                        });
-                    }
-                }
-                Err(e) if e.code == "NATIVE_IMAGE_UPLOAD_RESET" => {
-                    reset_err = Some(e);
-                    break;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        let Some(err) = reset_err else {
-            break;
-        };
-        let can_retry = attempt < MAX_UPLOAD_RESET_RETRIES
-            && Instant::now() + UPLOAD_RESET_RETRY_DELAY + Duration::from_millis(50) < deadline;
-        if !can_retry {
-            return Err(err);
-        }
-        tokio::time::sleep(UPLOAD_RESET_RETRY_DELAY).await;
-    }
-
-    let attachments = slots
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| GatewayFault::new("MEDIA_UPLOAD_FAILED", 502))?;
-    Ok(ResolvedAttachments {
-        attachments,
-        used_cached_keys,
-    })
+    crate::gateway::media_batch::resolve_media_batch_concurrent(
+        cache,
+        account_id,
+        access_token,
+        upload_endpoint,
+        allow_insecure_test_downloads,
+        items,
+        bypass_cache,
+        deadline,
+        env,
+    )
+    .await
 }
 
 /// Uploads a single media blob via Google Scotty resumable upload (compatibility wrapper).

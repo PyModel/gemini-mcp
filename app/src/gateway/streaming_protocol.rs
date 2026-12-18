@@ -536,6 +536,8 @@ impl StreamProtocol {
                 tokens,
                 total_retries,
                 ttfb_ms: abort_telem.ttfb_ms,
+                native_response_revisions: abort_telem.native_response_revisions,
+                timings: abort_telem.timings.clone(),
             },
         );
     }

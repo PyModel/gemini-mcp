@@ -304,7 +304,8 @@ mod tests {
             ("gemini-4-neon", Some("gemini-neon")),
             ("gemini-argon", Some("gemini-neon")),
             ("models/gemini-carbon", Some("gemini-carbon")),
-            ("gemini-4-hydrogen-high@think=low", Some("gemini-hydrogen")),
+            ("gemini-4-hydrogen-high@think=low", Some("gemini-helium")),
+            ("gemini-4-helium-high@think=low", Some("gemini-helium")),
             ("gemini-flash-lite@THINK=max", Some("gemini-flash-lite")),
             ("gemini-neon@think=bogus", None),
             ("gpt-4", None),
@@ -336,7 +337,7 @@ mod tests {
                 expires_at: Some(NOW + 1),
                 duration_days: None,
                 request_limit: Some(9_007_199_254_740_991),
-                allowed_models: Some(vec!["gemini-neon".into(), "gemini-hydrogen".into()]),
+                allowed_models: Some(vec!["gemini-neon".into(), "gemini-helium".into()]),
                 bound_account_ids: Some(vec!["acct_a".into(), "acct-b".into()]),
             }
         );

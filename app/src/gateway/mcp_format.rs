@@ -39,57 +39,248 @@ fn measure_json_rpc_envelope_bytes(rpc_id: &Value, content: &[Value], meta: &Val
     .map_or(usize::MAX, |v| v.len())
 }
 
-/// Sanitized pool-level quota summary and structured JSON for Gateway `POST /mcp`.
-/// Never exposes emails, labels, tokens, or account IDs.
-fn collect_pool_quota_stats(
-    accounts: &[Value],
-) -> (BTreeMap<String, usize>, usize, f64, usize, usize) {
-    let mut tier_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut remaining_known = 0usize;
-    let mut remaining_sum = 0.0_f64;
-    let mut snapshot_count = 0usize;
-    let mut usage_rows_accounts = 0usize;
+const MAX_WINDOWS_PER_TIER: usize = 16;
+
+fn is_account_disabled_for_quota(acc: &Value) -> bool {
+    if acc.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return true;
+    }
+    acc.get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("disabled"))
+}
+
+fn quota_tier_sort_rank(tier: &str) -> u8 {
+    match tier {
+        "ultra_neon" => 0,
+        "ultra" => 1,
+        "pro" => 2,
+        "plus" => 3,
+        "free" => 4,
+        "unknown" => 5,
+        _ => 99,
+    }
+}
+
+fn normalize_window_key(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() || ch == '_' || ch == '-' {
+            if !out.is_empty() && !prev_sep {
+                out.push(' ');
+                prev_sep = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_sep = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn clamp_pct_i64(v: f64) -> i64 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "v is clamped to 0.0..=100.0 before rounding"
+    )]
+    let n = v.clamp(0.0, 100.0).round() as i64;
+    n.clamp(0, 100)
+}
+
+#[derive(Default)]
+struct WindowAgg {
+    label: String,
+    sort_group: u8,
+    order: usize,
+    count: usize,
+    sum: f64,
+    min: f64,
+    max: f64,
+}
+
+struct TierQuotaSummary {
+    tier: String,
+    account_count: usize,
+    snapshot_count: usize,
+    windows: Vec<Value>,
+    remaining_avg: Option<i64>,
+    remaining_min: Option<i64>,
+    remaining_count: usize,
+}
+
+fn collect_per_tier_quota(accounts: &[Value]) -> (usize, usize, Vec<TierQuotaSummary>) {
+    let mut by_tier: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
+    let mut enabled_total = 0usize;
+    let mut total_snapshots = 0usize;
 
     for acc in accounts {
+        if is_account_disabled_for_quota(acc) {
+            continue;
+        }
+        enabled_total += 1;
         let tier = acc
             .pointer("/subscription/tier")
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("unknown");
-        *tier_counts.entry(tier.to_string()).or_insert(0) += 1;
+            .map_or_else(|| "unknown".to_string(), str::to_lowercase);
+        by_tier.entry(tier).or_default().push(acc);
+    }
 
-        if let Some(q) = acc.get("quota") {
+    let mut tier_keys: Vec<String> = by_tier.keys().cloned().collect();
+    tier_keys.sort_by(|a, b| {
+        quota_tier_sort_rank(a)
+            .cmp(&quota_tier_sort_rank(b))
+            .then_with(|| a.cmp(b))
+    });
+
+    let mut summaries = Vec::with_capacity(tier_keys.len());
+    for tier in tier_keys {
+        let Some(group) = by_tier.get(&tier) else {
+            continue;
+        };
+        let mut snap_count = 0usize;
+        let mut rem_count = 0usize;
+        let mut rem_sum = 0.0_f64;
+        let mut rem_min = f64::INFINITY;
+        let mut win_map: BTreeMap<String, WindowAgg> = BTreeMap::new();
+        let mut unknown_counter = 0usize;
+        let mut next_order = 0usize;
+
+        for acc in group {
+            let Some(q) = acc.get("quota") else {
+                continue;
+            };
             let pct = q.get("remainingPercent").and_then(Value::as_f64);
-            let has_rows = q
-                .get("usageRows")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty());
+            let rows = q.get("usageRows").and_then(Value::as_array);
+            let has_rows = rows.is_some_and(|a| !a.is_empty());
             let has_budgets = q
                 .get("budgets")
                 .and_then(Value::as_array)
                 .is_some_and(|a| !a.is_empty());
             let is_official = q.get("source").and_then(Value::as_str) == Some("official");
             if pct.is_some() || has_rows || has_budgets || is_official {
-                snapshot_count += 1;
-            }
-            if has_rows || has_budgets {
-                usage_rows_accounts += 1;
+                snap_count += 1;
+                total_snapshots += 1;
             }
             if let Some(p) = pct
                 && p.is_finite()
+                && (0.0..=100.0).contains(&p)
             {
-                remaining_known += 1;
-                remaining_sum += p;
+                rem_count += 1;
+                rem_sum += p;
+                if p < rem_min {
+                    rem_min = p;
+                }
+            }
+            if let Some(rows) = rows {
+                let mut seen_for_acct = std::collections::BTreeSet::new();
+                for row in rows {
+                    let Some(raw_pct) = row.get("providerPercent").and_then(Value::as_f64) else {
+                        continue;
+                    };
+                    if !raw_pct.is_finite() || !(0.0..=100.0).contains(&raw_pct) {
+                        continue;
+                    }
+                    let meaning = row
+                        .get("percentMeaning")
+                        .and_then(Value::as_str)
+                        .unwrap_or("remaining");
+                    let remaining = match meaning {
+                        "remaining" => raw_pct,
+                        "used" => 100.0 - raw_pct,
+                        _ => continue,
+                    };
+                    let raw_label = row.get("label").and_then(Value::as_str).unwrap_or("");
+                    let key = normalize_window_key(raw_label);
+                    if !seen_for_acct.insert(key.clone()) {
+                        continue;
+                    }
+                    if !win_map.contains_key(&key) {
+                        if win_map.len() >= MAX_WINDOWS_PER_TIER {
+                            continue;
+                        }
+                        let (label, sort_group) = match key.as_str() {
+                            "current usage" => ("Current usage".to_string(), 0u8),
+                            "weekly limit" => ("Weekly limit".to_string(), 1u8),
+                            _ => {
+                                unknown_counter += 1;
+                                (format!("Usage window {unknown_counter}"), 2u8)
+                            }
+                        };
+                        let order = next_order;
+                        next_order += 1;
+                        win_map.insert(
+                            key.clone(),
+                            WindowAgg {
+                                label,
+                                sort_group,
+                                order,
+                                count: 0,
+                                sum: 0.0,
+                                min: f64::INFINITY,
+                                max: f64::NEG_INFINITY,
+                            },
+                        );
+                    }
+                    if let Some(agg) = win_map.get_mut(&key) {
+                        agg.count += 1;
+                        agg.sum += remaining;
+                        if remaining < agg.min {
+                            agg.min = remaining;
+                        }
+                        if remaining > agg.max {
+                            agg.max = remaining;
+                        }
+                    }
+                }
             }
         }
+
+        let mut aggs: Vec<WindowAgg> = win_map.into_values().collect();
+        aggs.sort_by_key(|a| (a.sort_group, a.order));
+        let windows: Vec<Value> = aggs
+            .into_iter()
+            .filter(|a| a.count > 0)
+            .map(|a| {
+                let denom = f64::from(u32::try_from(a.count).unwrap_or(u32::MAX));
+                let min_v = clamp_pct_i64(a.min);
+                let max_v = clamp_pct_i64(a.max).max(min_v);
+                let avg_v = clamp_pct_i64(a.sum / denom).clamp(min_v, max_v);
+                json!({
+                    "label": a.label,
+                    "accountCount": a.count,
+                    "avgRemainingPercent": avg_v,
+                    "minRemainingPercent": min_v,
+                    "maxRemainingPercent": max_v,
+                })
+            })
+            .collect();
+
+        let (remaining_avg, remaining_min) = if rem_count > 0 {
+            let denom = f64::from(u32::try_from(rem_count).unwrap_or(u32::MAX));
+            let min_v = clamp_pct_i64(rem_min);
+            let avg_v = clamp_pct_i64(rem_sum / denom).max(min_v);
+            (Some(avg_v), Some(min_v))
+        } else {
+            (None, None)
+        };
+
+        summaries.push(TierQuotaSummary {
+            tier,
+            account_count: group.len(),
+            snapshot_count: snap_count,
+            windows,
+            remaining_avg,
+            remaining_min,
+            remaining_count: rem_count,
+        });
     }
-    (
-        tier_counts,
-        remaining_known,
-        remaining_sum,
-        snapshot_count,
-        usage_rows_accounts,
-    )
+
+    (enabled_total, total_snapshots, summaries)
 }
 
 /// Sanitized pool-level quota summary for Gateway `POST /mcp`.
@@ -101,44 +292,75 @@ pub fn format_gateway_pool_quota_summary(
     avail: &AvailabilitySummary,
     accounts: &[Value],
 ) -> String {
-    let (tier_counts, remaining_known, remaining_sum, snapshot_count, usage_rows_accounts) =
-        collect_pool_quota_stats(accounts);
-
+    let (enabled_total, snapshot_count, tiers) = collect_per_tier_quota(accounts);
     let mut lines = vec![
         format!("Gemini Gateway Pool Status (v{version})"),
         format!("- Ready: {}", if ready { "yes" } else { "no" }),
         format!(
             "- Eligible accounts: {} / {} total ({} verified)",
-            avail.eligible_accounts,
-            accounts.len(),
-            avail.verified_accounts
+            avail.eligible_accounts, enabled_total, avail.verified_accounts
         ),
     ];
-    if !tier_counts.is_empty() {
-        let tiers = tier_counts
+    if !tiers.is_empty() {
+        let tier_list = tiers
             .iter()
-            .map(|(k, n)| format!("{k}: {n}"))
+            .map(|t| format!("{}: {}", t.tier, t.account_count))
             .collect::<Vec<_>>()
             .join(", ");
-        lines.push(format!("- Subscription tiers: {tiers}"));
+        lines.push(format!("- Subscription tiers: {tier_list}"));
     }
-    if remaining_known > 0 {
-        let denom = f64::from(u32::try_from(remaining_known).unwrap_or(u32::MAX));
-        let avg = (remaining_sum / denom).round();
+    if snapshot_count > 0 {
         lines.push(format!(
-            "- Saved remaining quota (avg across {remaining_known} account(s)): {avg:.0}%"
+            "- Saved quota snapshots: {snapshot_count} account(s) recorded"
         ));
-    } else if snapshot_count > 0 {
-        let detail = if usage_rows_accounts > 0 {
-            format!(
-                " ({usage_rows_accounts} with detailed usage windows/budgets, not reducible to a single percentage; inspect in /admin Accounts)"
-            )
-        } else {
-            String::new()
-        };
-        lines.push(format!(
-            "- Saved quota snapshots: {snapshot_count} account(s) recorded{detail}"
-        ));
+        for t in &tiers {
+            if !t.windows.is_empty() {
+                let parts: Vec<String> = t
+                    .windows
+                    .iter()
+                    .filter_map(|w| {
+                        let label = w.get("label").and_then(Value::as_str)?;
+                        let w_cnt = w.get("accountCount").and_then(Value::as_u64)?;
+                        let avg = w.get("avgRemainingPercent").and_then(Value::as_i64)?;
+                        let min = w.get("minRemainingPercent").and_then(Value::as_i64)?;
+                        let scope = if usize::try_from(w_cnt).ok() == Some(t.account_count) {
+                            String::new()
+                        } else {
+                            format!(" [{w_cnt}/{}]", t.account_count)
+                        };
+                        if w_cnt == 1 {
+                            Some(format!("{label}{scope} {avg}% left"))
+                        } else {
+                            Some(format!("{label}{scope} avg {avg}% (min {min}%)"))
+                        }
+                    })
+                    .collect();
+                let snap_tag = if t.snapshot_count == t.account_count {
+                    format!("{} acc", t.snapshot_count)
+                } else {
+                    format!("{}/{} acc", t.snapshot_count, t.account_count)
+                };
+                lines.push(format!(
+                    "- Quota [{}] ({snap_tag}): {}",
+                    t.tier,
+                    parts.join(", ")
+                ));
+            } else if let (Some(avg), Some(min)) = (t.remaining_avg, t.remaining_min) {
+                let snap_tag = if t.remaining_count == t.account_count {
+                    format!("{} acc", t.remaining_count)
+                } else {
+                    format!("{}/{} acc", t.remaining_count, t.account_count)
+                };
+                if t.remaining_count == 1 {
+                    lines.push(format!("- Quota [{}] ({snap_tag}): {avg}% left", t.tier));
+                } else {
+                    lines.push(format!(
+                        "- Quota [{}] ({snap_tag}): avg {avg}% (min {min}%)",
+                        t.tier
+                    ));
+                }
+            }
+        }
     } else {
         lines.push(
             "- Saved quota snapshots: none recorded yet (refresh in /admin Accounts to fetch live Google usage)"
@@ -157,25 +379,29 @@ pub(crate) fn format_gateway_pool_quota_structured(
     avail: &AvailabilitySummary,
     accounts: &[Value],
 ) -> Value {
-    let (tier_counts, remaining_known, remaining_sum, snapshot_count, _) =
-        collect_pool_quota_stats(accounts);
-    let remaining_percent = (remaining_known > 0).then(|| {
-        let denom = f64::from(u32::try_from(remaining_known).unwrap_or(u32::MAX));
-        (remaining_sum / denom).round()
-    });
-    let tiers: Map<String, Value> = tier_counts
+    let (enabled_total, snapshot_count, tiers) = collect_per_tier_quota(accounts);
+    let tiers_json: Vec<Value> = tiers
         .into_iter()
-        .map(|(k, n)| (k, Value::from(n)))
+        .map(|t| {
+            json!({
+                "tier": t.tier,
+                "accountCount": t.account_count,
+                "snapshotCount": t.snapshot_count,
+                "windows": t.windows,
+                "remainingPercentAvg": t.remaining_avg,
+                "remainingPercentMin": t.remaining_min,
+                "remainingPercentCount": t.remaining_count,
+            })
+        })
         .collect();
     json!({
         "version": version,
         "ready": ready,
         "eligibleAccounts": avail.eligible_accounts,
-        "totalAccounts": accounts.len(),
+        "totalAccounts": enabled_total,
         "verifiedAccounts": avail.verified_accounts,
-        "tiers": tiers,
-        "remainingPercent": remaining_percent,
         "snapshotCount": snapshot_count,
+        "tiers": tiers_json,
     })
 }
 
@@ -201,6 +427,7 @@ pub(crate) fn format_mcp_image_result(img: &GeneratedImage) -> Result<Value, Gat
     };
     let mut meta = Map::new();
     meta.insert("model".into(), Value::String(img.model.clone()));
+    meta.insert("quality".into(), Value::String(img.quality.as_str().into()));
     meta.insert("mimeType".into(), Value::String(img.mime_type.into()));
     meta.insert("width".into(), Value::from(img.width));
     meta.insert("height".into(), Value::from(img.height));

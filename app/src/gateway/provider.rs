@@ -5,36 +5,40 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use serde_json::{Value, json};
-use url::Url;
 
 use crate::gateway::accounts::AccountManager;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::failover_select::FailedAttemptRetention;
+use crate::gateway::idle_selector::{IdleFacts, IdleProgressTracker, select_idle_deadline};
 pub use crate::gateway::image_gen::{
     GeneratedImage, MAX_GENERATED_IMAGE_BYTES, execute_image_generation,
     validate_generated_image_url,
 };
-use crate::gateway::media_turn::{ConversationCleanupGuard, DEFAULT_CLEANUP_TIMEOUT};
+use crate::gateway::media_turn::{
+    ConversationCleanupGuard, DEFAULT_CLEANUP_TIMEOUT, spawn_background_conversation_cleanup,
+};
 use crate::gateway::media_upload::{ResolvedAttachments, is_stale_blob_rejection};
-use crate::gateway::native_tool_diag::{
-    MAX_NATIVE_TOOL_PROMPT_BYTES, NativeToolMode, NativeToolTurnTracker, native_search_instruction,
-    native_youtube_instruction,
+use crate::gateway::native_tool_diag::{NativeToolMode, NativeToolTurnTracker};
+use crate::gateway::output_recovery::{
+    append_structured_output_recovery, should_retry_same_account_output,
 };
 use crate::gateway::pool::AccountPool;
 pub(crate) use crate::gateway::provider_pool::{
     CandidateAccount, OpenedCandidateStream, OutputVerifyInput, StreamOpenContext,
-    StreamOpenFailure, TurnWireBudget, eligible_candidates_for_model,
-    eligible_candidates_for_model_with_policy, extract_grpc_message, extract_grpc_status,
+    StreamOpenFailure, TurnWireBudget, extract_grpc_message, extract_grpc_status,
     extract_grpc_status_strict, map_grpc_status_with_message, open_h2_with_token_retry,
     open_h2_with_token_retry_bytes, open_h2_with_token_retry_stream, open_streaming_candidate,
-    record_account_turn_failure, record_account_turn_success, remaining_budget,
-    resolve_access_token, resolve_post_text_idle_timeout, send_h2_with_token_retry,
-    should_failover_fault, upload_turn_media_for_candidate_detailed, verify_native_output,
+    record_account_turn_failure, record_account_turn_failure_for_model,
+    record_account_turn_success, remaining_budget, resolve_access_token,
+    resolve_post_text_idle_timeout, send_h2_with_token_retry, should_failover_fault,
+    upload_turn_media_for_candidate_detailed, verify_native_output,
 };
-use crate::gateway::state::{StateStore, random_hex};
+use crate::gateway::request_timings::RequestTimings;
+use crate::gateway::snapshot_identity::{SnapshotTracker, SnapshotUpdate};
+use crate::gateway::state::StateStore;
 use crate::gateway::streaming_format::ThoughtAccumulator;
 use crate::gateway::telemetry::TelemetryStore;
 use crate::gateway::transport_recovery::{
@@ -44,27 +48,20 @@ use crate::gateway::transport_recovery::{
 };
 pub use crate::gateway::turn_finalize::{ExecutionOutcome, TurnExecutionError, UpstreamEndpoints};
 pub(crate) use crate::gateway::turn_finalize::{
-    PreparedTurn, finalize_turn_result, record_completed_turn_account,
+    finalize_turn_result, prepare_chat_turn, record_completed_turn_account,
 };
-use crate::openai::contract::{
-    NormalizedChatRequest, ToolChoice, build_structured_output_instruction,
-};
+use crate::openai::caller_result::find_caller_result_match_offset;
+use crate::openai::contract::{NormalizedChatRequest, ToolChoice};
 use crate::openai::tool_nonce::{
-    ToolDriftCheck, ToolDriftReason, build_tool_drift_retry_prompt,
-    build_tool_instruction_with_nonce, detect_tool_drift_reason, extract_nonce_tool_calls,
-    new_tool_nonce, strip_builtin_code_exec_tail,
-};
-use crate::openai::tool_protocol::{
-    build_turn_messages, collect_declared_tool_schemas, flatten_messages,
+    ToolDriftCheck, ToolDriftReason, build_tool_drift_retry_prompt, detect_tool_drift_reason,
+    extract_nonce_tool_calls, strip_builtin_code_exec_tail,
 };
 use crate::openai::tool_repair::{
-    build_tool_malformed_retry_prompt, build_tool_tail_anchor, has_unclosed_tool_envelope,
-    is_recoverable_tool_fault,
+    build_tool_malformed_retry_prompt, has_unclosed_tool_envelope, is_recoverable_tool_fault,
 };
 use crate::wire::protobuf::MAX_MESSAGE_BYTES;
 use crate::wire::robin::{
-    NATIVE_RPC_PATH, TurnWireOptions, build_turn_wire, decode_grpc_frames_bytes,
-    decode_process_query_frame,
+    decode_grpc_frames_bytes, decode_process_query_frame, extract_conversation_id_from_grpc_bytes,
 };
 use crate::wire::transport::H2ChunkPoll;
 
@@ -74,229 +71,8 @@ pub(crate) const CANDIDATE_FINISH_IDLE_TIMEOUT: Duration = Duration::from_millis
 pub(crate) const TERMINAL_TRAILER_DRAIN_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// Short backoff schedule for single-account transient downgrade `429` retries (`A-013`).
 const DOWNGRADE_BACKOFF_SECS: [u64; 2] = [4, 9];
-
-/// Validates and builds the `ProcessQuery` wire payload and candidate account list
-/// shared by both unary (`execute_chat_turn`) and real-time streaming execution.
-pub(crate) fn prepare_chat_turn(
-    store_mu: &Mutex<StateStore>,
-    pool: &AccountPool,
-    endpoints: &UpstreamEndpoints,
-    raw_body: &Value,
-    normalized: &NormalizedChatRequest,
-    forced_account_id: Option<&str>,
-) -> Result<PreparedTurn, TurnExecutionError> {
-    let request_id = format!("req_{}", random_hex(12));
-    let (candidates, profile, settings, progress_budget, generic_replies) = {
-        let store = store_mu
-            .lock()
-            .map_err(|err| TurnExecutionError::new(err.into(), request_id.clone(), 0))?;
-        let settings = store.settings();
-        let list = eligible_candidates_for_model(
-            &store,
-            pool,
-            Some(normalized.model.id),
-            forced_account_id,
-        );
-        let prof = AccountManager::profile_from_store(&store).ok();
-        let budget = store.runtime_generate_timeouts.get(normalized.model.id);
-        let replies = store.runtime_generic_replies.clone();
-        (list, prof, settings, budget, replies)
-    };
-    // `0` represents the 256 protocol ceiling per Admin Settings & state.rs (`A-033`).
-    let max_images = if settings.max_request_images == 0 {
-        256
-    } else {
-        usize::try_from(settings.max_request_images).unwrap_or(256)
-    };
-    if normalized.has_remote_image && !settings.allow_remote_images {
-        return Err(TurnExecutionError::new(
-            GatewayFault::new("REMOTE_IMAGES_DISABLED", 403),
-            request_id,
-            0,
-        ));
-    }
-    if normalized.total_media_count > max_images {
-        return Err(TurnExecutionError::new(
-            GatewayFault::new("IMAGE_COUNT_EXCEEDED", 413),
-            request_id,
-            0,
-        ));
-    }
-    if candidates.is_empty() {
-        return Err(TurnExecutionError::new(
-            GatewayFault::new("NO_AVAILABLE_ACCOUNTS", 503),
-            request_id,
-            0,
-        ));
-    }
-
-    // Reuse compiled, annotation-stripped canonical tool declarations (`A-006`, `A-035`, `G-01`).
-    let declared_schemas = collect_declared_tool_schemas(&normalized.tools);
-    let tool_nonce = (!declared_schemas.is_empty()
-        && !matches!(normalized.tool_choice, ToolChoice::None))
-    .then(new_tool_nonce);
-    let mut system_additions = Vec::new();
-    let tool_instr = build_tool_instruction_with_nonce(
-        &normalized.tools,
-        &normalized.tool_choice,
-        normalized.parallel_tool_calls,
-        tool_nonce.as_deref(),
-    );
-    if !tool_instr.is_empty() {
-        system_additions.push(tool_instr);
-    }
-    if let Some(ref rf) = normalized.response_format {
-        let rf_instr = build_structured_output_instruction(rf);
-        if !rf_instr.is_empty() {
-            system_additions.push(rf_instr);
-        }
-    }
-    if normalized.native_search {
-        system_additions.push(native_search_instruction().to_string());
-    } else if normalized.native_youtube {
-        system_additions.push(native_youtube_instruction().to_string());
-    }
-    let extra_system = if system_additions.is_empty() {
-        None
-    } else {
-        Some(system_additions.join("\n\n"))
-    };
-
-    let messages_vec = build_turn_messages(raw_body);
-    let flattened = flatten_messages(&messages_vec, extra_system.as_deref())
-        .map_err(|e| TurnExecutionError::new(e, request_id.clone(), 0))?;
-    let tail_anchor = tool_nonce.as_deref().map(|nonce| {
-        build_tool_tail_anchor(
-            nonce,
-            &normalized.tool_choice,
-            normalized.parallel_tool_calls,
-        )
-    });
-    let cap = flattened
-        .system_text
-        .len()
-        .saturating_add(flattened.user_text.len())
-        .saturating_add(tail_anchor.as_ref().map_or(0, |a| a.len() + 2))
-        .saturating_add(16);
-    let mut combined_user_text = String::with_capacity(cap);
-    if !flattened.system_text.is_empty() {
-        combined_user_text.push_str("[System]\n");
-        combined_user_text.push_str(&flattened.system_text);
-        combined_user_text.push_str("\n\n");
-    }
-    combined_user_text.push_str(&flattened.user_text);
-    if let Some(anchor) = tail_anchor {
-        combined_user_text.push_str("\n\n");
-        combined_user_text.push_str(&anchor);
-    }
-    if (normalized.native_search || normalized.native_youtube)
-        && combined_user_text.len() > MAX_NATIVE_TOOL_PROMPT_BYTES
-    {
-        let code = if normalized.native_youtube {
-            "NATIVE_YOUTUBE_PROMPT_TOO_LARGE"
-        } else {
-            "NATIVE_SEARCH_PROMPT_TOO_LARGE"
-        };
-        return Err(TurnExecutionError::new(
-            GatewayFault::new(code, 413),
-            request_id,
-            0,
-        ));
-    }
-    // Enforce byte budget on the actual transmitted prompt including wrapper (`A-044`).
-    if settings.max_prompt_bytes > 0
-        && combined_user_text.len()
-            > usize::try_from(settings.max_prompt_bytes).unwrap_or(usize::MAX)
-    {
-        return Err(TurnExecutionError::new(
-            GatewayFault::new("PROMPT_SIZE_LIMIT", 413),
-            request_id,
-            0,
-        ));
-    }
-    let prompt_chars = if combined_user_text.is_ascii() {
-        combined_user_text.len()
-    } else {
-        combined_user_text.encode_utf16().count()
-    };
-
-    let media_items = crate::gateway::media_upload::extract_media_items_with_limits(
-        raw_body,
-        settings.allow_remote_images,
-        max_images,
-    )
-    .map_err(|e| TurnExecutionError::new(e, request_id.clone(), 0))?;
-    let wire_bytes = Bytes::from(
-        build_turn_wire(&TurnWireOptions {
-            user_text: combined_user_text.clone(),
-            system_text: None,
-            images: Vec::new(),
-            mode_category: normalized.model.mode_category,
-            thinking_level: normalized.thinking_level,
-            temporary_chat: !normalized.native_youtube,
-            allow_native_tools: normalized.native_search || normalized.native_youtube,
-            image_generation: false,
-        })
-        .map_err(|_| {
-            TurnExecutionError::new(
-                GatewayFault::new("PROMPT_TOO_LARGE", 413),
-                request_id.clone(),
-                0,
-            )
-        })?,
-    );
-
-    let rpc_url = Url::parse(&format!(
-        "{}{}",
-        endpoints.native_origin.trim_end_matches('/'),
-        NATIVE_RPC_PATH
-    ))
-    .map_err(|_| {
-        TurnExecutionError::new(
-            GatewayFault::new("NATIVE_CONNECTION_FAILED", 502),
-            request_id.clone(),
-            0,
-        )
-    })?;
-
-    let max_accounts = if forced_account_id.is_some() {
-        1
-    } else if pool.policy.allow_failover
-        || pool.policy.allow_quota_failover
-        || pool.policy.allow_empty_response_failover
-        || pool.policy.allow_automatic_recovery
-    {
-        candidates.len()
-    } else {
-        1
-    };
-
-    let raw_timeout = progress_budget.unwrap_or(Duration::from_millis(settings.timeout_ms));
-    let timeout = if normalized.native_search || normalized.native_youtube {
-        raw_timeout.min(Duration::from_secs(180))
-    } else {
-        raw_timeout
-    };
-
-    Ok(PreparedTurn {
-        request_id,
-        candidates,
-        profile,
-        timeout,
-        progress_budget,
-        generic_replies,
-        downgrade_backoff_retries: settings.downgrade_backoff_retries,
-        max_accounts,
-        wire_bytes,
-        base_user_text: combined_user_text,
-        current_user_text: flattened.current_user_text,
-        media_items,
-        rpc_url,
-        declared_schemas,
-        tool_nonce,
-        prompt_chars,
-    })
-}
+/// Shorter backoff schedule for single-account transient `MODEL_DOWNGRADE_REJECTED` retries.
+const MODEL_DOWNGRADE_BACKOFF_SECS: [u64; 2] = [2, 5];
 
 /// Executes a non-streaming Chat or Responses turn end-to-end against upstream HTTP/2 `ProcessQuery`,
 /// sharing a single request deadline across retries, draining terminal gRPC trailers, and
@@ -317,12 +93,15 @@ pub async fn execute_chat_turn(
         store_mu,
         pool,
         endpoints,
+        env,
         raw_body,
         normalized,
         forced_account_id,
     )?;
-    let deadline = Instant::now() + prep.timeout;
+    let started = Instant::now();
+    let deadline = started + prep.timeout;
     let post_text_idle = resolve_post_text_idle_timeout(env);
+    let mut timings = RequestTimings::start(started);
 
     let mut attempts = 0usize;
     let mut last_account_id: Option<String> = None;
@@ -332,6 +111,8 @@ pub async fn execute_chat_turn(
     let selected: Vec<&CandidateAccount> = prep.candidates.iter().take(prep.max_accounts).collect();
     let mut non_quota_recoveries = 0usize;
     let mut drift_retries = 0usize;
+    let mut same_account_output_retries = 0usize;
+    let mut last_revisions = 0u32;
     let mut override_user_text: Option<String> = None;
     let req_id = prep.request_id;
     let turn_err = |fault, acct: Option<String>, attempts, events| {
@@ -370,6 +151,7 @@ pub async fn execute_chat_turn(
                         failover_events.push((from_id, candidate.id.clone(), reason));
                     }
                     attempts += 1;
+                    timings.begin_attempt();
                     last_account_id = Some(candidate.id.clone());
                     // G-09: upload multimodal attachments per candidate account with shared blobCache.
                     if uploaded_media.is_none() && !prep.media_items.is_empty() {
@@ -381,7 +163,7 @@ pub async fn execute_chat_turn(
                             endpoints.allow_insecure_test_downloads,
                             &prep.media_items,
                             bypass_media_cache,
-                            budget,
+                            budget.min(crate::gateway::media_batch::MAX_UPLOAD_TIMEOUT_CAP),
                             env,
                         )
                         .await
@@ -524,15 +306,25 @@ pub async fn execute_chat_turn(
             let mut refused = false;
             let mut resolved_mode = None;
             let mut observed_thinking_level = None;
+            let mut passive_quota = crate::wire::passive_quota::PassiveQuotaCollector::default();
+            let mut snapshot = SnapshotTracker::default();
+            let mut idle_tracker = IdleProgressTracker::default();
+            let mut candidate_finished_at: Option<Instant> = None;
+            let mut partial_err: Option<GatewayFault> = None;
             let mut wire_budget = TurnWireBudget::default();
             let mut native_tracker =
-                (normalized.native_search || normalized.native_youtube).then(|| {
+                (normalized.native_search.is_enabled() || normalized.native_youtube).then(|| {
                     NativeToolTurnTracker::new(if normalized.native_youtube {
                         NativeToolMode::YoutubeTool
                     } else {
                         NativeToolMode::Google
                     })
                 });
+            let use_temp = crate::openai::models::use_temporary_chat(
+                normalized.model.mode_category,
+                normalized.native_youtube,
+            );
+            let mut conv_id: Option<String> = None;
             let mut yt_cleanup = normalized.native_youtube.then(|| {
                 ConversationCleanupGuard::new(
                     Arc::clone(accounts_mu),
@@ -550,18 +342,32 @@ pub async fn execute_chat_turn(
                 final_text = saved;
                 partial_fallback = true;
             } else if let Some(mut stream) = stream_opt {
+                timings.record_open_headers();
                 loop {
                     let tool_open = !prep.declared_schemas.is_empty()
                         && has_unclosed_tool_envelope(&final_text, prep.tool_nonce.as_deref());
-                    let idle = if tool_open {
-                        None
-                    } else if candidate_finished && !final_text.is_empty() {
-                        Some(CANDIDATE_FINISH_IDLE_TIMEOUT)
-                    } else if !final_text.is_empty() {
-                        Some(post_text_idle)
-                    } else {
-                        None
-                    };
+                    let idle = select_idle_deadline(
+                        &IdleFacts {
+                            verified: !final_text.is_empty(),
+                            has_live_tool_error: false,
+                            has_closed_tool_error: false,
+                            live_tool_error_deadline: None,
+                            model_complete: candidate_finished,
+                            model_complete_at: candidate_finished_at,
+                            has_text: !final_text.is_empty(),
+                            has_live_calls: false,
+                            streaming_tool: tool_open,
+                            clean_output: !tool_open && !final_text.is_empty(),
+                            awaiting_optional_tool: false,
+                            last_text_progress_at: idle_tracker.last_text_progress_at,
+                            last_gen_progress_at: idle_tracker.last_gen_progress_at,
+                            post_complete_grace: CANDIDATE_FINISH_IDLE_TIMEOUT,
+                            post_tool_idle: CANDIDATE_FINISH_IDLE_TIMEOUT,
+                            post_text_idle,
+                        },
+                        Instant::now(),
+                    )
+                    .map(|(_, d)| d);
                     match stream.next_chunk(idle).await {
                         Ok(H2ChunkPoll::Data(chunk)) => {
                             if let Err(e) = wire_budget.observe_chunk(chunk.len()) {
@@ -607,6 +413,9 @@ pub async fn execute_chat_turn(
                                         if decoded.refused {
                                             refused = true;
                                         }
+                                        if let Some(cid) = decoded.conversation_id {
+                                            conv_id = Some(cid);
+                                        }
                                         let frame_resolved =
                                             decoded.resolved_mode_category.is_some_and(|m| m != 0)
                                                 || decoded
@@ -621,6 +430,9 @@ pub async fn execute_chat_turn(
                                             attribution = Some(attr.clone());
                                         }
                                         if !decoded.thoughts.is_empty() {
+                                            let tb: usize =
+                                                decoded.thoughts.iter().map(String::len).sum();
+                                            idle_tracker.on_thought_bytes(tb, Instant::now());
                                             let _ = thought_acc.push(&decoded.thoughts);
                                         }
                                         if let Some(t) = decoded.text {
@@ -630,23 +442,59 @@ pub async fn execute_chat_turn(
                                                 stream_err = Some(e);
                                                 break;
                                             }
+                                            match snapshot.observe_frame(
+                                                decoded.response_id.as_deref(),
+                                                &t,
+                                                false,
+                                                "",
+                                                str::to_string,
+                                            ) {
+                                                Ok(SnapshotUpdate::ResetUncommitted) => {
+                                                    idle_tracker.reset_on_revision();
+                                                    thought_acc.reset();
+                                                }
+                                                Ok(_) => {}
+                                                Err(e) => {
+                                                    stream_err = Some(e);
+                                                    break;
+                                                }
+                                            }
+                                            timings.record_first_verified_text();
+                                            idle_tracker.on_text_progress(Instant::now());
                                             // G-02: abort drifted internal sandbox code-exec immediately when tools are active.
                                             if prep.tool_nonce.is_some()
                                                 && strip_builtin_code_exec_tail(&t).1
                                             {
                                                 saw_code_exec = true;
                                             }
+                                            // Early-stop on verified hallucinated `[Caller tool result]` after tool calls.
+                                            if let Some(ref nonce) = prep.tool_nonce
+                                                && find_caller_result_match_offset(&t).is_some()
+                                                && !has_unclosed_tool_envelope(&t, Some(nonce))
+                                                && extract_nonce_tool_calls(
+                                                    &t,
+                                                    nonce,
+                                                    &prep.declared_schemas,
+                                                    &ToolChoice::Auto,
+                                                    normalized.parallel_tool_calls,
+                                                )
+                                                .is_ok_and(|o| !o.tool_calls.is_empty())
+                                            {
+                                                completed = true;
+                                            }
                                             final_text = t;
                                         }
                                         if decoded.completed {
                                             completed = true;
                                         }
-                                        if decoded.candidate_finished {
+                                        if decoded.candidate_finished && !candidate_finished {
                                             candidate_finished = true;
+                                            candidate_finished_at = Some(Instant::now());
                                         }
                                         if decoded.downgrade_reason.is_some() {
                                             downgrade_reason = decoded.downgrade_reason;
                                         }
+                                        passive_quota.observe(decoded.quota_observation);
                                     }
                                     Ok(None) => {}
                                     Err(_) => {
@@ -697,15 +545,29 @@ pub async fn execute_chat_turn(
                 // A-002 + O5: verify terminal HTTP/2 trailers on EOF and explicit completion frames
                 // without burning another 1.5s when the loop already timed out idle.
                 if stream_err.is_none() && !saw_code_exec {
+                    let mut tail = if !use_temp && !hit_eof {
+                        std::mem::take(&mut buf)
+                    } else {
+                        BytesMut::new()
+                    };
                     let trailer_res = if hit_eof {
                         stream.trailers().await
                     } else if completed && !exited_via_idle {
                         stream
-                            .drain_terminal_trailers(TERMINAL_TRAILER_DRAIN_TIMEOUT)
+                            .drain_terminal_trailers_with_tail(
+                                TERMINAL_TRAILER_DRAIN_TIMEOUT,
+                                (!use_temp).then_some(&mut tail),
+                            )
                             .await
                     } else {
                         Ok(None)
                     };
+                    if !use_temp
+                        && conv_id.is_none()
+                        && let Some(cid) = extract_conversation_id_from_grpc_bytes(&tail)
+                    {
+                        conv_id = Some(cid);
+                    }
                     match trailer_res {
                         Ok(trailers) => {
                             match extract_grpc_status_strict(&stream.headers, trailers.as_ref()) {
@@ -750,19 +612,44 @@ pub async fn execute_chat_turn(
                     &prep.current_user_text,
                 );
                 if stream_err.is_none() && !saw_code_exec {
-                    stream_err = prep.generic_replies.finished_text_fault_for_prompt(
-                        &final_text,
-                        Some(&prep.current_user_text),
-                        telemetry_mu,
-                    );
+                    let has_valid_calls = prep.tool_nonce.as_deref().is_some_and(|nonce| {
+                        extract_nonce_tool_calls(
+                            &final_text,
+                            nonce,
+                            &prep.declared_schemas,
+                            &ToolChoice::Auto,
+                            normalized.parallel_tool_calls,
+                        )
+                        .is_ok_and(|o| !o.tool_calls.is_empty())
+                    });
+                    if !has_valid_calls {
+                        stream_err = prep.generic_replies.finished_text_fault_for_prompt(
+                            &final_text,
+                            Some(&prep.current_user_text),
+                            telemetry_mu,
+                        );
+                    }
                 }
             }
+            last_revisions = snapshot.revision_count;
 
-            // Best-effort DeleteConversation cleanup for non-temporary native_youtube turns on both
-            // success and error paths.
-            let yt_cleaned_up = match yt_cleanup {
-                Some(g) => g.finish_now().await,
-                None => None,
+            // Best-effort DeleteConversation cleanup for non-temporary turns (synchronous for
+            // native_youtube to report conversation_cleaned_up; detached background for regular text).
+            let yt_cleaned_up = if let Some(g) = yt_cleanup {
+                g.finish_now().await
+            } else {
+                if !use_temp && let Some(cid) = conv_id.as_deref() {
+                    spawn_background_conversation_cleanup(
+                        accounts_mu,
+                        prep.profile.as_ref(),
+                        candidate,
+                        &prep.rpc_url,
+                        &endpoints.token_endpoint,
+                        cid,
+                        env,
+                    );
+                }
+                None
             };
 
             if let Some(e) = stream_err {
@@ -806,22 +693,63 @@ pub async fn execute_chat_turn(
                         }
                         completed = false;
                         partial_fallback = true;
+                        partial_err = Some(e.clone());
                     }
                     UnaryTransportAction::ContinueFailure => {}
                 }
                 if !partial_fallback {
-                    record_account_turn_failure(store_mu, accounts_mu, &candidate.id, &e);
-                    if e.code == "NATIVE_QUOTA_INSUFFICIENT"
-                        && no_alt_account
+                    if let Some(delay) = should_retry_same_account_output(
+                        &e,
+                        pool.policy.allow_automatic_recovery,
+                        no_alt_account,
+                        same_account_output_retries,
+                        false,
+                    ) && remaining_budget(deadline).is_ok()
+                    {
+                        timings.finish_attempt(Some("retry_output"));
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        same_account_output_retries += 1;
+                        continue;
+                    }
+                    record_account_turn_failure_for_model(
+                        store_mu,
+                        accounts_mu,
+                        &candidate.id,
+                        normalized.model.id,
+                        &e,
+                    );
+                    if matches!(
+                        e.code.as_str(),
+                        "NATIVE_QUOTA_INSUFFICIENT" | "MODEL_DOWNGRADE_REJECTED"
+                    ) && no_alt_account
                         && let Some(wait) = downgrade_backoff_wait(
                             backoff_round,
                             prep.downgrade_backoff_retries,
                             deadline,
-                            &DOWNGRADE_BACKOFF_SECS,
+                            if e.code == "MODEL_DOWNGRADE_REJECTED" {
+                                &MODEL_DOWNGRADE_BACKOFF_SECS
+                            } else {
+                                &DOWNGRADE_BACKOFF_SECS
+                            },
                         )
                     {
+                        pool.stats().set_pacing(
+                            &candidate.id,
+                            normalized.model.id,
+                            Instant::now() + wait,
+                        );
                         tokio::time::sleep(wait).await;
                         backoff_round += 1;
+                        if remaining_budget(deadline).is_err() {
+                            return Err(turn_err(
+                                e,
+                                Some(candidate.id.clone()),
+                                attempts,
+                                failover_events,
+                            ));
+                        }
                         continue;
                     }
                     pool.stats()
@@ -899,16 +827,28 @@ pub async fn execute_chat_turn(
                         drift_retries += 1;
                         continue;
                     }
+                    if normalized.response_format.is_some()
+                        && same_account_output_retries == 0
+                        && remaining_budget(deadline).is_ok()
+                        && let Some(retry_prompt) = append_structured_output_recovery(
+                            &prep.base_user_text,
+                            &e.code,
+                            prep.max_prompt_bytes,
+                        )
+                    {
+                        override_user_text = Some(retry_prompt);
+                        same_account_output_retries += 1;
+                        continue;
+                    }
                     if pool.policy.allow_automatic_recovery && non_quota_recoveries < 3 {
                         non_quota_recoveries += 1;
                         continue;
                     }
-                    return Err(turn_err(
-                        e,
-                        Some(candidate.id.clone()),
-                        attempts,
-                        failover_events,
-                    ));
+                    timings.finish_attempt(Some("error"));
+                    return Err(
+                        turn_err(e, Some(candidate.id.clone()), attempts, failover_events)
+                            .with_timings(Some(timings.snapshot()), last_revisions),
+                    );
                 }
             };
 
@@ -932,7 +872,16 @@ pub async fn execute_chat_turn(
 
             if partial_fallback {
                 turn.incomplete = true;
-                turn.incomplete_details = Some(json!({ "reason": "upstream_stream_closed_early" }));
+                if let Some(ref pe) = partial_err {
+                    turn.incomplete_details = Some(json!({
+                        "reason": "upstream_stream_closed_early",
+                        "code": pe.code,
+                    }));
+                    turn.output_error = pe.to_error_payload().get("error").cloned();
+                } else {
+                    turn.incomplete_details =
+                        Some(json!({ "reason": "upstream_stream_closed_early" }));
+                }
             }
             record_completed_turn_account(
                 store_mu,
@@ -946,6 +895,10 @@ pub async fn execute_chat_turn(
                 completed && !idle_completed && !final_text.is_empty(),
             );
 
+            if !partial_fallback {
+                passive_quota.persist(store_mu, accounts_mu, &candidate.id);
+            }
+            timings.finish_attempt(Some(if partial_fallback { "partial" } else { "ok" }));
             return Ok(ExecutionOutcome {
                 turn,
                 request_id: req_id,
@@ -953,10 +906,14 @@ pub async fn execute_chat_turn(
                 attempts,
                 failovers: failover_events.len(),
                 failover_events,
+                native_response_revisions: last_revisions,
+                timings: Some(timings.snapshot()),
             });
         }
     }
 
     let (fault, acct) = retained.into_pair(last_account_id);
-    Err(turn_err(fault, acct, attempts, failover_events))
+    timings.finish_attempt(Some("error"));
+    Err(turn_err(fault, acct, attempts, failover_events)
+        .with_timings(Some(timings.snapshot()), last_revisions))
 }

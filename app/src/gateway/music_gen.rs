@@ -22,10 +22,9 @@ use crate::gateway::media_turn::{
 };
 use crate::gateway::pool::AccountPool;
 use crate::gateway::provider::{
-    UpstreamEndpoints, eligible_candidates_for_model, extract_grpc_message,
-    extract_grpc_status_strict, map_grpc_status_with_message, open_h2_with_token_retry,
-    record_account_turn_failure, record_account_turn_success, remaining_budget,
-    should_failover_fault,
+    UpstreamEndpoints, extract_grpc_message, extract_grpc_status_strict,
+    map_grpc_status_with_message, open_h2_with_token_retry, record_account_turn_failure,
+    record_account_turn_success, remaining_budget, should_failover_fault,
 };
 use crate::gateway::state::StateStore;
 use crate::gateway::telemetry::TelemetryStore;
@@ -199,7 +198,7 @@ fn music_model_spec(model: &str) -> (Option<&'static str>, Option<u8>, Option<u8
     if model == "gemini-auto" {
         (None, None, None, true)
     } else {
-        (Some("gemini-hydrogen"), Some(1), Some(0), false)
+        (Some("gemini-helium"), Some(1), Some(0), false)
     }
 }
 
@@ -250,7 +249,16 @@ pub async fn execute_music_generation_with_limit(
         music_model_spec(&req.model);
     let (candidates, profile, timeout_ms) = {
         let store = store_mu.lock()?;
-        let list = eligible_candidates_for_model(&store, pool, routing_model, None);
+        let list = crate::gateway::provider_pool::eligible_candidates_with_opts(
+            &store,
+            pool,
+            routing_model,
+            None,
+            crate::gateway::pool::CandidateSelectionOpts {
+                prefer_tier_order: Some(crate::gateway::pool::TierOrder::LowestFirst),
+                ..Default::default()
+            },
+        );
         let prof = AccountManager::profile_from_store(&store).ok();
         (list, prof, store.settings().timeout_ms)
     };

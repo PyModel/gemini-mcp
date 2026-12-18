@@ -235,10 +235,19 @@ pub(crate) async fn run_prepared_mcp_tool(
                         out.turn.content.clone()
                     };
                     let text = if is_search {
-                        format!(
-                            "{base_text}{}",
-                            format_mcp_citations_markdown(&out.turn.annotations)
-                        )
+                        let fallback_sources = out
+                            .turn
+                            .native_search
+                            .as_ref()
+                            .and_then(|ns| ns.get("sources"))
+                            .and_then(Value::as_array)
+                            .map_or(&[][..], Vec::as_slice);
+                        let cits = if out.turn.annotations.is_empty() {
+                            fallback_sources
+                        } else {
+                            out.turn.annotations.as_slice()
+                        };
+                        format!("{base_text}{}", format_mcp_citations_markdown(cits))
                     } else {
                         base_text
                     };
@@ -246,6 +255,9 @@ pub(crate) async fn run_prepared_mcp_tool(
                     meta.insert("model".into(), Value::String(out.turn.model));
                     if is_search {
                         meta.insert("citations".into(), Value::from(out.turn.annotations.len()));
+                        if let Some(ref ns) = out.turn.native_search {
+                            meta.insert("nativeSearch".into(), ns.clone());
+                        }
                     }
                     if is_youtube
                         && let Some(cleaned) = out
@@ -291,7 +303,7 @@ pub(crate) async fn run_prepared_mcp_tool(
                         return McpToolOutcome::InternalFault(e.fault);
                     }
                     total_errors.fetch_add(1, Ordering::Relaxed);
-                    if let Err(err) = record_failovers(&e.failover_events, &e.request_id) {
+                    if let Err(err) = record_failovers(e.failover_events(), &e.request_id) {
                         return McpToolOutcome::InternalFault(err);
                     }
                     let elapsed_ms =

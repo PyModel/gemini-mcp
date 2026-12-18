@@ -226,7 +226,7 @@ function telemetryErrorChips(stats = {}) {
 }
 function overviewModelTelemetry() {
   const o = S.overview || {};
-  const models = o.models || ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite'];
+  const models = o.models || ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-flash-lite'];
   const byModel = o.modelTelemetry?.byModel || {};
   return panel(
     'Model traffic and reliability',
@@ -259,7 +259,7 @@ function overviewModelTelemetry() {
   );
 }
 function accountModelTelemetryView(a) {
-  const models = S.overview?.models || Object.keys(a.modelTelemetry || {}) || ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite'];
+  const models = S.overview?.models || Object.keys(a.modelTelemetry || {}) || ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-flash-lite'];
   const matrix = a.modelTelemetry || {};
   return el('section', { class: 'drawer-section drawer-model-telemetry', 'data-account-model-telemetry': a.id },
     el('h3', { class: 'drawer-section-title' }, 'Model traffic and errors'),
@@ -343,7 +343,7 @@ async function testAccountModel(a, model) {
     if (epoch !== S.epoch || !S.authenticated) return;
     const errCode = /^[A-Z0-9_]{1,64}$/.test(error?.code || '') ? error.code : 'REQUEST_FAILED';
     modelTests.set(key, { status: 'fail', at: Date.now(), error: errCode });
-    if (!DEMO && ['NATIVE_TERMS_REQUIRED', 'NATIVE_PERMISSION_OR_AUTH', 'NATIVE_QUOTA_EXHAUSTED', 'NATIVE_QUOTA_INSUFFICIENT', 'NATIVE_UPSTREAM_UNAVAILABLE', 'OAUTH_TOKEN_REVOKED'].includes(errCode)) {
+    if (!DEMO && ['NATIVE_TERMS_REQUIRED', 'NATIVE_PERMISSION_OR_AUTH', 'NATIVE_QUOTA_EXHAUSTED', 'NATIVE_QUOTA_INSUFFICIENT', 'MODEL_DOWNGRADE_REJECTED', 'NATIVE_UPSTREAM_UNAVAILABLE', 'OAUTH_TOKEN_REVOKED'].includes(errCode)) {
       await refresh();
     }
   }
@@ -437,12 +437,12 @@ function accountInitials(a) {
   return (parts.length >= 2 ? parts[0][0] + parts[1][0] : (parts[0] || '?').slice(0, 2)).toUpperCase();
 }
 function accountModelChips(a) {
-  const models = S.overview?.models || ['gemini-hydrogen', 'gemini-neon', 'gemini-carbon', 'gemini-flash-lite'];
+  const models = S.overview?.models || ['gemini-helium', 'gemini-neon', 'gemini-carbon', 'gemini-flash-lite'];
   const states = a.modelStates || {};
   return el('div', { class: 'model-chips', 'aria-label': 'Model verification summary' }, models.map(m => {
     const st = states[m]?.state || 'unverified';
     const planExcluded = st !== 'verified' && modelExcludedByPlan(a, m);
-    const short = m === 'gemini-hydrogen' ? 'hydrogen' : m === 'gemini-neon' ? 'neon' : m === 'gemini-carbon' ? 'carbon' : m === 'gemini-flash-lite' ? 'lite' : m;
+    const short = m === 'gemini-helium' ? 'helium' : m === 'gemini-hydrogen' ? 'hydrogen' : m === 'gemini-neon' ? 'neon' : m === 'gemini-carbon' ? 'carbon' : m === 'gemini-flash-lite' ? 'lite' : m;
     const cls = st === 'verified' ? 'ok' : ['rejected', 'blocked'].includes(st) ? 'rejected' : planExcluded ? 'unavailable' : '';
     const title = planExcluded ? `${m}: ${planExcludedLabel(m)}` : `${m}: ${modelStateLabel(st)}`;
     return el('span', { class: `m-chip ${cls}`.trim(), title, 'data-model-chip': m, ...(planExcluded ? { 'data-plan-excluded': 'true' } : {}) }, el('i', { 'aria-hidden': true }), short);
@@ -819,7 +819,7 @@ function quickFilterPills() {
 }
 function accountsPage() {
   const models = S.overview?.models || [];
-  if (!models.includes(S.testModel)) S.testModel = models.includes('gemini-hydrogen') ? 'gemini-hydrogen' : (models[0] || '');
+  if (!models.includes(S.testModel)) S.testModel = models.includes('gemini-helium') ? 'gemini-helium' : (models[0] || '');
   return [termsActionBanner(S.accounts || []),
     S.accountNotice && notice(S.accountNotice, '', { id: 'account-onboarding-note' }), S.accountNotice && link('keys', 'Next: create a caller key', { class: 'button' }),
     S.accounts?.length || S.overview.metrics?.requests ? poolPulseGrid() : null,

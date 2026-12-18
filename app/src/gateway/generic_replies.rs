@@ -111,13 +111,30 @@ impl GenericReplies {
     }
 
     /// The class of `text` when, without surrounding whitespace, it is exactly one sentence.
-    /// The comparison is case-sensitive and punctuation must match.
+    /// Built-in sentences fold internal Unicode whitespace (capped at 1,024 bytes); operator
+    /// sentences require an exact trimmed match. Case and punctuation must match.
     #[must_use]
     pub fn classify(&self, text: &str) -> Option<GenericReplyClass> {
-        let text = text.trim();
-        self.sentences()
-            .find(|(sentence, _)| *sentence == text)
-            .map(|(_, class)| class)
+        let trimmed = text.trim();
+        if let Some((_, class)) = self
+            .operator
+            .iter()
+            .find(|s| s.as_str() == trimmed)
+            .map(|s| (s.as_str(), GenericReplyClass::Failure))
+        {
+            return Some(class);
+        }
+        if trimmed.len() > 1_024 {
+            return None;
+        }
+        let folded = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        if BUILT_IN_FAILURES.contains(&folded.as_str()) {
+            return Some(GenericReplyClass::Failure);
+        }
+        if BUILT_IN_REFUSALS.contains(&folded.as_str()) {
+            return Some(GenericReplyClass::Refusal);
+        }
+        None
     }
 
     /// Whether streamed `text` could still grow into one sentence, so it must not be sent yet.
@@ -155,11 +172,12 @@ impl GenericReplies {
         prompt_text: Option<&str>,
         telemetry: Option<&Mutex<TelemetryStore>>,
     ) -> Option<GatewayFault> {
-        if text.is_empty() {
+        if text.trim().is_empty() {
             return Some(GatewayFault::new("EMPTY_NATIVE_RESPONSE", 502));
         }
         let class = self.classify(text)?;
-        if prompt_text.is_some_and(|p| p.contains(text.trim())) {
+        let folded = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if prompt_text.is_some_and(|p| p.contains(text.trim()) || p.contains(folded.as_str())) {
             return None;
         }
         if let Some(Ok(mut telem)) = telemetry.map(Mutex::lock) {
@@ -257,6 +275,10 @@ mod tests {
                 .map(|f| (f.code, f.status))
         };
         assert_eq!(code(""), Some(("EMPTY_NATIVE_RESPONSE".into(), 502)));
+        assert_eq!(
+            code("   \n\t  "),
+            Some(("EMPTY_NATIVE_RESPONSE".into(), 502))
+        );
         assert_eq!(
             code("I'm a language model and don't have the capacity to help with that."),
             Some((UPSTREAM_GENERIC_FAILURE.into(), 502))

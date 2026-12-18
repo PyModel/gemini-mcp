@@ -24,7 +24,6 @@ use crate::gateway::video_gen::{
 };
 use crate::openai::contract::{
     NormalizedChatRequest, NormalizedImageGenRequest, normalize_chat_request_with_policy,
-    normalize_image_generation_request_with_limits,
 };
 use crate::openai::media_validate::{
     MAX_TOTAL_MEDIA_BYTES, decode_inline_image_data_url, decode_inline_pdf_data_url,
@@ -89,7 +88,7 @@ pub fn build_mcp_tool_definitions(youtube_mode: YoutubeToolMode) -> Value {
     let mut tools = vec![
         json!({
             "name": "ask_gemini",
-            "description": "Ask Gemini (512k Neon/Carbon/Hydrogen or Flash Lite) for review, long-context, PDF, or image analysis.",
+            "description": "Ask Gemini (256k Neon/Carbon/Helium or Flash Lite) for review, long-context, PDF, image analysis, or optional Google Search grounding.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -105,8 +104,8 @@ pub fn build_mcp_tool_definitions(youtube_mode: YoutubeToolMode) -> Value {
                     },
                     "model": {
                         "type": "string",
-                        "enum": ["gemini-neon", "gemini-carbon", "gemini-hydrogen", "gemini-flash-lite"],
-                        "description": "Model ID (omit to use default): gemini-neon (512k), gemini-carbon (Pro/Ultra, 512k), gemini-hydrogen (fast, 512k), gemini-flash-lite (128k)."
+                        "enum": ["gemini-neon", "gemini-carbon", "gemini-helium", "gemini-flash-lite"],
+                        "description": "Model ID (omit to use default): gemini-neon (256k), gemini-carbon (Pro/Ultra, 256k), gemini-helium (fast, 256k; alias: gemini-hydrogen), gemini-flash-lite (128k)."
                     },
                     "thinking_level": {
                         "oneOf": [
@@ -114,6 +113,13 @@ pub fn build_mcp_tool_definitions(youtube_mode: YoutubeToolMode) -> Value {
                             { "type": "string", "enum": ["off", "none", "minimal", "low", "medium", "high", "xhigh"] }
                         ],
                         "description": "Thinking depth: 0/off/minimal, 1/low, 2/medium/high (default: 2)."
+                    },
+                    "native_search": {
+                        "oneOf": [
+                            { "type": "boolean" },
+                            { "type": "string", "enum": ["auto"] }
+                        ],
+                        "description": "Optional Google Search grounding: true (required), \"auto\" (model decides), or false (default). Supported on gemini-neon and gemini-helium."
                     },
                     "images": {
                         "type": "array",
@@ -132,7 +138,7 @@ pub fn build_mcp_tool_definitions(youtube_mode: YoutubeToolMode) -> Value {
         }),
         json!({
             "name": "gemini_search",
-            "description": "Google Search-grounded query via Gemini Hydrogen with verified source citations.",
+            "description": "Google Search-grounded query via Gemini Helium (default) or Gemini Neon with verified source citations and search metadata.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -140,11 +146,28 @@ pub fn build_mcp_tool_definitions(youtube_mode: YoutubeToolMode) -> Value {
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Public web search query (max ~16 KiB)."
+                        "description": "Public web search query (max 16 KiB by default; configurable via GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES)."
                     },
                     "system": {
                         "type": "string",
                         "description": "Optional formatting instructions."
+                    },
+                    "model": {
+                        "type": "string",
+                        "enum": ["gemini-helium", "gemini-neon"],
+                        "description": "gemini-helium (default) or gemini-neon."
+                    },
+                    "thinking_level": {
+                        "oneOf": [
+                            { "type": "integer", "minimum": 0, "maximum": 2 },
+                            { "type": "string", "enum": ["off", "none", "minimal", "low", "medium", "high", "xhigh"] }
+                        ],
+                        "description": "0..2 or effort label (default: 1 on gemini-helium, 2 on gemini-neon)."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["required", "auto"],
+                        "description": "\"required\" (default, forces search grounding) or \"auto\" (model decides when to search)."
                     }
                 }
             }
@@ -174,15 +197,15 @@ pub fn build_mcp_tool_definitions(youtube_mode: YoutubeToolMode) -> Value {
                     },
                     "model": {
                         "type": "string",
-                        "enum": ["gemini-hydrogen", "gemini-neon"],
-                        "description": "gemini-hydrogen (default) or gemini-neon (thinking 2)."
+                        "enum": ["gemini-helium", "gemini-neon"],
+                        "description": "gemini-helium (default) or gemini-neon (thinking 2)."
                     },
                     "thinking_level": {
                         "oneOf": [
                             { "type": "integer", "minimum": 0, "maximum": 2 },
                             { "type": "string", "enum": ["off", "none", "minimal", "low", "medium", "high", "xhigh"] }
                         ],
-                        "description": "0..2 on gemini-hydrogen (default: 1), or 2 on gemini-neon."
+                        "description": "0..2 on gemini-helium (default: 1), or 2 on gemini-neon."
                     }
                 }
             }
@@ -205,6 +228,11 @@ pub fn build_mcp_tool_definitions(youtube_mode: YoutubeToolMode) -> Value {
                     "type": "string",
                     "enum": ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9"],
                     "description": "Optional aspect ratio (e.g. \"1:1\", \"16:9\", \"9:16\")."
+                },
+                "quality": {
+                    "type": "string",
+                    "enum": ["auto", "high", "hd", "standard"],
+                    "description": "Optional image quality routing: auto, high (or hd), or standard."
                 },
                 "images": {
                     "type": "array",
@@ -337,9 +365,23 @@ fn annotate_mcp_tool(tool: &mut Value) {
                 "eligibleAccounts": { "type": "integer" },
                 "totalAccounts": { "type": "integer" },
                 "verifiedAccounts": { "type": "integer" },
-                "tiers": { "type": "object", "additionalProperties": { "type": "integer" } },
-                "remainingPercent": { "type": ["number", "null"] },
-                "snapshotCount": { "type": "integer" }
+                "snapshotCount": { "type": "integer" },
+                "tiers": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["tier", "accountCount", "snapshotCount", "windows", "remainingPercentAvg", "remainingPercentMin", "remainingPercentCount"],
+                        "properties": {
+                            "tier": { "type": "string" },
+                            "accountCount": { "type": "integer" },
+                            "snapshotCount": { "type": "integer" },
+                            "windows": { "type": "array" },
+                            "remainingPercentAvg": { "type": ["integer", "null"] },
+                            "remainingPercentMin": { "type": ["integer", "null"] },
+                            "remainingPercentCount": { "type": "integer" }
+                        }
+                    }
+                }
             }
         })),
         "gemini_task_start" | "gemini_task_status" | "gemini_task_cancel" => Some(json!({
@@ -386,11 +428,10 @@ pub(crate) fn build_mcp_tool_definitions_for_grant(
             return false;
         }
         match name.as_str() {
-            "gemini_search" => grant.allows_model("gemini-hydrogen"),
             "gemini_generate_image" => grant.allows_model(image_native_model("")),
             "gemini_generate_music" => grant.allows_model(music_native_model("")),
             "gemini_generate_video" => grant.allows_model(VIDEO_NATIVE_MODEL),
-            "ask_gemini" | "gemini_task_start" | "gemini_youtube" => {
+            "ask_gemini" | "gemini_search" | "gemini_task_start" | "gemini_youtube" => {
                 if let Some(arr) = tool
                     .pointer_mut("/inputSchema/properties/model/enum")
                     .and_then(Value::as_array_mut)
@@ -626,6 +667,7 @@ pub(crate) fn prepare_mcp_tool_call(
                 "system",
                 "model",
                 "thinking_level",
+                "native_search",
                 "images",
                 "documents",
             ])?;
@@ -685,23 +727,37 @@ pub(crate) fn prepare_mcp_tool_call(
                 parts.extend(doc_parts);
                 msgs.push(json!({ "role": "user", "content": parts }));
             }
+            let native_search = match ao.get("native_search") {
+                None => None,
+                Some(Value::Bool(b)) => Some(Value::Bool(*b)),
+                Some(Value::String(s)) if s == "auto" => Some(Value::String("auto".into())),
+                Some(_) => {
+                    return Err(McpToolOutcome::InvalidParams(
+                        "Invalid params: `native_search` must be a boolean or \"auto\"".into(),
+                    ));
+                }
+            };
             let mut chat_obj = Map::new();
             chat_obj.insert("model".into(), Value::String(model.to_string()));
             chat_obj.insert("thinking_level".into(), Value::from(thinking_level));
+            if let Some(ns) = native_search {
+                chat_obj.insert("native_search".into(), ns);
+            }
             chat_obj.insert("messages".into(), Value::Array(msgs));
             let chat_body = Value::Object(chat_obj);
             let norm = normalize_chat_request_with_policy(&chat_body, thinking).map_err(|e| {
                 McpToolOutcome::InvalidParams(format!("Invalid params: {}", e.code))
             })?;
+            let is_search = norm.native_search.is_enabled();
             Ok(PreparedMcpTool::Chat {
                 chat_body,
                 norm: Box::new(norm),
-                is_search: false,
+                is_search,
                 is_youtube: false,
             })
         }
         "gemini_search" => {
-            check_keys(&["query", "system"])?;
+            check_keys(&["query", "system", "model", "thinking_level", "mode"])?;
             let query = opt_str("query")?
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -710,15 +766,28 @@ pub(crate) fn prepare_mcp_tool_call(
                         "Invalid params: `query` must be a non-empty string".into(),
                     )
                 })?;
+            let raw_model = opt_str("model")?.unwrap_or("gemini-helium");
+            let model = canonical_model(raw_model.trim());
+            let default_tl = if model == "gemini-neon" { 2 } else { 1 };
+            let thinking_level = parse_thinking(ao.get("thinking_level"), default_tl)?;
+            let native_search = match opt_str("mode")? {
+                None | Some("required") => Value::Bool(true),
+                Some("auto") => Value::String("auto".into()),
+                Some(_) => {
+                    return Err(McpToolOutcome::InvalidParams(
+                        "Invalid params: `mode` must be \"required\" or \"auto\"".into(),
+                    ));
+                }
+            };
             let mut msgs = Vec::new();
             if let Some(sys) = opt_str("system")?.filter(|s| !s.trim().is_empty()) {
                 msgs.push(json!({ "role": "system", "content": sys }));
             }
             msgs.push(json!({ "role": "user", "content": query }));
             let chat_body = json!({
-                "model": "gemini-hydrogen",
-                "thinking_level": 1,
-                "native_search": true,
+                "model": model,
+                "thinking_level": thinking_level,
+                "native_search": native_search,
                 "messages": msgs
             });
             let norm = normalize_chat_request_with_policy(&chat_body, thinking).map_err(|e| {
@@ -747,7 +816,7 @@ pub(crate) fn prepare_mcp_tool_call(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Summarize key takeaways with timestamps.");
-            let raw_model = opt_str("model")?.unwrap_or("gemini-hydrogen");
+            let raw_model = opt_str("model")?.unwrap_or("gemini-helium");
             let model = canonical_model(raw_model.trim());
             let default_tl = if model == "gemini-neon" { 2 } else { 1 };
             let thinking_level = parse_thinking(ao.get("thinking_level"), default_tl)?;
@@ -777,9 +846,16 @@ pub(crate) fn prepare_mcp_tool_call(
         }
         "gemini_generate_image" => {
             reject_output_paths(&["output_path"])?;
-            check_keys(&["prompt", "aspect_ratio", "images", "output_path"])?;
+            check_keys(&["prompt", "aspect_ratio", "quality", "images", "output_path"])?;
             let _ = opt_str("prompt")?;
             let _ = opt_str("aspect_ratio")?;
+            if let Some(q) = ao.get("quality")
+                && !q.is_string()
+            {
+                return Err(McpToolOutcome::InvalidParams(
+                    "Invalid params: INVALID_IMAGE_QUALITY".into(),
+                ));
+            }
             let effective_refs = if max_request_images == 0 {
                 MAX_IMAGE_GEN_REFERENCE_IMAGES
             } else {
@@ -799,16 +875,20 @@ pub(crate) fn prepare_mcp_tool_call(
             if let Some(ar) = ao.get("aspect_ratio") {
                 mapped.insert("aspect_ratio".into(), ar.clone());
             }
+            if let Some(q) = ao.get("quality") {
+                mapped.insert("quality".into(), q.clone());
+            }
             if !ref_urls.is_empty() {
                 mapped.insert(
                     "images".into(),
                     Value::Array(ref_urls.into_iter().map(Value::String).collect()),
                 );
             }
-            let req = normalize_image_generation_request_with_limits(
+            let req = crate::openai::contract::normalize_image_generation_request_opts(
                 &Value::Object(mapped),
                 max_prompt_bytes,
                 effective_refs,
+                false,
             )
             .map_err(|e| McpToolOutcome::InvalidParams(format!("Invalid params: {}", e.code)))?;
             Ok(PreparedMcpTool::Image(req))

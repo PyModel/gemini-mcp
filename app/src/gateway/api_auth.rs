@@ -87,7 +87,11 @@ impl ApiGrant {
         let Some(allowed) = self.key.as_ref().and_then(|k| k.allowed_models.as_ref()) else {
             return true;
         };
-        canonical_key_model(model).is_some_and(|id| allowed.iter().any(|a| a == id))
+        canonical_key_model(model).is_some_and(|id| {
+            allowed
+                .iter()
+                .any(|a| canonical_key_model(a).unwrap_or(a.as_str()) == id)
+        })
     }
 
     /// # Errors

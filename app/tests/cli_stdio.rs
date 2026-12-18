@@ -13,6 +13,16 @@ use serde_json::Value;
 // a closed-stdout test's pipe read end into another parallel test's child process.
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
+// Drain any concurrent sibling posix_spawn on macOS XNU so its transient FD-table copy
+// finishes closing FD_CLOEXEC pipe read-ends before a closed-stdout test expects EPIPE.
+fn wait_for_spawns_to_close_cloexec() {
+    drop(
+        SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+}
+
 fn bridge(origin: &str) -> io::Result<Child> {
     let _guard = SPAWN_LOCK
         .lock()
@@ -34,6 +44,7 @@ fn bridge(origin: &str) -> io::Result<Child> {
 
 fn assert_closed_pipe_failure(mut child: Child, line: &str) -> io::Result<()> {
     drop(child.stdout.take());
+    wait_for_spawns_to_close_cloexec();
     let input = child
         .stdin
         .take()
@@ -449,6 +460,7 @@ async fn closed_stdout_after_initialize_deletes_mcp_session() -> io::Result<()> 
     let mut line = String::new();
     stdout.read_line(&mut line)?;
     drop(stdout);
+    wait_for_spawns_to_close_cloexec();
     writeln!(input, r#"{{"jsonrpc":"2.0","id":2,"method":"ping"}}"#)?;
     drop(input);
     let output = child.wait_with_output()?;

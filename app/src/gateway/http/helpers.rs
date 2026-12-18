@@ -249,7 +249,10 @@ pub(crate) fn fault_response_headers(
         hdrs.push(("X-Gemini-Failover-Count", failovers.to_string()));
         hdrs.push(("X-Gemini-Provider-Attempts", attempts.to_string()));
     }
-    if fault.http_status() == 413 || fault.is_generation_committed() {
+    if fault.http_status() == 413
+        || fault.is_generation_committed()
+        || fault.is_terminal_no_output()
+    {
         hdrs.push(("X-Should-Retry", "false".to_string()));
     }
     let retry_after = ban_secs

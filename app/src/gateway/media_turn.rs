@@ -646,6 +646,47 @@ pub(crate) async fn delete_native_conversation(
     false
 }
 
+/// Spawns a detached, best-effort `DeleteConversation` cleanup task without blocking the response.
+pub(crate) fn spawn_background_conversation_cleanup(
+    accounts_mu: &Arc<Mutex<AccountManager>>,
+    profile: Option<&OAuthProfile>,
+    candidate: &CandidateAccount,
+    rpc_url: &Url,
+    token_endpoint: &str,
+    conversation_id: &str,
+    env: &EnvSnapshot,
+) {
+    if !is_valid_conversation_id(conversation_id) {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let native_origin = format!("{}://{}", rpc_url.scheme(), rpc_url.authority());
+    let endpoints = UpstreamEndpoints {
+        native_origin,
+        token_endpoint: token_endpoint.to_string(),
+        allow_insecure_test_downloads: false,
+    };
+    let accounts_mu = Arc::clone(accounts_mu);
+    let profile = profile.cloned();
+    let candidate = candidate.clone();
+    let cid = conversation_id.to_string();
+    let env = env.clone();
+    handle.spawn(async move {
+        let _ = delete_native_conversation(
+            &accounts_mu,
+            profile.as_ref(),
+            &candidate,
+            &endpoints,
+            &cid,
+            DEFAULT_CLEANUP_TIMEOUT,
+            &env,
+        )
+        .await;
+    });
+}
+
 /// RAII guard running best-effort `DeleteConversation` cleanup on [`Self::finish_now`], or
 /// spawning a detached cleanup task on the current Tokio runtime if dropped/cancelled earlier.
 pub(crate) struct ConversationCleanupGuard {

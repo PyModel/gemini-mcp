@@ -244,6 +244,7 @@ mod tests {
             prices.get("gemini-4-neon-high@think=low"),
             prices.get("gemini-neon")
         );
+        assert!(prices.get("gemini-helium").is_some());
         assert!(prices.get("gemini-hydrogen").is_some());
         assert_eq!(prices.get("gemini-carbon"), None);
         assert_eq!(TokenPrices::parse(""), (TokenPrices::default(), vec![]));
@@ -273,7 +274,7 @@ mod tests {
         );
         assert_eq!(
             usage.keys().collect::<Vec<_>>(),
-            ["gemini-hydrogen", "gemini-neon"]
+            ["gemini-helium", "gemini-neon"]
         );
         assert_eq!(prices.estimate(&usage), Some(3.001));
         add_usage(

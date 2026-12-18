@@ -642,7 +642,8 @@ pre { margin: 0; padding: 18px; border: 1px solid var(--code-border); border-rad
   .form-grid { gap: 15px; }
   .drawer { left: env(safe-area-inset-left); right: env(safe-area-inset-right); width: auto; }
   dialog { padding: 0; }
-  dialog > form { padding-left: max(20px, env(safe-area-inset-left)); padding-right: max(20px, env(safe-area-inset-right)); }
+  dialog > form { padding: 0; }
+  dialog .dialog-header, dialog .dialog-body, dialog .dialog-actions { padding-left: max(20px, env(safe-area-inset-left)); padding-right: max(20px, env(safe-area-inset-right)); }
 }
 @media (max-width: 380px) {
   td { grid-template-columns: minmax(0,1fr); gap: 4px; }

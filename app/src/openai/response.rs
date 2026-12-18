@@ -196,14 +196,23 @@ pub fn build_responses_json(result: &TurnResult) -> Value {
             .and_then(|f| f.get("arguments"))
             .and_then(Value::as_str)
             .unwrap_or("{}");
-        output.push(json!({
+        let mut fc = json!({
             "id": format!("fc_{}", random_hex(12)),
             "type": "function_call",
             "status": status,
             "call_id": call_id,
             "name": name,
             "arguments": arguments,
-        }));
+        });
+        if let Some(ns) = call
+            .get("function")
+            .and_then(|f| f.get("namespace"))
+            .and_then(Value::as_str)
+            && let Some(fc_obj) = fc.as_object_mut()
+        {
+            fc_obj.insert("namespace".into(), Value::String(ns.to_string()));
+        }
+        output.push(fc);
     }
     let resp_id = if result.id.starts_with("resp_") {
         result.id.clone()

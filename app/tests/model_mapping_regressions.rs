@@ -357,7 +357,7 @@ async fn keys_see_and_use_only_aliases_whose_target_they_may_use() {
         .iter()
         .map(|m| m["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, ["gemini-hydrogen", "fast"], "{list}");
+    assert_eq!(ids, ["gemini-helium", "fast"], "{list}");
     let (_, claude) = h
         .call(
             "GET",
@@ -372,7 +372,7 @@ async fn keys_see_and_use_only_aliases_whose_target_they_may_use() {
         .iter()
         .map(|m| m["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, ["gemini-hydrogen", "fast"], "{claude}");
+    assert_eq!(ids, ["gemini-helium", "fast"], "{claude}");
     assert_eq!(claude["last_id"], "fast");
     assert_eq!(
         h.call("GET", "/v1/models/fast", cred, None).await.0,

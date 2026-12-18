@@ -6,7 +6,7 @@ use url::Url;
 pub const NATIVE_MODELS: [&str; 4] = [
     "gemini-neon",
     "gemini-carbon",
-    "gemini-hydrogen",
+    "gemini-helium",
     "gemini-flash-lite",
 ];
 
@@ -32,7 +32,7 @@ pub const MODEL_SPECS: [ModelSpec; 4] = [
         advertise_context_window: true,
     },
     ModelSpec {
-        id: "gemini-hydrogen",
+        id: "gemini-helium",
         mode_category: 1,
         context_window: 256_000,
         advertise_context_window: true,
@@ -81,7 +81,9 @@ pub fn canonical_model(raw: &str) -> &str {
     match stripped {
         "gemini-argon" | "gemini-4-neon" | "gemini-2.5-pro" | "gemini-auto" => "gemini-neon",
         "gemini-4-carbon" => "gemini-carbon",
-        "gemini-4-hydrogen" | "gemini-2.5-flash" => "gemini-hydrogen",
+        "gemini-hydrogen" | "gemini-4-hydrogen" | "gemini-4-helium" | "gemini-2.5-flash" => {
+            "gemini-helium"
+        }
         "gemini-2.5-flash-lite" => "gemini-flash-lite",
         other => other,
     }
@@ -205,13 +207,26 @@ pub fn reasoning_effort_level(effort: &str) -> Option<u8> {
 
 #[must_use]
 pub fn is_native_search_allowed(model: &str, thinking_level: u8) -> bool {
-    matches!(model, "gemini-neon" | "gemini-hydrogen") && thinking_level <= 2
+    matches!(canonical_model(model), "gemini-neon" | "gemini-helium") && thinking_level <= 2
 }
 
 #[must_use]
 pub fn is_native_youtube_allowed(model: &str, thinking_level: u8) -> bool {
-    (model == "gemini-neon" && thinking_level == 2)
-        || (model == "gemini-hydrogen" && thinking_level <= 2)
+    let canon = canonical_model(model);
+    (canon == "gemini-neon" && thinking_level == 2)
+        || (canon == "gemini-helium" && thinking_level <= 2)
+}
+
+/// Whether a native ROBIN chat turn should send `temporary_chat` (`field 31 = 1`).
+///
+/// Google's ROBIN policy overrides explicit model tiers (`1` Helium, `3` Neon, `8` Carbon)
+/// to Auto (`6`) when `temporary_chat` is set, and `native_youtube` also requires a
+/// non-temporary conversation. Only `mode_category == 6` (`gemini-flash-lite`) uses
+/// `temporary_chat = true`; non-temporary turns run best-effort background
+/// `DeleteConversation` cleanup once the response conversation ID is observed.
+#[must_use]
+pub const fn use_temporary_chat(mode_category: u8, native_youtube: bool) -> bool {
+    !native_youtube && mode_category == 6
 }
 
 /// Extracts an 11-character public `YouTube` video ID.
@@ -340,6 +355,11 @@ mod tests {
     #[test]
     fn canonicalizes_aliases_and_extracts_youtube_ids() {
         assert_eq!(canonical_model("models/gemini-argon"), "gemini-neon");
+        assert_eq!(canonical_model("gemini-helium"), "gemini-helium");
+        assert_eq!(canonical_model("gemini-hydrogen"), "gemini-helium");
+        assert_eq!(canonical_model("gemini-4-hydrogen"), "gemini-helium");
+        assert_eq!(canonical_model("gemini-4-helium"), "gemini-helium");
+        assert_eq!(canonical_model("gemini-2.5-flash"), "gemini-helium");
         assert!(lookup_native_model("gemini-carbon").is_some());
         assert!(lookup_native_model("gpt-4").is_none());
         let alias = resolve_native_model_alias("gemini-4-carbon-max").unwrap();
@@ -363,5 +383,10 @@ mod tests {
             extract_public_youtube_video_id("https://evil.example/watch?v=dQw4w9WgXcQ"),
             None
         );
+        assert!(!use_temporary_chat(1, false));
+        assert!(!use_temporary_chat(3, false));
+        assert!(!use_temporary_chat(8, false));
+        assert!(use_temporary_chat(6, false));
+        assert!(!use_temporary_chat(6, true));
     }
 }

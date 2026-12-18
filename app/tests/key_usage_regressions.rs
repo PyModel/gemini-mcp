@@ -133,7 +133,7 @@ async fn tokens_accumulate_per_model_for_streamed_and_whole_turns() {
     assert_eq!(
         entry["tokenUsage"],
         json!({
-            "gemini-hydrogen": { "input": hyd_in, "output": hyd_out },
+            "gemini-helium": { "input": hyd_in, "output": hyd_out },
             "gemini-neon": { "input": neon_in, "output": neon_out },
         }),
         "{entry}"

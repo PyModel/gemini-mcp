@@ -489,21 +489,26 @@ pub(crate) fn build_buffered_sse_response(
         .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))
 }
 
-/// Computes the single-account transient downgrade backoff delay (`4s`, `9s`) when deadline has
-/// at least 5 seconds of headroom beyond the sleep (`A-013`, `A-023`).
-pub(crate) fn downgrade_backoff_delay(
+/// Computes the single-account transient downgrade backoff delay (`4s`/`9s` for quota `429`,
+/// `2s`/`5s` for `MODEL_DOWNGRADE_REJECTED`, `±15%` jitter) when deadline has at least 5 seconds
+/// of headroom beyond the sleep (`A-013`, `A-023`).
+pub(crate) fn downgrade_backoff_delay_for(
+    code: &str,
     backoff_round: usize,
     max_retries: u64,
     deadline: Instant,
 ) -> Option<Duration> {
-    const SCHEDULE: [u64; 2] = [4, 9];
-    if (backoff_round as u64) >= max_retries {
-        return None;
-    }
-    let [.., max_wait] = SCHEDULE;
-    let wait = Duration::from_secs(SCHEDULE.get(backoff_round).copied().unwrap_or(max_wait));
-    let left = deadline.checked_duration_since(Instant::now())?;
-    (left > wait.saturating_add(Duration::from_secs(5))).then_some(wait)
+    let schedule: &[u64] = if code == "MODEL_DOWNGRADE_REJECTED" {
+        &[2, 5]
+    } else {
+        &[4, 9]
+    };
+    crate::gateway::transport_recovery::downgrade_backoff_wait(
+        backoff_round,
+        max_retries,
+        deadline,
+        schedule,
+    )
 }
 
 /// Returns the raw byte offset (`>= already_emitted`) safe to feed into [`StreamingTextFilter`]
@@ -544,7 +549,8 @@ pub(crate) fn safe_tool_raw_prefix_end(
         }
         offset += line.len();
     }
-    stop
+    let cr_cut = crate::openai::caller_result::caller_result_preview_cut(tail);
+    stop.min(already_emitted + cr_cut)
 }
 
 /// Returns the byte offset in `text` (`>= already_emitted`) safe to emit immediately while

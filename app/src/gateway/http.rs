@@ -98,6 +98,8 @@ pub struct GatewayApp {
     pub(crate) startup_h2_keepalive: crate::wire::transport::H2Keepalive,
     pub(crate) startup_ca_cert_state: Option<(String, [u8; 32])>,
     pub(crate) reload_lock: tokio::sync::Mutex<()>,
+    pub(crate) sessions: crate::gateway::session_affinity::SessionAffinityTable,
+    pub(crate) quota_jobs: crate::gateway::quota_jobs::QuotaJobManager,
 }
 
 impl fmt::Debug for GatewayApp {
@@ -171,8 +173,25 @@ impl GatewayApp {
                 .unwrap_or(0)
                 .saturating_mul(2),
         );
+        let store_arc = Arc::new(Mutex::new(store));
+        let metrics = GatewayMetrics::default();
+        {
+            let store_pred = Arc::clone(&store_arc);
+            let pool_pred = pool.clone();
+            metrics
+                .admission
+                .set_dispatch_predicate(Arc::new(move |model| {
+                    // Non-blocking try_lock prevents any lock-order cycle if a caller holds `store`.
+                    match store_pred.try_lock() {
+                        Ok(s) => pool_pred.has_dispatchable_account(&s, model),
+                        Err(_) => true,
+                    }
+                }));
+            let adm_cb = metrics.admission.clone();
+            pool.set_capacity_callback(Arc::new(move || adm_cb.pump()));
+        }
         Self {
-            store: Arc::new(Mutex::new(store)),
+            store: store_arc,
             security: Mutex::new(security),
             accounts: Arc::new(Mutex::new(acct_mgr)),
             telemetry: Arc::new(Mutex::new(TelemetryStore::default())),
@@ -191,7 +210,7 @@ impl GatewayApp {
             last_activity_ms: AtomicU64::new(crate::gateway::state::now_ms()),
             closing: AtomicBool::new(false),
             stopping_tx: tokio::sync::watch::channel(false).0,
-            metrics: GatewayMetrics::default(),
+            metrics,
             scrypt_permits: Arc::new(tokio::sync::Semaphore::new(4)),
             in_flight_body: Arc::new(InFlightBodyTracker::new(cap)),
             body_read_timeout: BODY_READ_TIMEOUT,
@@ -199,6 +218,8 @@ impl GatewayApp {
             startup_h2_keepalive: crate::wire::transport::H2Keepalive::default(),
             startup_ca_cert_state: None,
             reload_lock: tokio::sync::Mutex::new(()),
+            sessions: crate::gateway::session_affinity::SessionAffinityTable::new(),
+            quota_jobs: crate::gateway::quota_jobs::QuotaJobManager::new(),
         }
     }
 
@@ -337,7 +358,7 @@ impl GatewayApp {
                 .saturating_mul(2),
         );
         let telemetry_cap = TelemetryStore::capacity_from_env(&env);
-        Ok(Self {
+        let app = Self {
             store: Arc::new(Mutex::new(store)),
             security: Mutex::new(security),
             accounts: Arc::new(Mutex::new(accounts)),
@@ -365,7 +386,23 @@ impl GatewayApp {
             startup_h2_keepalive,
             startup_ca_cert_state,
             reload_lock: tokio::sync::Mutex::new(()),
-        })
+            sessions: crate::gateway::session_affinity::SessionAffinityTable::new(),
+            quota_jobs: crate::gateway::quota_jobs::QuotaJobManager::new(),
+        };
+        {
+            let store_pred = Arc::clone(&app.store);
+            let pool_pred = app.pool.clone();
+            app.metrics
+                .admission
+                .set_dispatch_predicate(Arc::new(move |model| match store_pred.try_lock() {
+                    Ok(s) => pool_pred.has_dispatchable_account(&s, model),
+                    Err(_) => true,
+                }));
+            let adm_cb = app.metrics.admission.clone();
+            app.pool
+                .set_capacity_callback(Arc::new(move || adm_cb.pump()));
+        }
+        Ok(app)
     }
 
     /// Reads and parses a JSON object body while enforcing this gateway's body-read timeout and
@@ -422,6 +459,7 @@ impl GatewayApp {
         self.closing.store(true, Ordering::Release);
         self.stopping_tx.send_replace(true);
         self.metrics.mark_shutting_down();
+        self.quota_jobs.close();
         self.mcp_tasks.abort_all();
         self.mcp_sessions.close_all();
         // Only teardown may recover poisoned guards to stop listeners and release the file lock.
@@ -473,6 +511,8 @@ impl GatewayApp {
             stream: Some(false),
             ttfb_ms: None,
             key_id: key_id.map(Box::from),
+            native_response_revisions: None,
+            timings: None,
             recorded: false,
         }
     }
@@ -545,15 +585,31 @@ impl GatewayApp {
         &self,
         owner: &str,
     ) -> Result<OwnedActiveGuard, GatewayFault> {
+        self.acquire_concurrency_slot_for(owner, 0, None).await
+    }
+
+    pub(crate) async fn acquire_concurrency_slot_for(
+        &self,
+        owner: &str,
+        raw_bytes: usize,
+        model: Option<&str>,
+    ) -> Result<OwnedActiveGuard, GatewayFault> {
         let s = self.store.lock()?.settings();
-        self.metrics
-            .acquire_slot(
+        let eff_wait = s.queue_wait_ms.min(s.timeout_ms);
+        let guard = self
+            .metrics
+            .admission
+            .acquire_with(
                 owner,
+                raw_bytes,
+                model.map(str::to_string),
                 s.max_concurrent,
-                s.queue_wait_ms,
+                eff_wait,
                 s.queue_max_pending,
             )
-            .await
+            .await?;
+        self.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
+        Ok(guard)
     }
 
     pub async fn handle(&self, req: Request) -> Response {

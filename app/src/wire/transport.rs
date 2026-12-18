@@ -261,27 +261,29 @@ impl H2Stream {
         }
     }
 
-    /// Drains any remaining trailing frames up to `max_wait` and a `256 KiB` byte budget after
-    /// an application completion frame so terminal `grpc-status` trailers are inspected without
-    /// converting drain expiry near the turn deadline into `504` (`A-009`).
-    pub async fn drain_terminal_trailers(
+    /// Drains remaining frames up to trailers within `max_wait` and a `256 KiB` byte budget,
+    /// optionally capturing raw drained bytes into `tail_buf` so post-completion metadata such as
+    /// a conversation ID can be inspected without extra network waits (`A-009`).
+    pub async fn drain_terminal_trailers_with_tail(
         &mut self,
         max_wait: Duration,
+        mut tail_buf: Option<&mut bytes::BytesMut>,
     ) -> Result<Option<HeaderMap>, GatewayFault> {
         const MAX_DRAIN_BYTES: usize = 256 * 1024;
         let drain_deadline = Instant::now() + max_wait;
         let mut drained = 0usize;
         loop {
-            let now = Instant::now();
-            if now >= drain_deadline {
+            let Some(step) = drain_deadline.checked_duration_since(Instant::now()) else {
                 return Ok(None);
-            }
-            let step = drain_deadline - now;
+            };
             match tokio::time::timeout(step, self.body.data()).await {
                 Ok(Some(Ok(chunk))) => {
                     drained = drained.saturating_add(chunk.len());
                     if drained > MAX_DRAIN_BYTES {
                         return Err(GatewayFault::new("NATIVE_TRAILER_DRAIN_LIMIT", 502));
+                    }
+                    if let Some(buf) = tail_buf.as_deref_mut() {
+                        buf.extend_from_slice(&chunk);
                     }
                     self.body
                         .flow_control()

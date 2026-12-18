@@ -199,6 +199,20 @@ impl GatewayFault {
         self.extra.as_deref().is_some_and(|e| e.upstream_response)
     }
 
+    #[must_use]
+    pub fn is_terminal_no_output(&self) -> bool {
+        self.extra.as_deref().is_some_and(|e| e.terminal_no_output)
+    }
+
+    #[must_use]
+    pub fn with_terminal_no_output(mut self, upstream_code: String, upstream_status: u16) -> Self {
+        let extra = self.extra_mut();
+        extra.terminal_no_output = true;
+        extra.upstream_code = Some(upstream_code);
+        extra.upstream_status = Some(upstream_status);
+        self
+    }
+
     /// Returns the curated human-readable error message shared across `OpenAI`, Anthropic, Vertex,
     /// and CLI error envelopes.
     #[must_use]
@@ -438,7 +452,7 @@ fn format_public_message(
     } else if code == "UNSUPPORTED_MODEL" {
         match public_msg {
             Some(m) => format!("{code}: {m}"),
-            None => "UNSUPPORTED_MODEL: supported models are gemini-neon, gemini-carbon, gemini-hydrogen, gemini-flash-lite (alias: gemini-argon -> gemini-neon)".to_string(),
+            None => "UNSUPPORTED_MODEL: supported models are gemini-neon, gemini-carbon, gemini-helium, gemini-flash-lite (aliases: gemini-argon -> gemini-neon, gemini-hydrogen -> gemini-helium)".to_string(),
         }
     } else if code == "NATIVE_TERMS_REQUIRED" {
         let base = "NATIVE_TERMS_REQUIRED: Gemini Terms of Service must be accepted for this account before serving requests. Click \"Accept terms\" on the account card in the Admin UI or accept in the official Gemini App (https://gemini.google.com/).";
@@ -575,7 +589,7 @@ mod tests {
             model.to_error_payload(),
             json!({
                 "error": {
-                    "message": "UNSUPPORTED_MODEL: supported models are gemini-neon, gemini-carbon, gemini-hydrogen, gemini-flash-lite (alias: gemini-argon -> gemini-neon)",
+                    "message": "UNSUPPORTED_MODEL: supported models are gemini-neon, gemini-carbon, gemini-helium, gemini-flash-lite (aliases: gemini-argon -> gemini-neon, gemini-hydrogen -> gemini-helium)",
                     "type": "invalid_request_error",
                     "param": "model",
                     "code": "UNSUPPORTED_MODEL"

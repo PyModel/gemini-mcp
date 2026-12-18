@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 
 use crate::gateway::account_meta::{
     fetch_account_quota, fetch_account_subscription, refresh_account_identity,
-    refresh_all_accounts_metadata,
 };
 use crate::gateway::accounts::{
     AccountManager, LoginSideEffects, record_login_side_effects, start_login_with_loopback_opts,
@@ -63,6 +62,29 @@ impl GatewayApp {
         let generic_replies = telem.generic_replies_json();
         drop(telem);
         let loopback_bind = matches!(self.bind_host.as_str(), "127.0.0.1" | "::1" | "localhost");
+        let sessions = self.sessions.list_sessions(settings.session_ttl_ms);
+        let quota_refresh = self.quota_jobs.overview_summary();
+        let queue_snap = self
+            .metrics
+            .admission
+            .snapshot(settings.queue_max_pending, settings.queue_wait_ms);
+        let mut metrics_obj = serde_json::Map::new();
+        metrics_obj.insert("active".into(), Value::from(active));
+        metrics_obj.insert("requests".into(), Value::from(total_reqs));
+        metrics_obj.insert("errors".into(), Value::from(total_errs));
+        metrics_obj.insert("successRate".into(), success_rate);
+        metrics_obj.insert("p50Ms".into(), Value::from(p50));
+        metrics_obj.insert("p95Ms".into(), Value::from(p95));
+        metrics_obj.insert("p50TtftMs".into(), Value::from(p50_ttft));
+        metrics_obj.insert("p95TtftMs".into(), Value::from(p95_ttft));
+        metrics_obj.insert("totalRequests".into(), Value::from(total_reqs));
+        metrics_obj.insert("totalErrors".into(), Value::from(total_errs));
+        metrics_obj.insert("genericReplies".into(), generic_replies);
+        if let Some(q_map) = queue_snap.as_object() {
+            for (k, v) in q_map {
+                metrics_obj.insert(k.clone(), v.clone());
+            }
+        }
         Ok(json!({
             "version": PACKAGE_VERSION,
             "mode": "native-direct",
@@ -72,23 +94,12 @@ impl GatewayApp {
             "uptimeSeconds": self.started_at.elapsed().as_secs(),
             "availability": avail.to_json(),
             "accounts": accounts,
-            "sessions": [],
+            "sessions": sessions,
+            "quotaRefresh": quota_refresh,
             "failovers": failovers,
             "requests": requests,
             "audit": audit,
-            "metrics": {
-                "active": active,
-                "requests": total_reqs,
-                "errors": total_errs,
-                "successRate": success_rate,
-                "p50Ms": p50,
-                "p95Ms": p95,
-                "p50TtftMs": p50_ttft,
-                "p95TtftMs": p95_ttft,
-                "totalRequests": total_reqs,
-                "totalErrors": total_errs,
-                "genericReplies": generic_replies,
-            },
+            "metrics": Value::Object(metrics_obj),
             "capabilities": {
                 "setupClients": loopback_bind,
                 "prefixCache": false,
@@ -254,31 +265,16 @@ impl GatewayApp {
         if method == Method::POST && path == "/admin/api/accounts/quota-refresh" {
             let parsed = read_json_object(headers, body, 4096, false).await?;
             only_keys(&parsed, &["trigger"])?;
-            let (job_id, result, should_spawn) = {
-                let store = self.store.lock()?;
-                let mut accts = self.accounts.lock()?;
-                accts.start_quota_refresh_job(&store)
-            };
-            if should_spawn {
-                let store_arc = Arc::clone(&self.store);
-                let accounts_arc = Arc::clone(&self.accounts);
-                let endpoints = self.endpoints.clone();
-                let env = self.env.clone();
-                tokio::spawn(async move {
-                    let (refreshed, failed, results) =
-                        refresh_all_accounts_metadata(&store_arc, &accounts_arc, &endpoints, &env)
-                            .await;
-                    match accounts_arc.lock() {
-                        Ok(mut accounts) => {
-                            accounts.finish_quota_refresh_job(&job_id, refreshed, failed, results);
-                        }
-                        Err(_) => eprintln!(
-                            "{}",
-                            json!({"event": "quota_refresh.failed", "code": "INTERNAL_ERROR"})
-                        ),
-                    }
-                });
-            }
+            let trigger =
+                crate::gateway::quota_jobs::parse_quota_refresh_trigger(parsed.get("trigger"))?;
+            let result = self.quota_jobs.start_or_reuse(
+                trigger,
+                Arc::clone(&self.store),
+                Arc::clone(&self.accounts),
+                Arc::clone(&self.telemetry),
+                self.endpoints.clone(),
+                self.env.clone(),
+            )?;
             return Ok(json_response(202, &result, &[]));
         }
 
@@ -286,8 +282,7 @@ impl GatewayApp {
             && method == Method::GET
             && !job_id.contains('/')
         {
-            let accts = self.accounts.lock()?;
-            let job = accts.get_quota_refresh_job(job_id)?;
+            let job = self.quota_jobs.get_job(job_id)?;
             return Ok(json_response(200, &json!({ "job": job }), &[]));
         }
 
@@ -405,6 +400,10 @@ impl GatewayApp {
                 let parsed = read_json_object(headers, body, 4096, false).await?;
                 only_keys(&parsed, &["model"])?;
                 self.require_account_exists(id)?;
+                if self.pool.in_flight_count(id) >= crate::gateway::pool::MAX_IN_FLIGHT_PER_ACCOUNT
+                {
+                    return Err(GatewayFault::new("ACCOUNT_BUSY", 409));
+                }
                 let raw_model = parsed.get("model").and_then(Value::as_str).unwrap_or("");
                 let spec = lookup_native_model(raw_model)
                     .ok_or_else(|| GatewayFault::bad_request("UNSUPPORTED_MODEL"))?;
@@ -547,9 +546,16 @@ impl GatewayApp {
                     return Ok(json_response(200, &json!({ "ok": true }), &[]));
                 }
                 if method == Method::DELETE {
-                    let mut store = self.store.lock()?;
-                    let mut accts = self.accounts.lock()?;
-                    accts.remove_account(&mut store, rest)?;
+                    {
+                        let mut store = self.store.lock()?;
+                        let mut accts = self.accounts.lock()?;
+                        accts.remove_account(&mut store, rest)?;
+                    }
+                    if let Ok(mut telem) = self.telemetry.lock() {
+                        telem.forget_account(rest);
+                    }
+                    self.pool.forget_account(rest);
+                    self.sessions.forget_account(rest);
                     return Ok(json_response(200, &json!({ "ok": true }), &[]));
                 }
             }
@@ -635,7 +641,7 @@ impl GatewayApp {
             };
             self.metrics
                 .admission
-                .update_max_concurrent(updated.max_concurrent);
+                .reconfigure(updated.max_concurrent, updated.queue_wait_ms);
             let val = serde_json::to_value(updated).unwrap_or_else(|_| json!({}));
             return Ok(json_response(200, &val, &[]));
         }

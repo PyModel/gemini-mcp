@@ -24,10 +24,10 @@ use crate::gateway::media_upload::{
 };
 use crate::gateway::pool::AccountPool;
 use crate::gateway::provider::{
-    UpstreamEndpoints, eligible_candidates_for_model_with_policy, extract_grpc_message,
-    extract_grpc_status_strict, map_grpc_status_with_message, open_h2_with_token_retry,
-    record_account_turn_failure, record_account_turn_success, remaining_budget,
-    send_h2_with_token_retry, should_failover_fault, upload_turn_media_for_candidate_detailed,
+    UpstreamEndpoints, extract_grpc_message, extract_grpc_status_strict,
+    map_grpc_status_with_message, open_h2_with_token_retry, record_account_turn_failure,
+    record_account_turn_success, remaining_budget, send_h2_with_token_retry, should_failover_fault,
+    upload_turn_media_for_candidate_detailed,
 };
 use crate::gateway::state::StateStore;
 use crate::gateway::telemetry::TelemetryStore;
@@ -63,7 +63,7 @@ const MIN_SUPPLEMENTAL_BUDGET: Duration = Duration::from_millis(500);
 const VIDEO_UPLOAD_CAP: Duration = Duration::from_secs(60);
 
 /// Native chat model every video request runs on; per-key model allowlists apply to it.
-pub(crate) const VIDEO_NATIVE_MODEL: &str = "gemini-hydrogen";
+pub(crate) const VIDEO_NATIVE_MODEL: &str = "gemini-helium";
 
 /// Executes native Veo video (`mp4`) or animated GIF (`gif`) generation with optional I2V/R2V
 /// reference images, `GetConversationTurn` async polling, confirmed-Free account exclusion,
@@ -81,13 +81,18 @@ pub async fn execute_video_generation(
 ) -> Result<GeneratedVideo, GatewayFault> {
     let (candidates, profile, configured_timeout_ms) = {
         let store = store_mu.lock()?;
-        // Paid Google AI Plus / Pro / Ultra accounts only: exclude confirmed Free accounts.
-        let list = eligible_candidates_for_model_with_policy(
+        // Paid Google AI Plus / Pro / Ultra accounts only: exclude confirmed Free accounts,
+        // and prefer lowest eligible paid tier first to conserve higher tiers.
+        let list = crate::gateway::provider_pool::eligible_candidates_with_opts(
             &store,
             pool,
             Some(VIDEO_NATIVE_MODEL),
             None,
-            true,
+            crate::gateway::pool::CandidateSelectionOpts {
+                exclude_confirmed_free: true,
+                prefer_tier_order: Some(crate::gateway::pool::TierOrder::LowestFirst),
+                ..Default::default()
+            },
         );
         let prof = AccountManager::profile_from_store(&store).ok();
         (list, prof, store.settings().timeout_ms)
@@ -549,6 +554,7 @@ pub async fn execute_video_generation(
                 diag.set_phase(MediaPhase::Generating);
                 diag.mark_committed();
                 let mut transient_errs = 0usize;
+                let mut refreshed_once_poll = false;
                 let mut skip_next_sleep = false;
                 loop {
                     if !skip_next_sleep {
@@ -597,15 +603,29 @@ pub async fn execute_video_generation(
                             r
                         }
                         Err(e)
-                            if matches!(
+                            if (matches!(
                                 e.code.as_str(),
                                 "NATIVE_UPSTREAM_UNAVAILABLE"
                                     | "NATIVE_TURN_TIMEOUT"
                                     | "NATIVE_STREAM_FAILED"
-                            ) && transient_errs < MAX_CONSECUTIVE_POLL_TRANSIENT
+                                    | "NATIVE_CONNECTION_FAILED"
+                                    | "NATIVE_STREAM_RESET"
+                                    | "NATIVE_STREAM_CLOSED_EARLY"
+                            ) || (e.code == "NATIVE_HTTP_REJECTED"
+                                && (500..=504).contains(&e.status)))
+                                && transient_errs < MAX_CONSECUTIVE_POLL_TRANSIENT
                                 && remaining_budget(deadline).is_ok() =>
                         {
                             transient_errs += 1;
+                            continue;
+                        }
+                        Err(e)
+                            if e.code == "NATIVE_PERMISSION_OR_AUTH"
+                                && !refreshed_once_poll
+                                && remaining_budget(deadline).is_ok() =>
+                        {
+                            refreshed_once_poll = true;
+                            skip_next_sleep = true;
                             continue;
                         }
                         Err(e) => {

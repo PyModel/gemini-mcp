@@ -15,7 +15,9 @@ use crate::gateway::error::GatewayFault;
 use crate::gateway::http::{fault_response_headers, json_response_owned};
 use crate::gateway::security::single_header_str;
 use crate::gateway::state::TokenTally;
-use crate::openai::contract::{NormalizedChatRequest, normalize_chat_request_with_policy};
+use crate::openai::contract::{
+    NormalizedChatRequest, normalize_translated_chat_request_with_policy,
+};
 use crate::openai::models::{ModelSpec, resolve_native_model_alias};
 use crate::openai::response::TurnResult;
 use crate::openai::stop_filter::parse_stop_sequences;
@@ -399,7 +401,7 @@ pub(crate) fn translate_vertex_request(
         }
     }
     let chat_body = Value::Object(chat_map);
-    let normalized = normalize_chat_request_with_policy(&chat_body, policy)?;
+    let normalized = normalize_translated_chat_request_with_policy(&chat_body, policy)?;
     let prompt_chars = crate::openai::tool_protocol::estimate_chat_prompt_utf16_chars(&chat_body);
     let input_tokens = openai_usage_rs::port::estimate_usage(&json!({
         "promptChars": prompt_chars,

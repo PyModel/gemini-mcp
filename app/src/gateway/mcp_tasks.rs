@@ -520,7 +520,7 @@ pub(crate) fn async_task_tool_definitions() -> Vec<Value> {
                     "system": { "type": "string", "description": "Optional system instructions." },
                     "model": {
                         "type": "string",
-                        "enum": ["gemini-neon", "gemini-carbon", "gemini-hydrogen", "gemini-flash-lite"],
+                        "enum": ["gemini-neon", "gemini-carbon", "gemini-helium", "gemini-flash-lite"],
                         "description": "Target Gemini model (default: gemini-neon)."
                     },
                     "thinking_level": {
@@ -529,7 +529,13 @@ pub(crate) fn async_task_tool_definitions() -> Vec<Value> {
                             { "type": "string", "enum": ["off", "none", "minimal", "low", "medium", "high", "xhigh"] }
                         ]
                     },
-                    "native_search": { "type": "boolean", "description": "Enable Google Search grounding (gemini-neon or gemini-hydrogen)." },
+                    "native_search": {
+                        "oneOf": [
+                            { "type": "boolean" },
+                            { "type": "string", "enum": ["auto"] }
+                        ],
+                        "description": "Enable Google Search grounding: true (required), \"auto\" (model decides), or false (gemini-neon or gemini-helium)."
+                    },
                     "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 25, "description": "Optional initial long-poll wait in seconds (0..=25, default 0)." }
                 }
             }

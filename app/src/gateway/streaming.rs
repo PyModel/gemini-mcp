@@ -66,7 +66,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
     } else {
         UsageInclusion::Omit
     };
-    if normalized.native_search || normalized.native_youtube {
+    if normalized.native_search.is_enabled() || normalized.native_youtube {
         let _model_flight = ModelInFlightGuard::enter(
             Arc::clone(&telemetry_mu),
             normalized.model.id,
@@ -118,6 +118,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
         &store_mu,
         pool,
         endpoints,
+        env,
         raw_body,
         &normalized,
         forced_account_id,
@@ -134,8 +135,11 @@ pub(crate) async fn start_streaming_chat_or_responses(
         .into_iter()
         .take(prep.max_accounts)
         .collect();
-    let temporary_chat = !normalized.native_youtube;
-    let allow_native_tools = normalized.native_search || normalized.native_youtube;
+    let temporary_chat = crate::openai::models::use_temporary_chat(
+        normalized.model.mode_category,
+        normalized.native_youtube,
+    );
+    let allow_native_tools = normalized.native_search.is_enabled() || normalized.native_youtube;
     let open_ctx = StreamOpenContext {
         store_mu: &store_mu,
         accounts_mu: &accounts_mu,
@@ -238,7 +242,10 @@ pub(crate) async fn start_streaming_chat_or_responses(
             created,
             model_id: echo_model,
             requested_effort: normalized.requested_reasoning_effort.clone(),
-            native_search: normalized.native_search.then(|| json!({ "enabled": true })),
+            native_search: normalized
+                .native_search
+                .is_enabled()
+                .then(|| json!({ "enabled": true })),
             native_youtube: normalized
                 .native_youtube
                 .then(|| json!({ "enabled": true })),

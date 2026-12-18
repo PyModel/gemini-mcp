@@ -56,9 +56,7 @@ impl GatewayApp {
         body: &mut Option<Body>,
         peer_ip: Option<IpAddr>,
     ) -> Response {
-        match self
-            .handle_vertex_inner(method, path, query, headers, body, peer_ip)
-            .await
+        match Box::pin(self.handle_vertex_inner(method, path, query, headers, body, peer_ip)).await
         {
             Ok(r) => r,
             Err(fault) => {
@@ -250,7 +248,7 @@ impl GatewayApp {
                 self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                 let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 if let Ok(mut telem) = self.telemetry.lock() {
-                    for (from_id, to_id, reason) in &e.failover_events {
+                    for (from_id, to_id, reason) in e.failover_events() {
                         telem.record_failover(from_id, to_id, reason, &e.request_id);
                     }
                     telem.record_request_with_metrics(
@@ -292,6 +290,7 @@ impl GatewayApp {
             &self.store,
             pool,
             &self.endpoints,
+            &self.env,
             &compiled.chat_body,
             &compiled.normalized,
             None,
@@ -337,6 +336,10 @@ impl GatewayApp {
             .into_iter()
             .take(prep.max_accounts)
             .collect();
+        let temporary_chat = crate::openai::models::use_temporary_chat(
+            compiled.normalized.model.mode_category,
+            false,
+        );
         let open_ctx = StreamOpenContext {
             store_mu: &self.store,
             accounts_mu: &self.accounts,
@@ -351,7 +354,7 @@ impl GatewayApp {
             model_id: compiled.normalized.model.id,
             mode_category: compiled.normalized.model.mode_category,
             thinking_level: compiled.normalized.thinking_level,
-            temporary_chat: true,
+            temporary_chat,
             allow_native_tools: false,
             deadline,
             grpc_timeout: Some(grpc_timeout),
@@ -460,7 +463,7 @@ impl GatewayApp {
                 selected_candidates,
                 opened,
                 allow_native_tools: false,
-                temporary_chat: true,
+                temporary_chat,
             },
             StreamProtocol::Vertex {
                 response_model: compiled.response_model,

@@ -334,10 +334,21 @@ pub fn extract_nonce_tool_calls(
         }
     }
 
-    // Suppress hallucinated `[Caller tool result]` tail after real tool calls.
-    if calls.is_empty() {
-        visible.push_str(rest);
-    } else if let Some((before_marker, _)) = rest.split_once(CALLER_RESULT_MARKER) {
+    // Suppress hallucinated `[Caller tool result]` tail (both after tool calls and in zero-call
+    // turns). A zero-call turn whose leading content is a hallucinated caller result is a protocol
+    // violation rather than valid assistant prose.
+    if let Some(match_offset) = crate::openai::caller_result::find_caller_result_match_offset(rest)
+    {
+        if let Some(before) = rest.get(..match_offset) {
+            visible.push_str(before);
+        }
+        if calls.is_empty() && visible.trim().is_empty() {
+            return Err(GatewayFault::new("MALFORMED_TOOL_CALL", 502)
+                .with_tool_protocol_reason("hallucinated_caller_result"));
+        }
+    } else if !calls.is_empty()
+        && let Some((before_marker, _)) = rest.split_once(CALLER_RESULT_MARKER)
+    {
         visible.push_str(before_marker);
     } else {
         visible.push_str(rest);
@@ -416,7 +427,8 @@ pub fn safe_tool_raw_prefix_end_with_open_tag(
         strip_trailing_open_fence(head).0.len()
     };
 
-    let end = already_emitted + hold_from;
+    let cr_cut = crate::openai::caller_result::caller_result_preview_cut(tail);
+    let end = already_emitted + hold_from.min(cr_cut);
     if text.is_char_boundary(end) {
         end
     } else {

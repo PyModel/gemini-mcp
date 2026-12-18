@@ -43,7 +43,7 @@ use gemini_gateway::wire::protobuf::{encode_varint, parse, read_varint, replace_
 use gemini_gateway::wire::robin::{
     TurnWireOptions, build_turn_wire_with_instance_id, decode_grpc_frames,
     decode_grpc_frames_bytes, decode_process_query_frame, decode_usage_info, decode_user_status,
-    encode_grpc_frame,
+    encode_grpc_frame, extract_conversation_id_from_grpc_bytes,
 };
 use gemini_gateway::wire::robin_media::{
     decode_conversation_turn_videos_detailed, decode_generated_images_detailed,
@@ -201,6 +201,7 @@ proptest! {
         let _ = read_varint(&bytes, start);
         let _ = replace_fields(&bytes, 1, &[b"x"]);
         let _ = decode_process_query_frame(&bytes);
+        let _ = extract_conversation_id_from_grpc_bytes(&bytes);
         let _ = decode_user_status(&bytes);
         let _ = decode_usage_info(&bytes);
     }
@@ -619,15 +620,38 @@ proptest! {
                 "read".into(),
                 json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
             );
-            let out = gemini_gateway::openai::tool_nonce::extract_nonce_tool_calls(
+            let res = gemini_gateway::openai::tool_nonce::extract_nonce_tool_calls(
                 &raw,
                 nonce,
                 &schemas,
                 &ToolChoice::Auto,
                 true,
-            )
-            .unwrap();
-            prop_assert!(out.tool_calls.is_empty());
+            );
+            if let Ok(out) = res {
+                prop_assert!(out.tool_calls.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn passive_quota_and_caller_result_parsers_never_panic(
+        raw_bytes in prop::collection::vec(any::<u8>(), 0..512),
+        raw_text in prop_oneof![
+            ".{0,256}",
+            "\\[Caller tool result.{0,120}",
+            "prefix\\n\\[Caller tool result\\]\\n\\{\"ok\":true\\}.{0,64}",
+        ],
+    ) {
+        if let Ok(fields) = gemini_gateway::wire::protobuf::parse(&raw_bytes) {
+            let _ = gemini_gateway::wire::passive_quota::decode_passive_quota_fields(&fields);
+        }
+        let _ = gemini_gateway::openai::caller_result::classify_caller_result_wire(&raw_text);
+        let cut = gemini_gateway::openai::caller_result::caller_result_preview_cut(&raw_text);
+        prop_assert!(cut <= raw_text.len());
+        prop_assert!(raw_text.is_char_boundary(cut));
+        if let Some(off) = gemini_gateway::openai::caller_result::find_caller_result_match_offset(&raw_text) {
+            prop_assert!(off <= raw_text.len());
+            prop_assert!(raw_text.is_char_boundary(off));
         }
     }
 }

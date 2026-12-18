@@ -17,39 +17,41 @@ use bytes::{Bytes, BytesMut};
 
 use crate::gateway::error::GatewayFault;
 use crate::gateway::generate_timeouts::ProgressDeadline;
+use crate::gateway::idle_selector::IdleProgressTracker;
 use crate::gateway::output_verify::holds_async_deep_think_prefix;
 use crate::gateway::provider::{
-    CANDIDATE_FINISH_IDLE_TIMEOUT, OpenedCandidateStream, OutputVerifyInput, StreamOpenContext,
-    StreamOpenFailure, TERMINAL_TRAILER_DRAIN_TIMEOUT, TurnWireBudget, extract_grpc_message,
-    extract_grpc_status_strict, finalize_turn_result, map_grpc_status_with_message,
-    open_streaming_candidate, record_account_turn_failure, remaining_budget, should_failover_fault,
-    verify_native_output,
+    OpenedCandidateStream, OutputVerifyInput, StreamOpenContext, StreamOpenFailure, TurnWireBudget,
+    extract_grpc_message, extract_grpc_status_strict, map_grpc_status_with_message,
+    open_streaming_candidate, should_failover_fault, verify_native_output,
 };
+use crate::gateway::request_timings::RequestTimings;
+use crate::gateway::snapshot_identity::SnapshotTracker;
 use crate::gateway::streaming_format::{
     AbortTelemetryGuard, ThoughtAccumulator, next_chunk_or_disconnect, safe_tool_raw_prefix_end,
 };
 use crate::gateway::streaming_protocol::DeltaEmit;
 pub(crate) use crate::gateway::streaming_protocol::{StreamEngineContext, StreamProtocol};
+use crate::gateway::streaming_recovery::{
+    SameAccountRetryResult, StructuredCheckOutcome, apply_streaming_snapshot,
+    check_pre_commit_structured_output, compute_streaming_idle,
+    drain_stream_trailers_observing_cid, finish_streaming_turn, has_completed_streaming_tool_calls,
+    maybe_cleanup_stream_conversation, plan_streaming_tool_retry, record_stream_account_failure,
+    resolve_stream_turn_result, should_early_stop_caller_result, sum_stream_retries,
+    try_pre_output_same_account_retry,
+};
 use crate::gateway::telemetry::ModelInFlightGuard;
 use crate::gateway::transport_recovery::{
-    StreamReopenCtx, active_candidate_wire, can_deliver_verified_partial,
-    combine_continuation_text, is_transient_transport_fault, pre_output_reopen_plan,
-    refreshed_attempt_deadline, reopen_stream_with_prompt, reopen_stream_with_retry_budget,
+    StreamReopenCtx, can_deliver_verified_partial, combine_continuation_text,
+    is_transient_transport_fault, refreshed_attempt_deadline, reopen_stream_with_prompt,
     resolve_continuation_view, salvage_or_verify_output, try_reopen_continuation,
 };
-use crate::gateway::turn_finalize::record_completed_turn_account;
-use crate::openai::contract::ToolChoice;
 use crate::openai::stop_filter::StopSequenceFilter;
 use crate::openai::text_filter::StreamingTextFilter;
 use crate::openai::tool_nonce::{
-    MAX_CODE_EXEC_MARKER_BYTES, ToolDriftCheck, ToolDriftReason,
-    build_midstream_tool_splice_prompt, build_tool_drift_retry_prompt,
-    contains_builtin_code_exec_from, detect_tool_drift_reason, extract_nonce_tool_calls,
-    safe_tool_raw_prefix_end_with_open_tag, strip_builtin_code_exec_tail, tool_nonce_tags,
+    MAX_CODE_EXEC_MARKER_BYTES, contains_builtin_code_exec_from,
+    safe_tool_raw_prefix_end_with_open_tag, tool_nonce_tags,
 };
-use crate::openai::tool_repair::{
-    build_tool_malformed_retry_prompt, has_unclosed_tool_envelope, is_recoverable_tool_fault,
-};
+use crate::openai::tool_repair::has_unclosed_tool_envelope;
 use crate::wire::protobuf::MAX_MESSAGE_BYTES;
 use crate::wire::robin::{decode_grpc_frames_bytes, decode_process_query_frame};
 use crate::wire::transport::H2ChunkPoll;
@@ -130,9 +132,14 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             stream: Some(true),
             ttfb_ms: None,
             key_id: credit.key_id().map(Box::from),
+            native_response_revisions: None,
+            timings: None,
             recorded: false,
         };
         let mut ttfb_ms: Option<u64> = None;
+        let mut timings = RequestTimings::start(started);
+        timings.begin_attempt();
+        timings.record_open_headers();
 
         let (mut deadline, mut progress) = (
             deadline,
@@ -149,20 +156,18 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
         let mut emitted_text = String::new();
         let mut any_thought_emitted = false;
         let mut thought_acc = ThoughtAccumulator::new();
-        let mut drift_retries = 0usize;
-        let mut backoff_round = 0usize;
-        let mut transport_retries = 0usize;
-        let mut continuation_retries = 0usize;
-        let mut splice_mode = false;
-        let mut suppress_retry_thoughts = false;
-        let mut continuation_prefix: Option<String> = None;
-        let mut continuation_overlap: Option<usize> = None;
-        let mut partial_fallback = false;
-        let mut final_text;
-        let mut completed;
-        let mut idle_completed;
+        let (mut drift_retries, mut backoff_round, mut transport_retries) =
+            (0usize, 0usize, 0usize);
+        let (mut continuation_retries, mut same_account_output_retries) = (0usize, 0usize);
+        let (mut splice_mode, mut suppress_retry_thoughts, mut partial_fallback) =
+            (false, false, false);
+        let (mut continuation_prefix, mut continuation_overlap): (Option<String>, Option<usize>) =
+            (None, None);
+        let mut partial_err: Option<GatewayFault> = None;
+        let (mut final_text, mut completed, mut idle_completed, mut failure_recorded);
         let mut stream_err: Option<GatewayFault>;
-        let mut failure_recorded;
+        let (mut passive_quota, mut last_revisions);
+        let mut pre_finalized_turn: Option<crate::openai::response::TurnResult> = None;
 
         loop {
             let mut buf = BytesMut::new();
@@ -181,6 +186,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             let mut code_exec_checked_len = 0usize;
             completed = false;
             let mut candidate_finished = false;
+            let mut candidate_finished_at: Option<std::time::Instant> = None;
             idle_completed = false;
             let mut exited_via_idle = false;
             let mut saw_code_exec = false;
@@ -189,7 +195,11 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             let mut attribution: Option<String> = None;
             let mut refused = false;
             let mut resolved_mode = None;
+            let mut conv_id = None;
             let mut wire_budget = TurnWireBudget::default();
+            passive_quota = crate::wire::passive_quota::PassiveQuotaCollector::default();
+            let mut snapshot = SnapshotTracker::default();
+            let mut idle_tracker = IdleProgressTracker::default();
             stream_err = None;
             failure_recorded = false;
             let mut hit_eof = false;
@@ -197,15 +207,15 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             loop {
                 let tool_open = hold_for_tools
                     && has_unclosed_tool_envelope(&final_text, tool_nonce.as_deref());
-                let idle = if tool_open {
-                    keepalive_interval
-                } else if candidate_finished && !final_text.is_empty() {
-                    CANDIDATE_FINISH_IDLE_TIMEOUT
-                } else if !final_text.is_empty() {
-                    post_text_idle
-                } else {
-                    keepalive_interval
-                };
+                let idle = compute_streaming_idle(
+                    tool_open,
+                    candidate_finished,
+                    candidate_finished_at,
+                    !final_text.is_empty(),
+                    &idle_tracker,
+                    post_text_idle,
+                    keepalive_interval,
+                );
                 let Some(chunk_res) = next_chunk_or_disconnect(
                     &mut h2_stream,
                     Some(idle),
@@ -250,8 +260,12 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                     if decoded.fallback.is_some() {
                                         fallback = decoded.fallback;
                                     }
+                                    passive_quota.observe(decoded.quota_observation);
                                     if decoded.refused {
                                         refused = true;
+                                    }
+                                    if let Some(cid) = decoded.conversation_id {
+                                        conv_id = Some(cid);
                                     }
                                     let frame_resolved = decoded
                                         .resolved_mode_category
@@ -267,8 +281,9 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                     if decoded.completed {
                                         completed = true;
                                     }
-                                    if decoded.candidate_finished {
+                                    if decoded.candidate_finished && !candidate_finished {
                                         candidate_finished = true;
+                                        candidate_finished_at = Some(std::time::Instant::now());
                                     }
                                     if (refused
                                         || !decoded.thoughts.is_empty()
@@ -288,6 +303,12 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                     }
                                     // G-04: emit incremental thought deltas without dropping non-prefix blocks
                                     // and never emit new thinking blocks during mid-stream tool splice.
+                                    if !decoded.thoughts.is_empty() {
+                                        let tb: usize =
+                                            decoded.thoughts.iter().map(String::len).sum();
+                                        idle_tracker
+                                            .on_thought_bytes(tb, std::time::Instant::now());
+                                    }
                                     if !decoded.thoughts.is_empty()
                                         && !splice_mode
                                         && !suppress_retry_thoughts
@@ -315,6 +336,24 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                             stream_err = Some(e);
                                             break;
                                         }
+                                        let committed =
+                                            !emitted_text.is_empty() || any_thought_emitted;
+                                        if let Err(e) = apply_streaming_snapshot(
+                                            &mut snapshot,
+                                            &mut idle_tracker,
+                                            &mut thought_acc,
+                                            &mut raw_emitted,
+                                            &mut text_filter,
+                                            can_stream_deltas,
+                                            decoded.response_id.as_deref(),
+                                            &t,
+                                            committed,
+                                            &emitted_text,
+                                        ) {
+                                            stream_err = Some(e);
+                                            break;
+                                        }
+                                        timings.record_first_verified_text();
                                         // G-02: abort built-in sandbox code_reference immediately when tools are active.
                                         if tool_nonce.is_some() {
                                             let scan_from = if t.len() >= code_exec_checked_len {
@@ -329,6 +368,16 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                                 break;
                                             }
                                             code_exec_checked_len = t.len();
+                                            if should_early_stop_caller_result(
+                                                &t,
+                                                tool_nonce.as_deref(),
+                                                &declared_schemas,
+                                                normalized.parallel_tool_calls,
+                                            ) {
+                                                completed = true;
+                                                final_text = t;
+                                                break;
+                                            }
                                         }
                                         final_text = t;
                                         // A-017: validate strict prefix continuity and incremental O(n) filtering.
@@ -483,15 +532,15 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             // A-002 + O5: drain bounded terminal trailers on EOF and explicit completion frames,
             // without burning another 1.5s when the loop already timed out idle.
             if stream_err.is_none() && !saw_code_exec && !stop_matched {
-                let trailer_res = if hit_eof {
-                    h2_stream.trailers().await
-                } else if completed && !exited_via_idle {
-                    h2_stream
-                        .drain_terminal_trailers(TERMINAL_TRAILER_DRAIN_TIMEOUT)
-                        .await
-                } else {
-                    Ok(None)
-                };
+                let trailer_res = drain_stream_trailers_observing_cid(
+                    &mut h2_stream,
+                    &mut buf,
+                    hit_eof,
+                    completed && !exited_via_idle,
+                    temporary_chat,
+                    &mut conv_id,
+                )
+                .await;
                 match trailer_res {
                     Ok(trailers) => {
                         match extract_grpc_status_strict(&h2_stream.headers, trailers.as_ref()) {
@@ -545,13 +594,22 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             );
 
             // A-009: an empty or canned generic answer is an upstream failure, not content.
-            if stream_err.is_none() && !saw_code_exec {
+            if stream_err.is_none()
+                && !saw_code_exec
+                && !has_completed_streaming_tool_calls(
+                    &final_text,
+                    tool_nonce.as_deref(),
+                    &declared_schemas,
+                    normalized.parallel_tool_calls,
+                )
+            {
                 stream_err = generic_replies.finished_text_fault_for_prompt(
                     &final_text,
                     Some(&current_user_text),
                     Some(telemetry_mu.as_ref()),
                 );
             }
+            last_revisions = snapshot.revision_count;
 
             let reopen_ctx = StreamReopenCtx {
                 sse: &sse,
@@ -564,117 +622,59 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                 grpc_timeout,
                 env: &env_bg,
             };
+            maybe_cleanup_stream_conversation(
+                temporary_chat,
+                conv_id.take(),
+                &accounts_mu,
+                &reopen_ctx,
+                &active_candidate,
+            );
 
             // G-02 / S1: streaming tool-drift and malformed tool-call recovery (silent retry or splice).
             if stream_err.is_none()
                 && let Some(ref nonce) = tool_nonce
             {
-                let (clean_prefix, has_exec) = strip_builtin_code_exec_tail(&final_text);
-                let mut retry_prompt: Option<(String, bool)> = None;
-                match extract_nonce_tool_calls(
-                    clean_prefix,
+                match plan_streaming_tool_retry(
+                    &final_text,
                     nonce,
                     &declared_schemas,
-                    &ToolChoice::Auto,
-                    normalized.parallel_tool_calls,
+                    &normalized,
+                    &base_user_text,
+                    &emitted_text,
+                    saw_code_exec,
+                    drift_retries,
+                    deadline,
                 ) {
-                    Ok(ext) => {
-                        let wrong_forced_tool = !ext.tool_calls.is_empty()
-                            && crate::openai::contract_compat::tool_choice_violated(
-                                &normalized.tool_choice,
-                                &ext.tool_calls,
-                                false,
-                            );
-                        if wrong_forced_tool {
-                            let choice_err = GatewayFault::new("TOOL_CHOICE_VIOLATION", 502)
-                                .with_tool_protocol_reason("tool_choice_violation");
-                            if drift_retries < 2 && remaining_budget(deadline).is_ok() {
-                                let p = build_tool_malformed_retry_prompt(
-                                    &base_user_text,
-                                    nonce,
-                                    &choice_err,
-                                    (!emitted_text.is_empty()).then_some(emitted_text.as_str()),
-                                );
-                                retry_prompt = Some((p, !emitted_text.is_empty()));
-                            } else {
-                                stream_err = Some(choice_err);
+                    Ok(Some((prompt, enter_splice))) => {
+                        if enter_splice {
+                            splice_mode = true;
+                        }
+                        let Some(open_res) = reopen_stream_with_prompt(
+                            &reopen_ctx,
+                            &active_candidate,
+                            prompt,
+                            &uploaded_media,
+                            normalized.model.mode_category,
+                            normalized.thinking_level,
+                            temporary_chat,
+                            allow_native_tools,
+                            deadline,
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        match open_res {
+                            Ok(new_stream) => {
+                                drift_retries += 1;
+                                h2_stream = new_stream;
+                                continue;
                             }
-                        } else if let Some(drift_reason) =
-                            detect_tool_drift_reason(&ToolDriftCheck {
-                                clean_text: clean_prefix,
-                                saw_code_exec: saw_code_exec || has_exec,
-                                has_valid_calls: !ext.tool_calls.is_empty(),
-                                has_tools: true,
-                                tool_choice: &normalized.tool_choice,
-                            })
-                        {
-                            let can_retry = drift_retries < 2
-                                && (emitted_text.is_empty()
-                                    || drift_reason == ToolDriftReason::BuiltinCodeExec);
-                            if can_retry && remaining_budget(deadline).is_ok() {
-                                let p = if emitted_text.is_empty() {
-                                    build_tool_drift_retry_prompt(
-                                        &base_user_text,
-                                        nonce,
-                                        drift_reason,
-                                    )
-                                } else {
-                                    build_midstream_tool_splice_prompt(
-                                        &base_user_text,
-                                        &emitted_text,
-                                        nonce,
-                                    )
-                                };
-                                retry_prompt = Some((p, !emitted_text.is_empty()));
-                            } else if drift_reason == ToolDriftReason::BuiltinCodeExec {
-                                stream_err = Some(GatewayFault::new("TOOL_PROTOCOL_DRIFT", 502));
-                            }
+                            Err(e) => stream_err = Some(e),
                         }
                     }
-                    Err(tool_err) => {
-                        if is_recoverable_tool_fault(&tool_err)
-                            && drift_retries < 2
-                            && remaining_budget(deadline).is_ok()
-                        {
-                            let p = build_tool_malformed_retry_prompt(
-                                &base_user_text,
-                                nonce,
-                                &tool_err,
-                                (!emitted_text.is_empty()).then_some(emitted_text.as_str()),
-                            );
-                            retry_prompt = Some((p, !emitted_text.is_empty()));
-                        } else {
-                            stream_err = Some(tool_err);
-                        }
-                    }
-                }
-                if let Some((prompt, enter_splice)) = retry_prompt {
-                    if enter_splice {
-                        splice_mode = true;
-                    }
-                    let Some(open_res) = reopen_stream_with_prompt(
-                        &reopen_ctx,
-                        &active_candidate,
-                        prompt,
-                        &uploaded_media,
-                        normalized.model.mode_category,
-                        normalized.thinking_level,
-                        temporary_chat,
-                        allow_native_tools,
-                        deadline,
-                    )
-                    .await
-                    else {
-                        return;
-                    };
-                    match open_res {
-                        Ok(new_stream) => {
-                            drift_retries += 1;
-                            h2_stream = new_stream;
-                            continue;
-                        }
-                        Err(e) => stream_err = Some(e),
-                    }
+                    Ok(None) => {}
+                    Err(e) => stream_err = Some(e),
                 }
             }
 
@@ -690,15 +690,18 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                 if is_transport {
                     crate::wire::h2_pool::evict_all_for_origin(&rpc_url);
                 }
-                let retryable = should_failover_fault(&pool_bg.policy, err);
-                let has_alt = retryable && candidate_idx + 1 < selected_candidates.len();
+                let has_alt = should_failover_fault(&pool_bg.policy, err)
+                    && candidate_idx + 1 < selected_candidates.len();
                 if has_alt {
-                    record_account_turn_failure(&store_mu, &accounts_mu, &account_id, err);
-                    pool_bg
-                        .stats()
-                        .record_provider_failure(&account_id, normalized.model.id, err);
-                    let prev_id = account_id.clone();
-                    let prev_code = err.code.clone();
+                    record_stream_account_failure(
+                        &store_mu,
+                        &accounts_mu,
+                        &pool_bg,
+                        &account_id,
+                        normalized.model.id,
+                        err,
+                    );
+                    let (prev_id, prev_code) = (account_id.clone(), err.code.clone());
                     retained.record(err.clone(), Some(prev_id.clone()), true);
                     acct_slot = None;
                     if is_transport {
@@ -787,69 +790,48 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                         }
                     }
                 }
-                if let Some((wait, is_tr)) = pre_output_reopen_plan(
+                match try_pre_output_same_account_retry(
                     err,
-                    transport_retries,
+                    &pool_bg,
+                    &store_mu,
+                    &accounts_mu,
+                    &account_id,
+                    normalized.model.id,
+                    has_alt,
+                    !emitted_text.is_empty() || any_thought_emitted,
+                    &reopen_ctx,
+                    &active_candidate,
+                    &wire_bytes,
+                    &base_user_text,
+                    &uploaded_media,
+                    normalized.model.mode_category,
+                    normalized.thinking_level,
+                    temporary_chat,
+                    allow_native_tools,
+                    &mut same_account_output_retries,
+                    &mut transport_retries,
+                    &mut backoff_round,
+                    downgrade_backoff_retries,
                     progress_budget,
                     progress_ceiling,
-                    backoff_round,
-                    downgrade_backoff_retries,
-                    deadline,
-                ) {
-                    if !is_tr {
-                        record_account_turn_failure(&store_mu, &accounts_mu, &account_id, err);
-                        pool_bg.stats().record_provider_failure(
-                            &account_id,
-                            normalized.model.id,
-                            err,
-                        );
+                    &mut deadline,
+                )
+                .await
+                {
+                    SameAccountRetryResult::Reopened(reopened, is_tr) => {
+                        if is_tr {
+                            suppress_retry_thoughts = any_thought_emitted;
+                        }
+                        h2_stream = reopened;
+                        continue;
                     }
-                    let reopen_wire = match active_candidate_wire(
-                        &wire_bytes,
-                        &base_user_text,
-                        &uploaded_media,
-                        normalized.model.mode_category,
-                        normalized.thinking_level,
-                        temporary_chat,
-                        allow_native_tools,
-                    ) {
-                        Ok(w) => w,
-                        Err(e) => {
-                            stream_err = Some(e);
-                            failure_recorded = false;
-                            break;
-                        }
-                    };
-                    let Some(reopen_res) = reopen_stream_with_retry_budget(
-                        &reopen_ctx,
-                        &active_candidate,
-                        wait,
-                        is_tr,
-                        reopen_wire,
-                        &mut transport_retries,
-                        &mut backoff_round,
-                        progress_budget,
-                        progress_ceiling,
-                        &mut deadline,
-                    )
-                    .await
-                    else {
-                        return;
-                    };
-                    match reopen_res {
-                        Ok(reopened) => {
-                            if is_tr {
-                                suppress_retry_thoughts = any_thought_emitted;
-                            }
-                            h2_stream = reopened;
-                            continue;
-                        }
-                        Err(e) => {
-                            stream_err = Some(e);
-                            failure_recorded = false;
-                            break;
-                        }
+                    SameAccountRetryResult::ClientClosed => return,
+                    SameAccountRetryResult::Failed(e) => {
+                        stream_err = Some(e);
+                        failure_recorded = false;
+                        break;
                     }
+                    SameAccountRetryResult::NotApplicable => {}
                 }
             }
             if let Some(ref err) = stream_err
@@ -898,6 +880,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                     &generic_replies,
                     &current_user_text,
                 ) {
+                    partial_err = Some(err.clone());
                     stream_err = None;
                     completed = false;
                     partial_fallback = true;
@@ -905,85 +888,112 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                     final_text = emitted_text.clone();
                 }
             }
+            if stream_err.is_none()
+                && normalized.response_format.is_some()
+                && emitted_text.is_empty()
+                && !any_thought_emitted
+            {
+                let eff = combine_continuation_text(
+                    continuation_prefix.as_deref(),
+                    continuation_overlap,
+                    &final_text,
+                );
+                match check_pre_commit_structured_output(
+                    &eff,
+                    (!thought_acc.is_empty()).then_some(thought_acc.as_str()),
+                    completed,
+                    &declared_schemas,
+                    tool_nonce.as_deref(),
+                    &normalized,
+                    prompt_chars,
+                    &base_user_text,
+                    same_account_output_retries,
+                    deadline,
+                ) {
+                    StructuredCheckOutcome::Done(turn) => pre_finalized_turn = Some(*turn),
+                    StructuredCheckOutcome::RetryPrompt(retry_prompt) => {
+                        let Some(open_res) = reopen_stream_with_prompt(
+                            &reopen_ctx,
+                            &active_candidate,
+                            retry_prompt,
+                            &uploaded_media,
+                            normalized.model.mode_category,
+                            normalized.thinking_level,
+                            temporary_chat,
+                            allow_native_tools,
+                            deadline,
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        if let Ok(reopened) = open_res {
+                            same_account_output_retries += 1;
+                            h2_stream = reopened;
+                            continue;
+                        }
+                    }
+                    StructuredCheckOutcome::Failed(e) => stream_err = Some(e),
+                }
+            }
             break;
         }
         drop(acct_slot);
+        passive_quota.persist(&store_mu, &accounts_mu, &account_id);
 
-        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let effective_final = combine_continuation_text(
             continuation_prefix.as_deref(),
             continuation_overlap,
             &final_text,
         );
-        let result = match stream_err {
-            Some(err) => Err(err),
-            None => finalize_turn_result(
-                &effective_final,
-                (!thought_acc.is_empty()).then_some(thought_acc.as_str()),
-                completed,
-                &declared_schemas,
-                tool_nonce.as_deref(),
-                &normalized,
-                prompt_chars,
-            )
-            .map(|mut turn| {
-                // In mid-stream splice mode, visible prose was already streamed before the retry;
-                // preserve `emitted_text` as the turn's message content without duplicating it.
-                if splice_mode && !emitted_text.is_empty() {
-                    turn.content.clone_from(&emitted_text);
-                }
-                if partial_fallback {
-                    turn.incomplete = true;
-                    turn.incomplete_details =
-                        Some(serde_json::json!({ "reason": "upstream_stream_closed_early" }));
-                }
-                turn
-            }),
-        };
-
-        // A-009 / A-029: only mark model verified when explicitly completed (not purely idle timeout).
-        match &result {
-            Ok(_) => record_completed_turn_account(
-                &store_mu,
-                &accounts_mu,
-                Some(&telemetry_mu),
-                &pool_bg,
-                &account_id,
-                &active_candidate.refresh_token,
-                normalized.model.id,
-                partial_fallback,
-                completed && !idle_completed && !effective_final.is_empty(),
-            ),
-            Err(err) if !failure_recorded => {
-                record_account_turn_failure(&store_mu, &accounts_mu, &account_id, err);
-                pool_bg
-                    .stats()
-                    .record_provider_failure(&account_id, normalized.model.id, err);
-            }
-            Err(_) => {}
-        }
-        let result = result.map_err(|err| {
-            let best = retained.resolve_into(err, Some(account_id.clone()), true, &mut account_id);
-            abort_telem.account_id.clone_from(&account_id);
-            best
-        });
-        let total_retries = u64::try_from(
-            attempts
-                .saturating_sub(1)
-                .saturating_add(drift_retries)
-                .saturating_add(backoff_round)
-                .saturating_add(transport_retries),
+        let result = resolve_stream_turn_result(
+            stream_err,
+            pre_finalized_turn,
+            &effective_final,
+            (!thought_acc.is_empty()).then_some(thought_acc.as_str()),
+            completed,
+            &declared_schemas,
+            tool_nonce.as_deref(),
+            &normalized,
+            prompt_chars,
+            splice_mode,
+            &emitted_text,
+            partial_fallback,
+            partial_err.as_ref(),
+            !matches!(protocol, StreamProtocol::OpenAiChat { .. }),
+        );
+        let total_retries = sum_stream_retries(&[
+            attempts.saturating_sub(1),
+            drift_retries,
+            backoff_round,
+            transport_retries,
+            same_account_output_retries,
+        ]);
+        timings.finish_attempt(Some(if result.is_ok() { "ok" } else { "error" }));
+        finish_streaming_turn(
+            &mut protocol,
+            &sse,
+            &store_mu,
+            &accounts_mu,
+            &telemetry_mu,
+            &pool_bg,
+            &credit,
+            &mut abort_telem,
+            retained,
+            account_id,
+            &active_candidate.refresh_token,
+            normalized.model.id,
+            result,
+            failure_recorded,
+            partial_fallback,
+            completed && !idle_completed && !effective_final.is_empty(),
+            &emitted_text,
+            can_stream_deltas,
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            total_retries,
+            last_revisions,
+            Some(timings.snapshot()),
         )
-        .unwrap_or(u64::MAX);
-        protocol
-            .finish_stream(
-                &sse,
-                result,
-                (&emitted_text, can_stream_deltas),
-                (&store_mu, &credit),
-                &mut abort_telem,
-                (elapsed_ms, total_retries),
-            )
-            .await;
+        .await;
     });
 }

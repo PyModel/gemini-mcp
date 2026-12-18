@@ -110,7 +110,7 @@ pub struct GatewaySettings {
     pub queue_wait_ms: u64,
     #[serde(default = "default_queue_max_pending")]
     pub queue_max_pending: u64,
-    #[serde(default)]
+    #[serde(default = "default_downgrade_backoff_retries")]
     pub downgrade_backoff_retries: u64,
     #[serde(default = "default_session_ttl_ms")]
     pub session_ttl_ms: u64,
@@ -146,6 +146,9 @@ fn default_true() -> bool {
 fn default_queue_max_pending() -> u64 {
     16
 }
+fn default_downgrade_backoff_retries() -> u64 {
+    1
+}
 fn default_session_ttl_ms() -> u64 {
     3_600_000
 }
@@ -170,7 +173,7 @@ impl Default for GatewaySettings {
             prefix_cache_enabled: false,
             queue_wait_ms: 0,
             queue_max_pending: default_queue_max_pending(),
-            downgrade_backoff_retries: 0,
+            downgrade_backoff_retries: default_downgrade_backoff_retries(),
             session_ttl_ms: default_session_ttl_ms(),
             max_sessions: default_max_sessions(),
             default_thinking_level: DefaultThinkingLevel::Auto,

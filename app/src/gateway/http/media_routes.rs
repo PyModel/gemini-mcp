@@ -132,7 +132,11 @@ impl GatewayApp {
         Ok(json_response(
             200,
             &Value::Object(out),
-            &[("X-Request-ID", req_id.as_str())],
+            &[
+                ("X-Request-ID", req_id.as_str()),
+                ("X-Gemini-Image-Quality", img.quality.as_str()),
+                ("X-Gemini-Image-Quality-Routing", img.routing_label),
+            ],
         ))
     }
 

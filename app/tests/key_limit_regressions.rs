@@ -601,7 +601,7 @@ async fn admin_create_validates_policy_fields_and_issues_numbered_batches() {
     let entry = h.key_entry(issued[1]["id"].as_str().unwrap()).await;
     assert_eq!(
         entry["allowedModels"],
-        json!(["gemini-neon", "gemini-hydrogen"]),
+        json!(["gemini-neon", "gemini-helium"]),
         "{entry}"
     );
     assert_eq!(entry["boundAccountIds"], json!(["acct_b"]));
