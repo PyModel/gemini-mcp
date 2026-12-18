@@ -4,8 +4,8 @@
 
 <p align="center">
   <!-- x-release-please-start-version -->
-  <img src="https://img.shields.io/badge/Version-v0.4.0?style=flat-square"
-       alt="Version v0.4.0">
+  <img src="https://img.shields.io/badge/Version-v0.5.0?style=flat-square"
+       alt="Version v0.5.0">
   <!-- x-release-please-end -->
   <a href="https://pymodel.github.io/gemini-mcp/"><img src="https://img.shields.io/badge/Docs-GitHub%20Pages-0068df?style=flat-square" alt="Documentation"></a>
   <img src="https://img.shields.io/badge/Rust-1.89%2B-f74c00?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.89+">
@@ -585,7 +585,7 @@ During outages the upstream can answer with a canned sentence, such as "I seem t
 | `gemini-gateway mcp` | Concurrent stdio MCP bridge to `POST /mcp` |
 | `gemini-gateway native-youtube [status\|on\|off\|default]` | Inspect or toggle Native YouTube analysis |
 | `gemini-gateway import-profile` | Configure Google OAuth client profile JSON from stdin (server stopped) |
-| `gemini-gateway --version` | Print package version (`0.4.0`) | <!-- x-release-please-version -->
+| `gemini-gateway --version` | Print package version (`0.5.0`) | <!-- x-release-please-version -->
 
 ---
 
