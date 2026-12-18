@@ -30,10 +30,11 @@ use crate::gateway::media_upload::ExtractedMediaItem;
 use crate::gateway::pool::AccountPool;
 use crate::gateway::provider::{
     CANDIDATE_FINISH_IDLE_TIMEOUT, CandidateAccount, OpenedCandidateStream, StreamOpenContext,
-    TERMINAL_TRAILER_DRAIN_TIMEOUT, check_resolved_mode, extract_grpc_message, extract_grpc_status,
-    finalize_turn_result, map_grpc_status_with_message, mark_account_model_verified,
-    open_h2_with_token_retry_bytes, open_streaming_candidate, record_account_turn_failure,
-    record_account_turn_success, remaining_budget, should_failover_fault,
+    StreamOpenFailure, TERMINAL_TRAILER_DRAIN_TIMEOUT, check_resolved_mode, extract_grpc_message,
+    extract_grpc_status_strict, finalize_turn_result, map_grpc_status_with_message,
+    mark_account_model_verified, open_h2_with_token_retry_stream, open_streaming_candidate,
+    record_account_turn_failure, record_account_turn_success, remaining_budget,
+    should_failover_fault,
 };
 use crate::gateway::state::StateStore;
 use crate::gateway::streaming_format::{
@@ -51,6 +52,9 @@ use crate::openai::tool_nonce::{
     build_midstream_tool_splice_prompt, build_tool_drift_retry_prompt,
     contains_builtin_code_exec_from, detect_tool_drift_reason, extract_nonce_tool_calls,
     safe_tool_raw_prefix_end_with_open_tag, strip_builtin_code_exec_tail, tool_nonce_tags,
+};
+use crate::openai::tool_repair::{
+    build_tool_malformed_retry_prompt, has_unclosed_tool_envelope, is_recoverable_tool_fault,
 };
 use crate::wire::oauth::OAuthProfile;
 use crate::wire::protobuf::MAX_MESSAGE_BYTES;
@@ -74,7 +78,9 @@ pub(crate) struct StreamEngineContext {
     pub env: EnvSnapshot,
     pub started: Instant,
     pub deadline: Instant,
-    pub progress_budget: Option<Duration>,
+    pub progress_budget: Duration,
+    pub progress_ceiling: Instant,
+    pub grpc_timeout: Duration,
     pub generic_replies: GenericReplies,
     pub credit: UsageCredit,
     pub post_text_idle: Duration,
@@ -114,6 +120,8 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             started,
             deadline,
             progress_budget,
+            progress_ceiling,
+            grpc_timeout,
             generic_replies,
             credit,
             post_text_idle,
@@ -162,10 +170,14 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             model: normalized.model.id.into(),
             account_id: account_id.clone(),
             started,
+            sse_timed_out: sse.timed_out_flag(),
             recorded: false,
         };
 
-        let (mut deadline, mut progress) = (deadline, ProgressDeadline::new(progress_budget));
+        let (mut deadline, mut progress) = (
+            deadline,
+            ProgressDeadline::with_ceiling(Some(progress_budget), Some(progress_ceiling)),
+        );
         let keepalive_frame = protocol.keepalive_frame();
         if !protocol.emit_prelude(&sse).await {
             return;
@@ -184,7 +196,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
         let mut completed;
         let mut idle_completed;
         let mut stream_err: Option<GatewayFault>;
-        let mut failure_recorded = false;
+        let mut failure_recorded;
 
         loop {
             let mut buf = BytesMut::new();
@@ -206,10 +218,15 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             let mut downgrade_reason = None;
             let mut resolved_mode = None;
             stream_err = None;
+            failure_recorded = false;
             let mut hit_eof = false;
 
             loop {
-                let idle = if candidate_finished && !final_text.is_empty() {
+                let tool_open = hold_for_tools
+                    && has_unclosed_tool_envelope(&final_text, tool_nonce.as_deref());
+                let idle = if tool_open {
+                    keepalive_interval
+                } else if candidate_finished && !final_text.is_empty() {
                     CANDIDATE_FINISH_IDLE_TIMEOUT
                 } else if !final_text.is_empty() {
                     post_text_idle
@@ -255,6 +272,16 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                     if decoded.candidate_finished {
                                         candidate_finished = true;
                                     }
+                                    if (!decoded.thoughts.is_empty() || decoded.text.is_some())
+                                        && let Err(e) = check_resolved_mode(
+                                            normalized.model.mode_category,
+                                            resolved_mode,
+                                            downgrade_reason,
+                                        )
+                                    {
+                                        stream_err = Some(e);
+                                        break;
+                                    }
                                     // G-04: emit incremental thought deltas without dropping non-prefix blocks
                                     // and never emit new thinking blocks during mid-stream tool splice.
                                     if !decoded.thoughts.is_empty()
@@ -268,15 +295,6 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                         any_thought_emitted = true;
                                     }
                                     if let Some(t) = decoded.text {
-                                        // A-022: enforce resolved mode / downgrade BEFORE emitting text deltas.
-                                        if let Err(e) = check_resolved_mode(
-                                            normalized.model.mode_category,
-                                            resolved_mode,
-                                            downgrade_reason,
-                                        ) {
-                                            stream_err = Some(e);
-                                            break;
-                                        }
                                         // G-02: abort built-in sandbox code_reference immediately when tools are active.
                                         if tool_nonce.is_some() {
                                             let scan_from = if t.len() >= code_exec_checked_len {
@@ -393,7 +411,9 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                         break;
                     }
                     Ok(H2ChunkPoll::IdleTimeout) => {
-                        if !final_text.is_empty() {
+                        let tool_open = hold_for_tools
+                            && has_unclosed_tool_envelope(&final_text, tool_nonce.as_deref());
+                        if !final_text.is_empty() && !tool_open {
                             completed = true;
                             exited_via_idle = true;
                             if !candidate_finished {
@@ -432,25 +452,29 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                 };
                 match trailer_res {
                     Ok(trailers) => {
-                        if let Some(code) =
-                            extract_grpc_status(&h2_stream.headers, trailers.as_ref())
-                            && code != 0
-                        {
-                            let msg = extract_grpc_message(&h2_stream.headers, trailers.as_ref());
-                            let fault = map_grpc_status_with_message(code, msg.as_deref());
-                            if final_text.is_empty()
-                                && !used_cached_keys.is_empty()
-                                && crate::gateway::media_upload::is_stale_blob_rejection(
-                                    &fault.code,
-                                )
-                                && let Ok(accts) = accounts_mu.lock()
-                            {
-                                accts.blob_cache().evict_keys(&used_cached_keys);
-                                used_cached_keys.clear();
+                        match extract_grpc_status_strict(&h2_stream.headers, trailers.as_ref()) {
+                            Ok(Some(code)) if code != 0 => {
+                                let msg =
+                                    extract_grpc_message(&h2_stream.headers, trailers.as_ref());
+                                let fault = map_grpc_status_with_message(code, msg.as_deref());
+                                if final_text.is_empty()
+                                    && !used_cached_keys.is_empty()
+                                    && crate::gateway::media_upload::is_stale_blob_rejection(
+                                        &fault.code,
+                                    )
+                                    && let Ok(accts) = accounts_mu.lock()
+                                {
+                                    accts.blob_cache().evict_keys(&used_cached_keys);
+                                    used_cached_keys.clear();
+                                }
+                                stream_err = Some(fault);
                             }
-                            stream_err = Some(fault);
-                        } else if hit_eof && candidate_finished && !final_text.is_empty() {
-                            completed = true;
+                            Ok(_) => {
+                                if hit_eof && candidate_finished && !final_text.is_empty() {
+                                    completed = true;
+                                }
+                            }
+                            Err(e) => stream_err = Some(e),
                         }
                     }
                     Err(e) => stream_err = Some(e),
@@ -473,72 +497,138 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                     generic_replies.finished_text_fault(&final_text, Some(telemetry_mu.as_ref()));
             }
 
-            // G-02: streaming tool-drift recovery (early silent retry OR mid-stream tool splice).
+            // G-02 / S1: streaming tool-drift and malformed tool-call recovery (silent retry or splice).
             if stream_err.is_none()
                 && let Some(ref nonce) = tool_nonce
             {
                 let (clean_prefix, has_exec) = strip_builtin_code_exec_tail(&final_text);
-                let preview_calls = extract_nonce_tool_calls(
+                let mut retry_prompt: Option<(String, bool)> = None;
+                match extract_nonce_tool_calls(
                     clean_prefix,
                     nonce,
                     &declared_schemas,
                     &ToolChoice::Auto,
                     normalized.parallel_tool_calls,
-                )
-                .is_ok_and(|o| !o.tool_calls.is_empty());
-                if let Some(drift_reason) = detect_tool_drift_reason(&ToolDriftCheck {
-                    clean_text: clean_prefix,
-                    saw_code_exec: saw_code_exec || has_exec,
-                    has_valid_calls: preview_calls,
-                    has_tools: true,
-                    tool_choice: &normalized.tool_choice,
-                }) {
-                    let can_retry = drift_retries < 2
-                        && (emitted_text.is_empty()
-                            || drift_reason == ToolDriftReason::BuiltinCodeExec);
-                    if can_retry && remaining_budget(deadline).is_ok() {
-                        if !sse
-                            .maybe_keepalive(keepalive_interval, keepalive_frame)
-                            .await
+                ) {
+                    Ok(ext) => {
+                        let wrong_forced_tool = matches!(
+                            &normalized.tool_choice,
+                            ToolChoice::Function(want)
+                                if !ext.tool_calls.is_empty()
+                                    && ext.tool_calls.iter().any(|c| {
+                                        c.pointer("/function/name").and_then(Value::as_str)
+                                            != Some(want.as_str())
+                                    })
+                        );
+                        if wrong_forced_tool {
+                            let choice_err = GatewayFault::new("TOOL_CHOICE_VIOLATION", 502)
+                                .with_tool_protocol_reason("tool_choice_violation");
+                            if drift_retries < 2 && remaining_budget(deadline).is_ok() {
+                                let p = build_tool_malformed_retry_prompt(
+                                    &base_user_text,
+                                    nonce,
+                                    &choice_err,
+                                    (!emitted_text.is_empty()).then_some(emitted_text.as_str()),
+                                );
+                                retry_prompt = Some((p, !emitted_text.is_empty()));
+                            } else {
+                                stream_err = Some(choice_err);
+                            }
+                        } else if let Some(drift_reason) =
+                            detect_tool_drift_reason(&ToolDriftCheck {
+                                clean_text: clean_prefix,
+                                saw_code_exec: saw_code_exec || has_exec,
+                                has_valid_calls: !ext.tool_calls.is_empty(),
+                                has_tools: true,
+                                tool_choice: &normalized.tool_choice,
+                            })
                         {
-                            return;
+                            let can_retry = drift_retries < 2
+                                && (emitted_text.is_empty()
+                                    || drift_reason == ToolDriftReason::BuiltinCodeExec);
+                            if can_retry && remaining_budget(deadline).is_ok() {
+                                let p = if emitted_text.is_empty() {
+                                    build_tool_drift_retry_prompt(
+                                        &base_user_text,
+                                        nonce,
+                                        drift_reason,
+                                    )
+                                } else {
+                                    build_midstream_tool_splice_prompt(
+                                        &base_user_text,
+                                        &emitted_text,
+                                        nonce,
+                                    )
+                                };
+                                retry_prompt = Some((p, !emitted_text.is_empty()));
+                            } else if drift_reason == ToolDriftReason::BuiltinCodeExec {
+                                stream_err = Some(GatewayFault::new("TOOL_PROTOCOL_DRIFT", 502));
+                            }
                         }
-                        let Ok(budget) = remaining_budget(deadline) else {
-                            stream_err = Some(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504));
-                            break;
-                        };
-                        let retry_prompt = if emitted_text.is_empty() {
-                            build_tool_drift_retry_prompt(&base_user_text, nonce, drift_reason)
-                        } else {
-                            splice_mode = true;
-                            build_midstream_tool_splice_prompt(
+                    }
+                    Err(tool_err) => {
+                        if is_recoverable_tool_fault(&tool_err)
+                            && drift_retries < 2
+                            && remaining_budget(deadline).is_ok()
+                        {
+                            let p = build_tool_malformed_retry_prompt(
                                 &base_user_text,
-                                &emitted_text,
                                 nonce,
-                            )
-                        };
-                        if let Ok(rebuilt) = build_turn_wire(&TurnWireOptions {
-                            user_text: retry_prompt,
-                            system_text: None,
-                            images: uploaded_media.clone(),
-                            mode_category: normalized.model.mode_category,
-                            thinking_level: normalized.thinking_level,
-                            temporary_chat,
-                            allow_native_tools,
-                            image_generation: false,
-                        }) {
-                            match open_h2_with_token_retry_bytes(
-                                &accounts_mu,
-                                profile.as_ref(),
-                                &active_candidate,
-                                &token_endpoint,
-                                &rpc_url,
-                                Bytes::from(rebuilt),
-                                budget,
-                                &env_bg,
-                            )
-                            .await
-                            {
+                                &tool_err,
+                                (!emitted_text.is_empty()).then_some(emitted_text.as_str()),
+                            );
+                            retry_prompt = Some((p, !emitted_text.is_empty()));
+                        } else {
+                            stream_err = Some(tool_err);
+                        }
+                    }
+                }
+                if let Some((prompt, enter_splice)) = retry_prompt {
+                    if !sse
+                        .maybe_keepalive(keepalive_interval, keepalive_frame)
+                        .await
+                    {
+                        return;
+                    }
+                    let Ok(budget) = remaining_budget(deadline) else {
+                        stream_err = Some(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504));
+                        break;
+                    };
+                    if enter_splice {
+                        splice_mode = true;
+                    }
+                    match build_turn_wire(&TurnWireOptions {
+                        user_text: prompt,
+                        system_text: None,
+                        images: uploaded_media.clone(),
+                        mode_category: normalized.model.mode_category,
+                        thinking_level: normalized.thinking_level,
+                        temporary_chat,
+                        allow_native_tools,
+                        image_generation: false,
+                    }) {
+                        Ok(rebuilt) => {
+                            let Some(open_res) = sse
+                                .drive_with_keepalive(
+                                    open_h2_with_token_retry_stream(
+                                        &accounts_mu,
+                                        profile.as_ref(),
+                                        &active_candidate,
+                                        &token_endpoint,
+                                        &rpc_url,
+                                        Bytes::from(rebuilt),
+                                        budget,
+                                        grpc_timeout,
+                                        &env_bg,
+                                    ),
+                                    keepalive_interval,
+                                    keepalive_frame,
+                                )
+                                .await
+                            else {
+                                return;
+                            };
+                            match open_res {
                                 Ok(new_stream) => {
                                     drift_retries += 1;
                                     h2_stream = new_stream;
@@ -549,8 +639,9 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                 }
                             }
                         }
-                    } else if drift_reason == ToolDriftReason::BuiltinCodeExec {
-                        stream_err = Some(GatewayFault::new("TOOL_PROTOCOL_DRIFT", 502));
+                        Err(_) => {
+                            stream_err = Some(GatewayFault::new("PROMPT_TOO_LARGE", 413));
+                        }
                     }
                 }
             }
@@ -583,18 +674,28 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                         media_items: &media_items,
                         mode_category: normalized.model.mode_category,
                         thinking_level: normalized.thinking_level,
+                        temporary_chat,
                         allow_native_tools,
                         deadline,
+                        grpc_timeout: Some(grpc_timeout),
                         env: &env_bg,
                     };
-                    match open_streaming_candidate(
-                        &retry_ctx,
-                        &selected_candidates,
-                        candidate_idx + 1,
-                        Some((prev_id, prev_code)),
-                    )
-                    .await
-                    {
+                    let Some(fo_res) = sse
+                        .drive_with_keepalive(
+                            open_streaming_candidate(
+                                &retry_ctx,
+                                &selected_candidates,
+                                candidate_idx + 1,
+                                Some((prev_id, prev_code)),
+                            ),
+                            keepalive_interval,
+                            keepalive_frame,
+                        )
+                        .await
+                    else {
+                        return;
+                    };
+                    match fo_res {
                         Ok(next) => {
                             if let Ok(mut telem) = telemetry_mu.lock() {
                                 for (from_id, to_id, reason) in &next.failover_events {
@@ -614,11 +715,20 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                             backoff_round = 0;
                             continue;
                         }
-                        Err((final_err, _, fo_events)) => {
+                        Err(StreamOpenFailure {
+                            fault: final_err,
+                            account_id: failed_acct,
+                            failover_events: fo_events,
+                            ..
+                        }) => {
                             if let Ok(mut telem) = telemetry_mu.lock() {
                                 for (from_id, to_id, reason) in &fo_events {
                                     telem.record_failover(from_id, to_id, reason, &request_id);
                                 }
+                            }
+                            if let Some(id) = failed_acct {
+                                account_id = id;
+                                abort_telem.account_id.clone_from(&account_id);
                             }
                             stream_err = Some(final_err);
                             failure_recorded = true;
@@ -632,6 +742,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                         downgrade_backoff_delay(backoff_round, downgrade_backoff_retries, deadline)
                 {
                     record_account_turn_failure(&store_mu, &accounts_mu, &account_id, err);
+                    failure_recorded = true;
                     if !sse
                         .sleep_or_disconnect(wait, keepalive_interval, keepalive_frame)
                         .await
@@ -644,22 +755,44 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                     {
                         return;
                     }
-                    if let Ok(budget) = remaining_budget(deadline)
-                        && let Ok(reopened) = open_h2_with_token_retry_bytes(
-                            &accounts_mu,
-                            profile.as_ref(),
-                            &active_candidate,
-                            &token_endpoint,
-                            &rpc_url,
-                            wire_bytes.clone(),
-                            budget,
-                            &env_bg,
+                    let budget = match remaining_budget(deadline) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            stream_err = Some(e);
+                            break;
+                        }
+                    };
+                    let Some(reopen_res) = sse
+                        .drive_with_keepalive(
+                            open_h2_with_token_retry_stream(
+                                &accounts_mu,
+                                profile.as_ref(),
+                                &active_candidate,
+                                &token_endpoint,
+                                &rpc_url,
+                                wire_bytes.clone(),
+                                budget,
+                                grpc_timeout,
+                                &env_bg,
+                            ),
+                            keepalive_interval,
+                            keepalive_frame,
                         )
                         .await
-                    {
-                        backoff_round += 1;
-                        h2_stream = reopened;
-                        continue;
+                    else {
+                        return;
+                    };
+                    match reopen_res {
+                        Ok(reopened) => {
+                            backoff_round += 1;
+                            h2_stream = reopened;
+                            continue;
+                        }
+                        Err(e) => {
+                            stream_err = Some(e);
+                            failure_recorded = false;
+                            break;
+                        }
                     }
                 }
             }

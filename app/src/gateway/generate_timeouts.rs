@@ -85,26 +85,37 @@ impl GenerateTimeouts {
     }
 }
 
+/// Computes the upstream `grpc-timeout` / absolute ceiling for a streamed turn so active
+/// streams are not terminated prematurely by the initial per-progress budget.
+#[must_use]
+pub(crate) fn stream_grpc_timeout_ceiling(progress_budget: Duration) -> Duration {
+    progress_budget
+        .saturating_mul(10)
+        .clamp(Duration::from_secs(1_800), Duration::from_secs(3_600))
+}
+
 /// Moves a streamed turn's deadline forward whenever new answer or reasoning text arrives.
 /// Frames that change neither, such as upstream heartbeats, leave it where it is.
 #[derive(Debug)]
 pub(crate) struct ProgressDeadline {
     budget: Option<Duration>,
+    ceiling: Option<Instant>,
     seen: (usize, usize),
 }
 
 impl ProgressDeadline {
-    /// `budget` is the family override; `None` keeps the fixed total deadline.
-    pub(crate) fn new(budget: Option<Duration>) -> Self {
+    /// `budget` is the per-progress window; `ceiling` caps total wall-clock duration.
+    pub(crate) fn with_ceiling(budget: Option<Duration>, ceiling: Option<Instant>) -> Self {
         Self {
             budget,
+            ceiling,
             seen: (0, 0),
         }
     }
 
     /// Records the current answer and reasoning lengths after a data chunk. When either grew,
-    /// sets `deadline` and the stream's deadline to one budget from now. Lengths that shrink,
-    /// as when a retry starts a new attempt, only reset the baseline.
+    /// sets `deadline` and the stream's deadline to one budget from now (bounded by `ceiling`).
+    /// Lengths that shrink, as when a retry starts a new attempt, only reset the baseline.
     pub(crate) fn observe(
         &mut self,
         text_len: usize,
@@ -118,7 +129,11 @@ impl ProgressDeadline {
         let grew = text_len > self.seen.0 || thought_len > self.seen.1;
         self.seen = (text_len, thought_len);
         if grew {
-            *deadline = Instant::now() + budget;
+            let next = Instant::now() + budget;
+            *deadline = match self.ceiling {
+                Some(cap) => next.min(cap),
+                None => next,
+            };
             stream.set_deadline(*deadline);
         }
     }

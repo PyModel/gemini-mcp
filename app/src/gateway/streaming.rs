@@ -16,6 +16,7 @@ use crate::gateway::accounts::AccountManager;
 use crate::gateway::api_auth::UsageCredit;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
+use crate::gateway::generate_timeouts::stream_grpc_timeout_ceiling;
 use crate::gateway::pool::AccountPool;
 use crate::gateway::provider::{
     StreamOpenContext, TurnExecutionError, UpstreamEndpoints, execute_chat_turn,
@@ -125,7 +126,10 @@ pub(crate) async fn start_streaming_chat_or_responses(
         &normalized,
         forced_account_id,
     )?;
-    let deadline = Instant::now() + prep.timeout;
+    let eff_progress = prep.progress_budget.unwrap_or(prep.timeout);
+    let grpc_timeout = stream_grpc_timeout_ceiling(eff_progress);
+    let progress_ceiling = started + grpc_timeout;
+    let deadline = Instant::now() + eff_progress;
     let post_text_idle = resolve_post_text_idle_timeout(env);
     let sse_send_timeout = resolve_sse_send_timeout(env);
 
@@ -134,6 +138,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
         .into_iter()
         .take(prep.max_accounts)
         .collect();
+    let temporary_chat = !normalized.native_youtube;
     let allow_native_tools = normalized.native_search || normalized.native_youtube;
     let open_ctx = StreamOpenContext {
         store_mu: &store_mu,
@@ -148,15 +153,20 @@ pub(crate) async fn start_streaming_chat_or_responses(
         media_items: &prep.media_items,
         mode_category: normalized.model.mode_category,
         thinking_level: normalized.thinking_level,
+        temporary_chat,
         allow_native_tools,
         deadline,
+        grpc_timeout: Some(grpc_timeout),
         env,
     };
     let opened = match open_streaming_candidate(&open_ctx, &selected_candidates, 0, None).await {
         Ok(opened) => opened,
-        Err((last_err, attempts, failover_events)) => {
-            return Err(TurnExecutionError::new(last_err, prep.request_id, attempts)
-                .with_failover_events(failover_events));
+        Err(fail) => {
+            return Err(
+                TurnExecutionError::new(fail.fault, prep.request_id, fail.attempts)
+                    .with_account_id(fail.account_id)
+                    .with_failover_events(fail.failover_events),
+            );
         }
     };
 
@@ -206,7 +216,6 @@ pub(crate) async fn start_streaming_chat_or_responses(
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let temporary_chat = !normalized.native_youtube;
     let echo_model = normalized.echo_model().to_string();
     let protocol = if route == "responses" {
         StreamProtocol::OpenAiResponses {
@@ -215,6 +224,10 @@ pub(crate) async fn start_streaming_chat_or_responses(
             created,
             model_id: echo_model,
             parallel_tool_calls: normalized.parallel_tool_calls,
+            include_reasoning: normalized.reasoning_output == ReasoningOutput::Return,
+            reasoning_item_id: format!("rs_{}", random_hex(12)),
+            reasoning_buf: String::new(),
+            reasoning_closed: false,
             resp_seq: 0,
             resp_msg_opened: false,
         }
@@ -247,7 +260,9 @@ pub(crate) async fn start_streaming_chat_or_responses(
             env: env.clone(),
             started,
             deadline,
-            progress_budget: prep.progress_budget,
+            progress_budget: eff_progress,
+            progress_ceiling,
+            grpc_timeout,
             generic_replies: prep.generic_replies,
             credit,
             post_text_idle,

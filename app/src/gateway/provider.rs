@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use serde_json::{Value, json};
@@ -28,32 +28,34 @@ use crate::gateway::native_tool_diag::{
 };
 use crate::gateway::pool::AccountPool;
 pub(crate) use crate::gateway::provider_pool::{
-    CandidateAccount, OpenedCandidateStream, StreamOpenContext, check_resolved_mode,
-    eligible_candidates_for_model, eligible_candidates_for_model_with_policy, extract_grpc_message,
-    extract_grpc_status, extract_grpc_status_strict, map_grpc_status_with_message,
-    mark_account_model_verified, open_h2_with_token_retry, open_h2_with_token_retry_bytes,
-    open_streaming_candidate, record_account_turn_failure, record_account_turn_success,
-    remaining_budget, resolve_access_token, resolve_post_text_idle_timeout,
-    send_h2_with_token_retry, should_failover_fault, upload_turn_media_for_candidate_detailed,
+    CandidateAccount, OpenedCandidateStream, StreamOpenContext, StreamOpenFailure,
+    check_resolved_mode, eligible_candidates_for_model, eligible_candidates_for_model_with_policy,
+    extract_grpc_message, extract_grpc_status, extract_grpc_status_strict,
+    map_grpc_status_with_message, mark_account_model_verified, open_h2_with_token_retry,
+    open_h2_with_token_retry_bytes, open_h2_with_token_retry_stream, open_streaming_candidate,
+    record_account_turn_failure, record_account_turn_success, remaining_budget,
+    resolve_access_token, resolve_post_text_idle_timeout, send_h2_with_token_retry,
+    should_failover_fault, upload_turn_media_for_candidate_detailed,
 };
 use crate::gateway::state::{StateStore, random_hex};
 use crate::gateway::streaming_format::ThoughtAccumulator;
 use crate::gateway::telemetry::TelemetryStore;
+pub(crate) use crate::gateway::turn_finalize::finalize_turn_result;
 use crate::openai::contract::{
     NormalizedChatRequest, ToolChoice, build_structured_output_instruction,
-    validate_structured_output_text,
 };
 use crate::openai::response::TurnResult;
-use crate::openai::stop_filter::StopSequenceFilter;
-use crate::openai::text_filter::strip_grounding_span_markers;
-use crate::openai::thinking::ReasoningOutput;
 use crate::openai::tool_nonce::{
     ToolDriftCheck, ToolDriftReason, build_tool_drift_retry_prompt,
     build_tool_instruction_with_nonce, detect_tool_drift_reason, extract_nonce_tool_calls,
     new_tool_nonce, strip_builtin_code_exec_tail,
 };
 use crate::openai::tool_protocol::{
-    build_turn_messages, collect_declared_tool_schemas, extract_tool_calls, flatten_messages,
+    build_turn_messages, collect_declared_tool_schemas, flatten_messages,
+};
+use crate::openai::tool_repair::{
+    build_tool_malformed_retry_prompt, build_tool_tail_anchor, has_unclosed_tool_envelope,
+    is_recoverable_tool_fault,
 };
 use crate::wire::oauth::OAuthProfile;
 use crate::wire::protobuf::MAX_MESSAGE_BYTES;
@@ -102,6 +104,7 @@ pub struct ExecutionOutcome {
 pub struct TurnExecutionError {
     pub fault: GatewayFault,
     pub request_id: String,
+    pub account_id: Option<Box<str>>,
     pub attempts: usize,
     pub failovers: usize,
     pub failover_events: Vec<(String, String, String)>,
@@ -112,10 +115,20 @@ impl TurnExecutionError {
         Self {
             fault,
             request_id,
+            account_id: None,
             attempts,
             failovers: 0,
             failover_events: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_account_id(mut self, account_id: Option<String>) -> Self {
+        self.account_id = account_id.map(String::into_boxed_str);
+        self
+    }
+
+    pub(crate) fn account_id_owned(&self) -> Option<String> {
+        self.account_id.as_deref().map(str::to_string)
     }
 
     pub(crate) fn with_failover_events(mut self, events: Vec<(String, String, String)>) -> Self {
@@ -235,14 +248,30 @@ pub(crate) fn prepare_chat_turn(
     let messages_vec = build_turn_messages(raw_body);
     let flattened = flatten_messages(&messages_vec, extra_system.as_deref())
         .map_err(|e| TurnExecutionError::new(e, request_id.clone(), 0))?;
-    let combined_user_text = if flattened.system_text.is_empty() {
-        flattened.user_text
-    } else {
-        format!(
-            "[System]\n{}\n\n{}",
-            flattened.system_text, flattened.user_text
+    let tail_anchor = tool_nonce.as_deref().map(|nonce| {
+        build_tool_tail_anchor(
+            nonce,
+            &normalized.tool_choice,
+            normalized.parallel_tool_calls,
         )
-    };
+    });
+    let cap = flattened
+        .system_text
+        .len()
+        .saturating_add(flattened.user_text.len())
+        .saturating_add(tail_anchor.as_ref().map_or(0, |a| a.len() + 2))
+        .saturating_add(16);
+    let mut combined_user_text = String::with_capacity(cap);
+    if !flattened.system_text.is_empty() {
+        combined_user_text.push_str("[System]\n");
+        combined_user_text.push_str(&flattened.system_text);
+        combined_user_text.push_str("\n\n");
+    }
+    combined_user_text.push_str(&flattened.user_text);
+    if let Some(anchor) = tail_anchor {
+        combined_user_text.push_str("\n\n");
+        combined_user_text.push_str(&anchor);
+    }
     if (normalized.native_search || normalized.native_youtube)
         && combined_user_text.len() > MAX_NATIVE_TOOL_PROMPT_BYTES
     {
@@ -371,6 +400,7 @@ pub async fn execute_chat_turn(
     let post_text_idle = resolve_post_text_idle_timeout(env);
 
     let mut attempts = 0usize;
+    let mut last_account_id: Option<String> = None;
     let mut last_err = GatewayFault::new("NO_AVAILABLE_ACCOUNTS", 503);
     let mut failover_events: Vec<(String, String, String)> = Vec::new();
     let mut prev_failed: Option<(String, String)> = None;
@@ -391,6 +421,7 @@ pub async fn execute_chat_turn(
                 Ok(b) => b,
                 Err(e) => {
                     return Err(TurnExecutionError::new(e, prep.request_id, attempts)
+                        .with_account_id(last_account_id)
                         .with_failover_events(failover_events));
                 }
             };
@@ -400,6 +431,7 @@ pub async fn execute_chat_turn(
                 failover_events.push((from_id, candidate.id.clone(), reason));
             }
             attempts += 1;
+            last_account_id = Some(candidate.id.clone());
             // G-09: upload multimodal attachments per candidate account with shared blobCache.
             if uploaded_media.is_none() && !prep.media_items.is_empty() {
                 match upload_turn_media_for_candidate_detailed(
@@ -430,6 +462,7 @@ pub async fn execute_chat_turn(
                                 prep.request_id,
                                 attempts,
                             )
+                            .with_account_id(Some(candidate.id.clone()))
                             .with_failover_events(failover_events));
                         }
                         break;
@@ -460,6 +493,7 @@ pub async fn execute_chat_turn(
                             prep.request_id,
                             attempts,
                         )
+                        .with_account_id(Some(candidate.id.clone()))
                         .with_failover_events(failover_events));
                     }
                 },
@@ -497,6 +531,7 @@ pub async fn execute_chat_turn(
                     last_err = e;
                     if !retryable {
                         return Err(TurnExecutionError::new(last_err, prep.request_id, attempts)
+                            .with_account_id(Some(candidate.id.clone()))
                             .with_failover_events(failover_events));
                     }
                     break;
@@ -527,7 +562,11 @@ pub async fn execute_chat_turn(
             let mut hit_eof = false;
 
             loop {
-                let idle = if candidate_finished && !final_text.is_empty() {
+                let tool_open = !prep.declared_schemas.is_empty()
+                    && has_unclosed_tool_envelope(&final_text, prep.tool_nonce.as_deref());
+                let idle = if tool_open {
+                    None
+                } else if candidate_finished && !final_text.is_empty() {
                     Some(CANDIDATE_FINISH_IDLE_TIMEOUT)
                 } else if !final_text.is_empty() {
                     Some(post_text_idle)
@@ -600,14 +639,19 @@ pub async fn execute_chat_turn(
                         break;
                     }
                     Ok(H2ChunkPoll::IdleTimeout) => {
-                        if !final_text.is_empty() {
+                        let tool_open = !prep.declared_schemas.is_empty()
+                            && has_unclosed_tool_envelope(&final_text, prep.tool_nonce.as_deref());
+                        if !final_text.is_empty() && !tool_open {
                             completed = true;
                             exited_via_idle = true;
                             if !candidate_finished {
                                 idle_completed = true;
                             }
+                            break;
                         }
-                        break;
+                        if !tool_open {
+                            break;
+                        }
                     }
                     Err(e) => {
                         stream_err = Some(e);
@@ -635,13 +679,18 @@ pub async fn execute_chat_turn(
                 };
                 match trailer_res {
                     Ok(trailers) => {
-                        if let Some(code) = extract_grpc_status(&stream.headers, trailers.as_ref())
-                            && code != 0
-                        {
-                            let msg = extract_grpc_message(&stream.headers, trailers.as_ref());
-                            stream_err = Some(map_grpc_status_with_message(code, msg.as_deref()));
-                        } else if hit_eof && candidate_finished && !final_text.is_empty() {
-                            completed = true;
+                        match extract_grpc_status_strict(&stream.headers, trailers.as_ref()) {
+                            Ok(Some(code)) if code != 0 => {
+                                let msg = extract_grpc_message(&stream.headers, trailers.as_ref());
+                                stream_err =
+                                    Some(map_grpc_status_with_message(code, msg.as_deref()));
+                            }
+                            Ok(_) => {
+                                if hit_eof && candidate_finished && !final_text.is_empty() {
+                                    completed = true;
+                                }
+                            }
+                            Err(e) => stream_err = Some(e),
                         }
                     }
                     Err(e) => stream_err = Some(e),
@@ -733,6 +782,7 @@ pub async fn execute_chat_turn(
                 last_err = e;
                 if !retryable {
                     return Err(TurnExecutionError::new(last_err, prep.request_id, attempts)
+                        .with_account_id(Some(candidate.id.clone()))
                         .with_failover_events(failover_events));
                 }
                 break;
@@ -771,6 +821,7 @@ pub async fn execute_chat_turn(
                             prep.request_id,
                             attempts,
                         )
+                        .with_account_id(Some(candidate.id.clone()))
                         .with_failover_events(failover_events));
                     }
                 }
@@ -787,11 +838,26 @@ pub async fn execute_chat_turn(
             ) {
                 Ok(t) => t,
                 Err(e) => {
+                    if is_recoverable_tool_fault(&e)
+                        && let Some(ref nonce) = prep.tool_nonce
+                        && drift_retries < 2
+                        && remaining_budget(deadline).is_ok()
+                    {
+                        override_user_text = Some(build_tool_malformed_retry_prompt(
+                            &prep.base_user_text,
+                            nonce,
+                            &e,
+                            None,
+                        ));
+                        drift_retries += 1;
+                        continue;
+                    }
                     if pool.policy.allow_automatic_recovery && non_quota_recoveries < 3 {
                         non_quota_recoveries += 1;
                         continue;
                     }
                     return Err(TurnExecutionError::new(e, prep.request_id, attempts)
+                        .with_account_id(Some(candidate.id.clone()))
                         .with_failover_events(failover_events));
                 }
             };
@@ -807,6 +873,7 @@ pub async fn execute_chat_turn(
                     Ok(anns) => anns,
                     Err(e) => {
                         return Err(TurnExecutionError::new(e, prep.request_id, attempts)
+                            .with_account_id(Some(candidate.id.clone()))
                             .with_failover_events(failover_events));
                     }
                 };
@@ -868,109 +935,6 @@ pub async fn execute_chat_turn(
     }
 
     Err(TurnExecutionError::new(last_err, prep.request_id, attempts)
+        .with_account_id(last_account_id)
         .with_failover_events(failover_events))
-}
-
-pub(crate) fn finalize_turn_result(
-    final_text: &str,
-    reasoning_content: Option<&str>,
-    completed: bool,
-    declared_schemas: &BTreeMap<String, Value>,
-    tool_nonce: Option<&str>,
-    normalized: &NormalizedChatRequest,
-    prompt_chars: usize,
-) -> Result<TurnResult, GatewayFault> {
-    // Strip upstream `[span_N](start_span|end_span)` grounding markers from prose while
-    // preserving structured outputs (`response_format`), inline code, code fences, and tool JSON args.
-    let strip_spans = normalized.response_format.is_none();
-    let (mut extracted, matched_stop_sequence, output_bytes) = if declared_schemas.is_empty() {
-        let pre_stop = if strip_spans {
-            strip_grounding_span_markers(final_text).text
-        } else {
-            final_text.to_string()
-        };
-        let (stopped, matched) =
-            StopSequenceFilter::apply_complete(&pre_stop, &normalized.stop_sequences);
-        let bytes = stopped.len();
-        (
-            crate::openai::tool_protocol::ExtractedToolOutput {
-                visible_text: stopped,
-                tool_calls: Vec::new(),
-            },
-            matched,
-            bytes,
-        )
-    } else {
-        let mut ext = match tool_nonce {
-            Some(nonce) => extract_nonce_tool_calls(
-                final_text,
-                nonce,
-                declared_schemas,
-                &normalized.tool_choice,
-                normalized.parallel_tool_calls,
-            )?,
-            None => extract_tool_calls(
-                final_text,
-                declared_schemas,
-                &normalized.tool_choice,
-                normalized.parallel_tool_calls,
-            )?,
-        };
-        if strip_spans {
-            ext.visible_text = strip_grounding_span_markers(&ext.visible_text).text;
-        }
-        let matched = if ext.tool_calls.is_empty() {
-            let (stopped, m) =
-                StopSequenceFilter::apply_complete(&ext.visible_text, &normalized.stop_sequences);
-            ext.visible_text = stopped;
-            m
-        } else {
-            None
-        };
-        let bytes = ext.visible_text.len();
-        (ext, matched, bytes)
-    };
-    if extracted.tool_calls.is_empty()
-        && let Some(ref rf) = normalized.response_format
-    {
-        extracted.visible_text = validate_structured_output_text(&extracted.visible_text, rf)?;
-    }
-
-    let usage = openai_usage_rs::port::estimate_usage(&json!({
-        "promptChars": prompt_chars,
-        "imageCount": normalized.image_count,
-        "outputBytes": output_bytes,
-    }))
-    .ok();
-
-    let no_calls = extracted.tool_calls.is_empty();
-    let created = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    Ok(TurnResult {
-        id: format!("chatcmpl-{}", random_hex(12)),
-        created,
-        model: normalized.echo_model().to_string(),
-        content: extracted.visible_text,
-        calls: extracted.tool_calls,
-        annotations: Vec::new(),
-        incomplete: !completed,
-        incomplete_details: (!completed).then(|| json!({ "reason": "stream_incomplete" })),
-        output_error: None,
-        usage,
-        thinking_level: normalized.thinking_level,
-        requested_reasoning_effort: normalized.requested_reasoning_effort.clone(),
-        reasoning_content: reasoning_content
-            .filter(|_| normalized.reasoning_output == ReasoningOutput::Return)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        matched_stop_sequence: no_calls.then_some(matched_stop_sequence).flatten(),
-        native_search: normalized.native_search.then(|| json!({ "enabled": true })),
-        native_youtube: normalized
-            .native_youtube
-            .then(|| json!({ "enabled": true })),
-        parallel_tool_calls: normalized.parallel_tool_calls,
-        message_item_id: None,
-    })
 }

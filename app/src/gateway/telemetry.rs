@@ -322,7 +322,12 @@ fn classify_error_category(code: &str) -> &'static str {
         "transient"
     } else if up.contains("EMPTY") || up.contains("GENERIC") {
         "soft_error"
-    } else if up.contains("INVALID") || up.contains("PROTOCOL") || up.contains("STREAM") {
+    } else if up.contains("INVALID")
+        || up.contains("PROTOCOL")
+        || up.contains("STREAM")
+        || up.contains("TOOL")
+        || up.contains("STRUCTURED_OUTPUT")
+    {
         "protocol"
     } else {
         "other"

@@ -5,8 +5,8 @@ use bytes::Bytes;
 use serde_json::{Map, Value, json};
 
 use crate::gateway::anthropic_codec::{
-    ActiveBlock, emit_anthropic_text, emit_anthropic_thinking, finish_anthropic_stream,
-    format_anthropic_sse,
+    ActiveBlock, anthropic_error_type, emit_anthropic_text, emit_anthropic_thinking,
+    finish_anthropic_stream, format_anthropic_sse,
 };
 use crate::gateway::error::GatewayFault;
 use crate::gateway::state::TokenTally;
@@ -38,6 +38,10 @@ pub(crate) enum StreamProtocol {
         created: u64,
         model_id: String,
         parallel_tool_calls: bool,
+        include_reasoning: bool,
+        reasoning_item_id: String,
+        reasoning_buf: String,
+        reasoning_closed: bool,
         resp_seq: u64,
         resp_msg_opened: bool,
     },
@@ -81,8 +85,10 @@ impl StreamProtocol {
         match self {
             Self::OpenAiChat {
                 include_reasoning, ..
+            }
+            | Self::OpenAiResponses {
+                include_reasoning, ..
             } => *include_reasoning,
-            Self::OpenAiResponses { .. } => false,
             Self::Anthropic {
                 include_thinking, ..
             } => *include_thinking,
@@ -172,7 +178,7 @@ impl StreamProtocol {
                 sse.send(Bytes::from(start_ev)).await
                     && sse.send(Bytes::from_static(ANTHROPIC_PING_FRAME)).await
             }
-            Self::Vertex { .. } => true,
+            Self::Vertex { .. } => sse.send(Bytes::from_static(SSE_KEEPALIVE_FRAME)).await,
         }
     }
 
@@ -196,7 +202,30 @@ impl StreamProtocol {
                 );
                 sse.send(evt).await
             }
-            Self::OpenAiResponses { .. } => true,
+            Self::OpenAiResponses {
+                include_reasoning,
+                reasoning_item_id,
+                reasoning_buf,
+                reasoning_closed,
+                resp_seq,
+                ..
+            } => {
+                if !*include_reasoning || *reasoning_closed {
+                    return true;
+                }
+                reasoning_buf.push_str(delta);
+                let mut ev_map = Map::new();
+                ev_map.insert("item_id".into(), Value::String(reasoning_item_id.clone()));
+                ev_map.insert("output_index".into(), Value::from(0));
+                ev_map.insert("summary_index".into(), Value::from(0));
+                ev_map.insert("delta".into(), Value::String(delta.to_string()));
+                let evt = format_responses_event(
+                    "response.reasoning_summary_text.delta",
+                    resp_seq,
+                    ev_map,
+                );
+                sse.send(Bytes::from(evt)).await
+            }
             Self::Anthropic {
                 include_thinking,
                 active_block,
@@ -260,10 +289,29 @@ impl StreamProtocol {
                 msg_item_id,
                 created,
                 model_id,
+                reasoning_item_id,
+                reasoning_buf,
+                reasoning_closed,
                 resp_seq,
                 resp_msg_opened,
                 ..
             } => {
+                if !reasoning_buf.is_empty() && !*reasoning_closed {
+                    *reasoning_closed = true;
+                    let mut done = Map::new();
+                    done.insert("item_id".into(), Value::String(reasoning_item_id.clone()));
+                    done.insert("output_index".into(), Value::from(0));
+                    done.insert("summary_index".into(), Value::from(0));
+                    done.insert("text".into(), Value::String(reasoning_buf.clone()));
+                    let evt = format_responses_event(
+                        "response.reasoning_summary_text.done",
+                        resp_seq,
+                        done,
+                    );
+                    if !sse.send(Bytes::from(evt)).await {
+                        return false;
+                    }
+                }
                 emit_text_delta(
                     sse,
                     false,
@@ -335,11 +383,12 @@ impl StreamProtocol {
                 sse.send(Bytes::from(payload)).await;
             }
             Self::Anthropic { .. } => {
+                let err_type = anthropic_error_type(err.http_status());
                 let ev = format_anthropic_sse(
                     "error",
                     &json!({
                         "type": "error",
-                        "error": { "type": "api_error", "message": err.to_string() }
+                        "error": { "type": err_type, "message": err.to_string() }
                     }),
                 );
                 sse.send(Bytes::from(ev)).await;
@@ -387,10 +436,29 @@ impl StreamProtocol {
             Self::OpenAiResponses {
                 resp_id,
                 msg_item_id,
+                reasoning_item_id,
+                reasoning_buf,
+                reasoning_closed,
                 resp_seq,
                 resp_msg_opened,
                 ..
             } => {
+                if !reasoning_buf.is_empty() && !*reasoning_closed {
+                    *reasoning_closed = true;
+                    let mut done = Map::new();
+                    done.insert("item_id".into(), Value::String(reasoning_item_id.clone()));
+                    done.insert("output_index".into(), Value::from(0));
+                    done.insert("summary_index".into(), Value::from(0));
+                    done.insert("text".into(), Value::String(reasoning_buf.clone()));
+                    let evt = format_responses_event(
+                        "response.reasoning_summary_text.done",
+                        resp_seq,
+                        done,
+                    );
+                    if !sse.send(Bytes::from(evt)).await {
+                        return;
+                    }
+                }
                 turn.id.clone_from(resp_id);
                 turn.message_item_id = Some(msg_item_id.clone());
                 let unsent = compute_unsent_suffix(&turn.content, emitted_text);

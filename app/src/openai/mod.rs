@@ -13,3 +13,4 @@ pub mod text_filter;
 pub mod thinking;
 pub mod tool_nonce;
 pub mod tool_protocol;
+pub mod tool_repair;

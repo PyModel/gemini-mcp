@@ -132,6 +132,19 @@ impl GatewayFault {
             .and_then(|e| e.media_diagnostics.as_ref())
     }
 
+    #[must_use]
+    pub fn with_tool_protocol_reason(mut self, reason: impl Into<String>) -> Self {
+        self.extra_mut().tool_protocol_reason = Some(reason.into());
+        self
+    }
+
+    #[must_use]
+    pub fn tool_protocol_reason(&self) -> Option<&str> {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.tool_protocol_reason.as_deref())
+    }
+
     /// Formats a deduplicated MCP error message (`[CODE] message` only when `message` does not
     /// already contain `code`, preventing `[NATIVE_TURN_TIMEOUT] NATIVE_TURN_TIMEOUT`).
     #[must_use]
@@ -179,19 +192,37 @@ impl GatewayFault {
         let prev_req = extra
             .and_then(|e| e.previous_request_id.as_deref())
             .filter(|id| is_valid_request_id(id));
-        let tool_reason =
-            if code == "MALFORMED_TOOL_CALL" || prev_code == Some("MALFORMED_TOOL_CALL") {
-                extra
-                    .and_then(|e| e.tool_protocol_reason.as_deref())
-                    .filter(|r| {
-                        matches!(
-                            *r,
-                            "opening_fence" | "closing_fence" | "hallucinated_caller_result"
-                        )
-                    })
-            } else {
-                None
-            };
+        let is_tool_fault_code = |c: &str| {
+            matches!(
+                c,
+                "MALFORMED_TOOL_CALL"
+                    | "UNDECLARED_TOOL_CALL"
+                    | "TOOL_ARGUMENT_SCHEMA_MISMATCH"
+                    | "TOOL_CHOICE_VIOLATION"
+            )
+        };
+        let tool_reason = if is_tool_fault_code(code) || prev_code.is_some_and(is_tool_fault_code) {
+            extra
+                .and_then(|e| e.tool_protocol_reason.as_deref())
+                .filter(|r| {
+                    matches!(
+                        *r,
+                        "opening_fence"
+                            | "closing_fence"
+                            | "hallucinated_caller_result"
+                            | "invalid_json"
+                            | "non_object_payload"
+                            | "missing_name"
+                            | "non_object_arguments"
+                            | "undeclared_tool"
+                            | "schema_mismatch"
+                            | "tool_choice_violation"
+                            | "parallel_disabled"
+                    )
+                })
+        } else {
+            None
+        };
         let terminal = code == "GENERATION_FAILED" && extra.is_some_and(|e| e.terminal_no_output);
         let param = extra
             .and_then(|e| e.param.as_deref())

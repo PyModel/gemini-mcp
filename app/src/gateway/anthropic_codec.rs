@@ -53,11 +53,10 @@ impl CompiledAnthropicRequest {
     }
 }
 
-/// Formats a `GatewayFault` into the native Anthropic JSON error envelope (`G-07`).
+/// Maps an HTTP status code to the corresponding Anthropic error `type`.
 #[must_use]
-pub fn anthropic_error_response(fault: &GatewayFault, retry_after_secs: Option<u64>) -> Response {
-    let status = fault.http_status();
-    let err_type = match status {
+pub(crate) const fn anthropic_error_type(status: u16) -> &'static str {
+    match status {
         401 => "authentication_error",
         403 => "permission_error",
         404 => "not_found_error",
@@ -66,7 +65,14 @@ pub fn anthropic_error_response(fault: &GatewayFault, retry_after_secs: Option<u
         503 | 529 => "overloaded_error",
         s if s >= 500 => "api_error",
         _ => "invalid_request_error",
-    };
+    }
+}
+
+/// Formats a `GatewayFault` into the native Anthropic JSON error envelope (`G-07`).
+#[must_use]
+pub fn anthropic_error_response(fault: &GatewayFault, retry_after_secs: Option<u64>) -> Response {
+    let status = fault.http_status();
+    let err_type = anthropic_error_type(status);
     let payload = json!({
         "type": "error",
         "error": {
