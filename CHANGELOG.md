@@ -5,6 +5,18 @@ Releases follow Semantic Versioning (`0.Y.Z` pre-1.0) automated via Release Plea
 
 > **Disclaimer:** Independent open-source software provided "AS IS" without warranty. Use at your own risk.
 
+## [0.6.0](https://github.com/PyModel/gemini-mcp/compare/v0.5.0...v0.6.0) (2026-12-18)
+
+
+### Features
+
+* adopt wave 2 gateway reliability, protocol, MCP, and ops designs ([458704c](https://github.com/PyModel/gemini-mcp/commit/458704c20b0fb47de3645a3137f0fc60f8b468b0))
+
+
+### Bug Fixes
+
+* resolve Windows large_futures and PR [#32](https://github.com/PyModel/gemini-mcp/issues/32) review findings ([fb4c43c](https://github.com/PyModel/gemini-mcp/commit/fb4c43c0ef331af21c9cb8caa95eef6499bc4170))
+
 ## [0.5.0](https://github.com/PyModel/gemini-mcp/compare/v0.4.0...v0.5.0) (2026-12-18)
 
 
