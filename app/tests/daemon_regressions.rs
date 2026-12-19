@@ -377,6 +377,8 @@ async fn start_waits_for_a_booting_server_behind_a_stale_pid_record() {
     assert_start_reports_booting_server("booting-stale", true).await;
 }
 
+/// Unix signal shutdown drains the active turn and logs SHUTDOWN_TIMEOUT; Windows stop uses taskkill /F.
+#[cfg(unix)]
 #[test]
 fn daemon_shutdown_timeout_reports_active_turn_and_cleans_pid() {
     let tmp = TempDir::new("shutdown-active");
