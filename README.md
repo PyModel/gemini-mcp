@@ -3,28 +3,10 @@
 </p>
 
 <p align="center">
-  <!-- x-release-please-start-version -->
-  <a href="https://github.com/PyModel/gemini-mcp/releases/latest"><img src="https://img.shields.io/badge/Version-v0.9.0?style=flat-square"
-       alt="Version v0.9.0"></a>
-  <!-- x-release-please-end -->
   <a href="https://github.com/PyModel/gemini-mcp/releases"><img src="https://img.shields.io/github/downloads/PyModel/gemini-mcp/total?style=flat-square&label=Downloads&color=0ea5e9" alt="GitHub Downloads"></a>
   <a href="https://github.com/PyModel/gemini-mcp/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/PyModel/gemini-mcp/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
-  <a href="https://pymodel.github.io/gemini-mcp/"><img src="https://img.shields.io/badge/Docs-GitHub%20Pages-0068df?style=flat-square" alt="Documentation"></a>
   <img src="https://img.shields.io/badge/Rust-1.89%2B-f74c00?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.89+">
   <img src="https://img.shields.io/badge/AGY-Antigravity-0f172a?style=flat-square" alt="AGY Antigravity">
-  <img src="https://img.shields.io/badge/unsafe__code-forbid-10b981?style=flat-square" alt="unsafe_code = forbid">
-  <img src="https://img.shields.io/badge/TLS-rustls%20%2B%20ring-6366f1?style=flat-square" alt="rustls + ring">
-  <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License">
-</p>
-
-<p align="center">
-  <img src="https://img.shields.io/badge/Gemini-Neon-2563eb?style=flat-square" alt="Gemini Neon">
-  <img src="https://img.shields.io/badge/Gemini-Carbon-7c3aed?style=flat-square" alt="Gemini Carbon">
-  <img src="https://img.shields.io/badge/Gemini-Argon-0284c7?style=flat-square" alt="Gemini Argon">
-  <img src="https://img.shields.io/badge/Gemini-Helium-059669?style=flat-square" alt="Gemini Helium">
-  <img src="https://img.shields.io/badge/Gemini-Flash%20Lite-0d9488?style=flat-square" alt="Gemini Flash Lite">
-  <img src="https://img.shields.io/badge/Media-Nano%20Banana%20%7C%20Lyria%203.5%20%7C%20Veo-d97706?style=flat-square" alt="Nano Banana | Lyria 3.5 | Veo">
-  <img src="https://img.shields.io/badge/APIs-OpenAI%20%7C%20Anthropic%20%7C%20Vertex%20%7C%20MCP%202025--11--25-4f46e5?style=flat-square" alt="OpenAI | Anthropic | Vertex | MCP 2025-11-25">
 </p>
 
 ---
