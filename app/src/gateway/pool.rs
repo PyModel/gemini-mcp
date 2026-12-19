@@ -178,6 +178,15 @@ fn refill_matches_feature(scope: RefillScope, feature_mode: Option<u8>) -> bool 
     }
 }
 
+fn refill_entry_observed_ms(entry: &Value, fallback_ms: u64, now_ms: u64) -> u64 {
+    entry
+        .get("observedAt")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_timestamp_ms)
+        .unwrap_or(fallback_ms)
+        .min(now_ms)
+}
+
 fn bounded_refill_deadline_ms(refill_at_ms: u64, observed_ms: u64) -> u64 {
     refill_at_ms.min(observed_ms.saturating_add(QUOTA_REFILL_MAX_COOLDOWN_MS))
 }
@@ -201,7 +210,8 @@ pub(crate) fn quota_refills_future_ms(
                 return None;
             }
             let at = refill_entry_at_ms(entry)?;
-            let deadline = bounded_refill_deadline_ms(at, observed_ms);
+            let entry_obs = refill_entry_observed_ms(entry, observed_ms, now_ms);
+            let deadline = bounded_refill_deadline_ms(at, entry_obs);
             (deadline > now_ms).then_some(deadline)
         })
         .min()
@@ -230,7 +240,8 @@ fn quota_refill_waits_ms(
         let Some(at) = refill_entry_at_ms(entry) else {
             continue;
         };
-        let deadline = bounded_refill_deadline_ms(at, observed_ms);
+        let entry_obs = refill_entry_observed_ms(entry, observed_ms, now_ms);
+        let deadline = bounded_refill_deadline_ms(at, entry_obs);
         if deadline <= now_ms {
             continue;
         }
@@ -282,7 +293,7 @@ pub(crate) fn failure_cooldown_wait_ms(
     (account_wait, scoped_wait)
 }
 
-fn budget_is_zero(primary: &Value) -> bool {
+pub(crate) fn budget_is_zero(primary: &Value) -> bool {
     if let Some(available) = primary.get("available").and_then(Value::as_f64) {
         return available <= 0.0;
     }

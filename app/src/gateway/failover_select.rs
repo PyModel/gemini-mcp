@@ -843,6 +843,95 @@ mod tests {
             Some(3),
             now,
         ));
+
+        // A refill-only merge must not revive an expired 24h cap on a non-zero or expired budget,
+        // nor duplicate a mode that the incoming update replaces.
+        let prior_nonzero = serde_json::json!({
+            "source": "official", "status": "ok",
+            "updatedAt": iso(-90_000), "budgetsUpdatedAt": iso(-90_000),
+            "budgets": [{"available": 50.0, "max": 100.0, "remainingPercent": 50.0}],
+            "refillsUpdatedAt": iso(-90_000),
+            "refills": [{"featureMode": 3, "refillAt": iso(82_800)}]
+        });
+        assert_eq!(
+            crate::gateway::pool::quota_refills_future_ms(Some(&prior_nonzero), Some(3), now),
+            None
+        );
+        let merged_nonzero =
+            crate::wire::passive_quota::merge_quota_observation(Some(&prior_nonzero), &incoming);
+        assert_eq!(
+            crate::gateway::pool::quota_refills_future_ms(Some(&merged_nonzero), Some(3), now),
+            None,
+            "refill-only merge must not revive an expired 24h cap: {merged_nonzero}"
+        );
+        let prior_expired_zero = serde_json::json!({
+            "source": "official", "status": "ok",
+            "updatedAt": iso(-90_000), "budgetsUpdatedAt": iso(-90_000),
+            "budgets": [{"available": 0.0, "max": 100.0, "remainingPercent": 0.0}],
+            "refillsUpdatedAt": iso(-90_000),
+            "refills": [{"featureMode": 3, "refillAt": iso(82_800)}]
+        });
+        let merged_expired_zero = crate::wire::passive_quota::merge_quota_observation(
+            Some(&prior_expired_zero),
+            &incoming,
+        );
+        assert_eq!(
+            crate::gateway::pool::quota_refills_future_ms(Some(&merged_expired_zero), Some(3), now),
+            None,
+            "refill-only merge must not revive an expired zero budget's multi-day refill: {merged_expired_zero}"
+        );
+        let prior_zero_same_mode = serde_json::json!({
+            "source": "official", "status": "ok",
+            "updatedAt": iso(-600), "budgetsUpdatedAt": iso(-600),
+            "budgets": [{"available": 0.0, "max": 100.0, "remainingPercent": 0.0}],
+            "refillsUpdatedAt": iso(-600),
+            "refills": [{"featureMode": 3, "refillAt": iso(1_800)}]
+        });
+        let incoming_same_mode = serde_json::json!({
+            "source": "official", "status": "ok", "updatedAt": iso(0),
+            "budgets": [], "refillsUpdatedAt": iso(0),
+            "refills": [{"featureMode": 3, "refillAt": iso(3_600)}],
+            "remainingPercent": null, "usageRows": []
+        });
+        let merged_same = crate::wire::passive_quota::merge_quota_observation(
+            Some(&prior_zero_same_mode),
+            &incoming_same_mode,
+        );
+        assert_eq!(
+            merged_same["refills"].as_array().map(Vec::len),
+            Some(1),
+            "same-mode incoming refill must replace instead of duplicating: {merged_same}"
+        );
+        // Newer zero budget + expired prior refill cap: preserve retirement evidence without
+        // renewing the expired 24h refill routing deadline.
+        let prior_newer_budget = serde_json::json!({
+            "source": "official", "status": "ok",
+            "updatedAt": iso(-3_600), "budgetsUpdatedAt": iso(-3_600),
+            "budgets": [{"available": 0.0, "max": 100.0, "remainingPercent": 0.0}],
+            "refillsUpdatedAt": iso(-90_000),
+            "refills": [{"featureMode": 3, "refillAt": iso(3_600)}]
+        });
+        assert_eq!(
+            crate::gateway::pool::quota_refills_future_ms(Some(&prior_newer_budget), Some(3), now),
+            None
+        );
+        let merged_split = crate::wire::passive_quota::merge_quota_observation(
+            Some(&prior_newer_budget),
+            &incoming,
+        );
+        assert_eq!(
+            crate::gateway::pool::quota_refills_future_ms(Some(&merged_split), Some(3), now),
+            None,
+            "expired refill cap must stay expired after merge: {merged_split}"
+        );
+        assert!(
+            !crate::gateway::pool::quota_primary_budget_exhausted(
+                Some(&merged_split),
+                Some(3),
+                now + 7_200 * 1_000,
+            ),
+            "preserved refill must still retire zero budget once due: {merged_split}"
+        );
     }
 
     #[test]

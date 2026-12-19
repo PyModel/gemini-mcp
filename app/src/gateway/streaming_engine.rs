@@ -666,8 +666,10 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                     ToolRetryOutcome::Reopened(new_stream, reopen_start, enter_splice) => {
                         if enter_splice {
                             splice_mode = true;
+                            timings.finish_attempt_preserving_source("retry_tool");
+                        } else {
+                            timings.finish_attempt(Some("retry_tool"));
                         }
-                        timings.finish_attempt(Some("retry_tool"));
                         timings.begin_attempt_at(reopen_start);
                         timings.record_open_headers();
                         drift_retries += 1;
@@ -855,7 +857,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                 match action {
                     PostCommitTransportAction::ClientClosed => return,
                     PostCommitTransportAction::Reopened(reopened, cont_start) => {
-                        timings.finish_attempt(Some("continuation"));
+                        timings.finish_attempt_preserving_source("continuation");
                         timings.begin_attempt_at(cont_start);
                         timings.record_open_headers();
                         continuation_prefix = Some(emitted_text.clone());
@@ -963,9 +965,6 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             transport_retries,
             same_account_output_retries,
         ]);
-        if partial_fallback {
-            timings.adopt_last_attempt_text_source();
-        }
         timings.finish_attempt_result(result.is_ok(), partial_fallback);
         finish_streaming_turn(
             &mut protocol,
