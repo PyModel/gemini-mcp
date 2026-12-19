@@ -6,7 +6,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -722,72 +721,29 @@ fn a012_golden_node_vs_rust_build_turn_wire_bytes_and_english_only_branding() {
             && css_all.contains(".mobile-tabs")
     );
 
-    // A-012: Golden byte-for-byte comparison against Node buildConsumerToolInitial + buildTurnWire
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    if !repo_root
-        .join("native-wire/consumer-tool-codec.mjs")
-        .is_file()
-    {
-        assert!(
-            std::env::var_os("GEMINI_REQUIRE_NODE_PARITY").is_none(),
-            "GEMINI_REQUIRE_NODE_PARITY is set but ../native-wire/consumer-tool-codec.mjs is missing"
-        );
-        eprintln!(
-            "skipped: A-012 Node wire parity (../native-wire/consumer-tool-codec.mjs absent)"
-        );
-        return;
-    }
-    let fixed_uuid = "11111111-2222-3333-4444-555555555555";
-    let node_out = Command::new("node")
-        .current_dir(&repo_root)
-        .args([
-            "-e",
-            r"
-            import { buildConsumerToolInitial } from './native-wire/consumer-tool-codec.mjs';
-            import { frameGrpcMessage, NATIVE_VERSION } from './native-wire/robin-current.mjs';
-            import { lengthDelimited as m, varintField as v } from './native-wire/protobuf.mjs';
-            const userText = 'Hello from golden byte test';
-            const systemText = 'Be concise.';
-            const initial = buildConsumerToolInitial({
-              userText,
-              systemText,
-              modeCategory: 3,
-              thinkingLevel: 2,
-              temporaryChat: true,
-              allowNativeTools: false,
-              clientMetadata: {
-                clientType: 21,
-                languageCode: 'en',
-                interfaceLanguageCode: 'en',
-                clientVersion: NATIVE_VERSION,
-                clientInstanceId: '11111111-2222-3333-4444-555555555555',
-                triggerType: 1,
-                uiSource: 1,
-              },
-            });
-            const f1 = frameGrpcMessage(initial);
-            const f2 = frameGrpcMessage(Buffer.concat([v(1, 1), m(1007, m(1, Buffer.from(userText)))]));
-            const f3 = frameGrpcMessage(Buffer.concat([v(1, 1), m(1007, m(2, Buffer.alloc(0)))]));
-            process.stdout.write(Buffer.concat([f1, f2, f3]).toString('hex'));
-            ",
-        ])
-        .output()
+    // A-012: Golden byte-for-byte comparison against the checked-in Node buildConsumerToolInitial + buildTurnWire fixture.
+    let fixture_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/node_wire_parity.json");
+    let fixture: Value =
+        serde_json::from_str(&fs::read_to_string(&fixture_path).unwrap_or_else(|err| {
+            panic!(
+                "required Node wire parity fixture {} missing: {err}",
+                fixture_path.display()
+            )
+        }))
         .unwrap();
-    assert!(
-        node_out.status.success(),
-        "node stderr: {}",
-        String::from_utf8_lossy(&node_out.stderr)
-    );
-    let node_hex = String::from_utf8(node_out.stdout).unwrap();
+    let fixed_uuid = fixture["clientInstanceId"].as_str().unwrap();
+    let user_text = fixture["userText"].as_str().unwrap();
+    let system_text = fixture["systemText"].as_str().map(str::to_string);
     let rust_wire = build_turn_wire_with_instance_id(
         &TurnWireOptions {
-            user_text: "Hello from golden byte test".into(),
-            system_text: Some("Be concise.".into()),
+            user_text: user_text.into(),
+            system_text,
             images: Vec::new(),
-            mode_category: 3,
-            thinking_level: 2,
-            temporary_chat: true,
-            allow_native_tools: false,
+            mode_category: u8::try_from(fixture["modeCategory"].as_u64().unwrap()).unwrap(),
+            thinking_level: u8::try_from(fixture["thinkingLevel"].as_u64().unwrap()).unwrap(),
+            temporary_chat: fixture["temporaryChat"].as_bool().unwrap(),
+            allow_native_tools: fixture["allowNativeTools"].as_bool().unwrap(),
             image_generation: false,
         },
         fixed_uuid,
@@ -798,8 +754,9 @@ fn a012_golden_node_vs_rust_build_turn_wire_bytes_and_english_only_branding() {
         hex
     });
     assert_eq!(
-        rust_hex, node_hex,
-        "Rust build_turn_wire must match Node buildTurnWire byte-for-byte"
+        rust_hex,
+        fixture["wireHex"].as_str().unwrap(),
+        "Rust build_turn_wire must match the checked-in Node buildTurnWire golden fixture"
     );
 }
 
