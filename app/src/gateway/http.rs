@@ -617,17 +617,28 @@ impl GatewayApp {
         target: crate::gateway::admission::DispatchTarget,
     ) -> Result<OwnedActiveGuard, GatewayFault> {
         let s = self.store.lock()?.settings();
-        self.acquire_concurrency_slot_with_settings(owner, raw_bytes, target, &s)
+        self.acquire_concurrency_slot_with_settings(owner, raw_bytes, target, None, &s)
             .await
     }
 
+    /// Acquires an admission slot. With `maxConcurrentPerSession > 0`, a request carrying a
+    /// `session_group` counts against that group's cap.
     pub(crate) async fn acquire_concurrency_slot_with_settings(
         &self,
         owner: &str,
         raw_bytes: usize,
-        target: crate::gateway::admission::DispatchTarget,
+        mut target: crate::gateway::admission::DispatchTarget,
+        session_group: Option<String>,
         s: &crate::gateway::state::GatewaySettings,
     ) -> Result<OwnedActiveGuard, GatewayFault> {
+        if s.max_concurrent_per_session > 0
+            && let Some(group) = session_group
+        {
+            target.session_limit = Some(crate::gateway::admission::SessionLimit {
+                group,
+                cap: s.max_concurrent_per_session,
+            });
+        }
         let eff_wait = s.queue_wait_ms.min(s.timeout_ms);
         let guard = self
             .metrics

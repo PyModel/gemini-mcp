@@ -60,6 +60,7 @@ impl GatewayApp {
                     model: Some(native_model.to_string()),
                     bound_accounts: grant.bound_account_ids().cloned(),
                     forced_account: None,
+                    session_limit: None,
                 },
             )
             .await?;
@@ -179,6 +180,7 @@ impl GatewayApp {
                     model: Some(native_model.to_string()),
                     bound_accounts: grant.bound_account_ids().cloned(),
                     forced_account: None,
+                    session_limit: None,
                 },
             )
             .await?;
@@ -307,6 +309,7 @@ impl GatewayApp {
                     model: Some(VIDEO_NATIVE_MODEL.to_string()),
                     bound_accounts: grant.bound_account_ids().cloned(),
                     forced_account: None,
+                    session_limit: None,
                 },
             )
             .await?;

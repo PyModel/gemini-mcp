@@ -391,7 +391,9 @@ fn infer_fault_kind(code: &str, status: u16) -> FaultKind {
         | "NATIVE_QUOTA_INSUFFICIENT"
         | "OAUTH_TOKEN_REVOKED"
         | "INTERNAL_AUTH_RETRY" => FaultKind::Provider,
-        "MAX_CONCURRENT_REQUESTS" | "GATEWAY_BUSY" => FaultKind::Gateway,
+        "MAX_CONCURRENT_REQUESTS" | "SESSION_CONCURRENCY_LIMIT" | "GATEWAY_BUSY" => {
+            FaultKind::Gateway
+        }
         _ => match status {
             400..=498 => FaultKind::Client,
             499 => FaultKind::Abandoned,
