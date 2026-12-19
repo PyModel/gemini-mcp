@@ -127,16 +127,14 @@ for rel in ("app/Cargo.toml", "openai-usage-rs/Cargo.toml", "prompt-tool-schema-
 
 readme = Path("README.md")
 rtxt = readme.read_text()
-rtxt, c1 = re.subn(r'badge/Version-v[0-9]+\.[0-9]+\.[0-9]+-', f'badge/Version-v{target}-', rtxt, count=1)
-rtxt, c2 = re.subn(r'alt="Version v[0-9]+\.[0-9]+\.[0-9]+"', f'alt="Version v{target}"', rtxt, count=1)
 rtxt, c3 = re.subn(
     r'Print package version \(`[0-9]+\.[0-9]+\.[0-9]+`\)',
     f'Print package version (`{target}`)',
     rtxt,
     count=1,
 )
-if c1 != 1 or c2 != 1 or c3 != 1:
-    raise SystemExit(f"failed to update all README version references ({c1}, {c2}, {c3})")
+if c3 != 1:
+    raise SystemExit(f"failed to update README version reference ({c3})")
 readme.write_text(rtxt)
 
 manifest = Path(".release-please-manifest.json")
