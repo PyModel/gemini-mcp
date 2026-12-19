@@ -170,12 +170,14 @@ const definition = pairs => el('dl', { class: 'definition' }, pairs.map(([key, v
 const accountName = id => (S.accounts || S.overview?.accounts || []).find(a => a.id === id)?.label || id || '—';
 const accountDisplayName = a => a.label || a.id || 'Unnamed account';
 const keyDisplayName = id => !id ? 'Admin / unkeyed' : (S.overview?.keyLabels?.[id] || (S.keys || []).find(k => k.id === id)?.label || id);
+const accountDeadlineActive = value => { const until = typeof value === 'number' ? value : value ? Date.parse(value) : NaN; return Number.isFinite(until) && until > Date.now(); };
 function accountCoolingDown(a) {
   if (!a || a.enabled === false) return false;
   if (a.status === 'cooldown') return true;
-  const until = typeof a.cooldownUntil === 'number' ? a.cooldownUntil : a.cooldownUntil ? Date.parse(a.cooldownUntil) : NaN;
-  return Number.isFinite(until) && until > Date.now();
+  return accountDeadlineActive(a.cooldownUntil);
 }
+const accountModelCoolingDown = a => Object.values(a?.modelStates || {}).some(state => accountDeadlineActive(state?.cooldownUntil));
+const accountCanClearCooldown = a => a?.enabled !== false && (accountCoolingDown(a) || accountModelCoolingDown(a));
 const accountAuthBroken = a => ['login_required', 'auth_error'].includes(a?.authenticationStatus) || ['login_required', 'auth_error'].includes(a?.status);
 const accountNeedsSignIn = a => Boolean(a?.enabled) && accountAuthBroken(a);
 function accountTermsRequired(a) {

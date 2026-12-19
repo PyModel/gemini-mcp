@@ -391,7 +391,7 @@ fn retry_after_remains_minimum_when_a_short_refill_is_also_present() {
         "refreshToken": "rt1",
         "quota": {
             "refillsUpdatedAt": format_unix_secs_iso(now / 1_000),
-            "refills": [{"featureMode": 3, "refillAt": format_unix_secs_iso(now / 1_000 + 1)}]
+            "refills": [{"featureMode": 3, "refillAt": format_unix_secs_iso(now / 1_000 + 30)}]
         }
     })];
     store.save().unwrap();

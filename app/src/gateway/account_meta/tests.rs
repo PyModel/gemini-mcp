@@ -93,3 +93,63 @@ fn stale_model_downgrade_generation_skips_routing_cooldown() {
     assert!(entry["cooldownUntil"].is_number(), "{entry}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stale_generation_quota_failure_skips_refill_timers() {
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("gm-quota-gen-{}", random_hex(8)));
+    let mut store = StateStore::open(&dir, None, OpenMode::CreateIfMissing).unwrap();
+    store.ensure_initialized().unwrap();
+    let now = crate::gateway::state::now_ms();
+    store.data.accounts.push(json!({
+        "id": "acct_reconn",
+        "enabled": true,
+        "refreshToken": "rt_new",
+        "quota": {
+            "refillsUpdatedAt": crate::gateway::telemetry::format_unix_secs_iso(now / 1_000),
+            "refills": [{
+                "featureMode": 3,
+                "refillAt": crate::gateway::telemetry::format_unix_secs_iso(now / 1_000 + 3_600)
+            }]
+        }
+    }));
+    store.save().unwrap();
+    let accts = AccountManager::default();
+    let fault = GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429);
+    accts
+        .record_account_failure_for_generation(
+            &mut store,
+            "acct_reconn",
+            Some("gemini-neon"),
+            7,
+            &fault,
+        )
+        .unwrap();
+    let account = &store.data.accounts[0];
+    assert!(
+        account["modelStates"].get("gemini-neon").is_none(),
+        "{account}"
+    );
+    let cd = account["cooldownUntil"].as_u64().unwrap();
+    assert!(
+        cd <= now + 16_000,
+        "stale quota must keep base backoff: {cd}"
+    );
+    accts
+        .record_account_failure_for_generation(
+            &mut store,
+            "acct_reconn",
+            Some("gemini-neon"),
+            0,
+            &fault,
+        )
+        .unwrap();
+    assert!(
+        store.data.accounts[0]["modelStates"]["gemini-neon"]["cooldownUntil"].is_number(),
+        "{:?}",
+        store.data.accounts[0]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -520,12 +520,13 @@ impl GatewayApp {
             {
                 let parsed = read_json_object(headers, body, 4096, false).await?;
                 only_keys(&parsed, &[])?;
+                self.pool.stats().ensure_cooling_state_healthy()?;
                 {
                     let mut store = self.store.lock()?;
                     let accts = self.accounts.lock()?;
                     accts.clear_account_cooldown(&mut store, id)?;
                 }
-                self.pool.stats().clear_account_cooling(id);
+                self.pool.stats().clear_account_cooling(id)?;
                 let remaining_signals = {
                     let store = self.store.lock()?;
                     let now = now_ms();

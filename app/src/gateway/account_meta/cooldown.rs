@@ -9,6 +9,16 @@ use crate::gateway::error::GatewayFault;
 use crate::gateway::state::{StateStore, now_ms};
 use crate::gateway::telemetry::now_iso;
 
+pub(crate) fn credential_generation_is_live(
+    accounts_mu: &Mutex<AccountManager>,
+    account_id: &str,
+    expected_generation: u64,
+) -> bool {
+    accounts_mu
+        .lock()
+        .is_ok_and(|accounts| accounts.credential_generation(account_id) == expected_generation)
+}
+
 pub(crate) fn record_account_turn_failure(
     store_mu: &Mutex<StateStore>,
     accounts_mu: &Mutex<AccountManager>,
@@ -54,7 +64,13 @@ fn record_account_turn_failure_opt_model(
             acct_mgr.mark_account_auth_error(&mut store, account_id, "OAUTH_TOKEN_REVOKED");
             return Ok(());
         }
-        acct_mgr.record_account_failure_for_model(&mut store, account_id, model_id, fault)?;
+        if let Some(generation) = expected_generation {
+            acct_mgr.record_account_failure_for_generation(
+                &mut store, account_id, model_id, generation, fault,
+            )?;
+        } else {
+            acct_mgr.record_account_failure_for_model(&mut store, account_id, model_id, fault)?;
+        }
         if fault.code == "MODEL_DOWNGRADE_REJECTED"
             && let Some(mid) = model_id
         {
@@ -111,6 +127,32 @@ impl AccountManager {
         model_id: Option<&str>,
         fault: &GatewayFault,
     ) -> Result<(), GatewayFault> {
+        self.record_account_failure_inner(store, id, model_id, None, fault)
+    }
+
+    /// Generation-bound failure recording: stale credentials still record base backoff and
+    /// metadata, but cannot add refill-derived account or model cooldown deadlines.
+    pub(crate) fn record_account_failure_for_generation(
+        &self,
+        store: &mut StateStore,
+        id: &str,
+        model_id: Option<&str>,
+        expected_generation: u64,
+        fault: &GatewayFault,
+    ) -> Result<(), GatewayFault> {
+        self.record_account_failure_inner(store, id, model_id, Some(expected_generation), fault)
+    }
+
+    fn record_account_failure_inner(
+        &self,
+        store: &mut StateStore,
+        id: &str,
+        model_id: Option<&str>,
+        expected_generation: Option<u64>,
+        fault: &GatewayFault,
+    ) -> Result<(), GatewayFault> {
+        let generation_live = expected_generation
+            .is_none_or(|generation| self.credential_generation(id) == generation);
         let is_quota = matches!(
             fault.code.as_str(),
             "NATIVE_QUOTA_EXHAUSTED" | "NATIVE_QUOTA_INSUFFICIENT"
@@ -166,9 +208,10 @@ impl AccountManager {
                     Value::from(now.saturating_add(300_000)),
                 );
             } else {
+                let quota_snapshot = generation_live.then(|| acc.get("quota")).flatten();
                 let (wait_ms, model_wait_ms) = crate::gateway::pool::failure_cooldown_wait_ms(
                     is_quota,
-                    acc.get("quota"),
+                    quota_snapshot,
                     feature_mode,
                     fault.retry_after_secs(),
                     prev_fails,

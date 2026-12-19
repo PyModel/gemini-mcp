@@ -8,7 +8,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderValue};
 use url::Url;
 
-use crate::gateway::account_meta::record_account_turn_failure;
+use crate::gateway::account_meta::credential_generation_is_live;
 use crate::gateway::accounts::AccountManager;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::{FaultKind, GatewayFault, parse_retry_after_secs};
@@ -511,15 +511,20 @@ pub(crate) async fn open_streaming_candidate(
                 {
                     Ok(r) => r,
                     Err(e) => {
-                        record_account_turn_failure(
+                        crate::gateway::account_meta::record_account_turn_failure_for_model(
                             ctx.store_mu,
                             ctx.accounts_mu,
                             &candidate.id,
+                            ctx.model_id,
+                            cred_gen,
                             &e,
                         );
-                        ctx.pool
-                            .stats()
-                            .record_provider_failure(&candidate.id, ctx.model_id, &e);
+                        ctx.pool.stats().record_provider_failure_for_generation(
+                            &candidate.id,
+                            ctx.model_id,
+                            &e,
+                            credential_generation_is_live(ctx.accounts_mu, &candidate.id, cred_gen),
+                        );
                         let retryable = should_failover_fault(&ctx.pool.policy, &e);
                         prev_failed = Some((candidate.id.clone(), e.code.clone()));
                         retained.record_open_failure(e, Some(candidate.id.clone()));
@@ -652,10 +657,20 @@ pub(crate) async fn open_streaming_candidate(
                     });
                 }
                 Err(e) => {
-                    record_account_turn_failure(ctx.store_mu, ctx.accounts_mu, &candidate.id, &e);
-                    ctx.pool
-                        .stats()
-                        .record_provider_failure(&candidate.id, ctx.model_id, &e);
+                    crate::gateway::account_meta::record_account_turn_failure_for_model(
+                        ctx.store_mu,
+                        ctx.accounts_mu,
+                        &candidate.id,
+                        ctx.model_id,
+                        cred_gen,
+                        &e,
+                    );
+                    ctx.pool.stats().record_provider_failure_for_generation(
+                        &candidate.id,
+                        ctx.model_id,
+                        &e,
+                        credential_generation_is_live(ctx.accounts_mu, &candidate.id, cred_gen),
+                    );
                     let retryable = should_failover_fault(&ctx.pool.policy, &e);
                     prev_failed = Some((candidate.id.clone(), e.code.clone()));
                     retained.record_open_failure(e, Some(candidate.id.clone()));

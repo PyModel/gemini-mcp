@@ -18,10 +18,10 @@ use super::{
     handle_unary_transport_fault, has_caller_result_after_closed_tool_calls,
     has_unclosed_tool_envelope, is_recoverable_tool_fault, is_stale_blob_rejection,
     is_transient_transport_fault, json, maybe_retry_open_transport, open_h2_with_token_retry_bytes,
-    prepare_chat_turn, record_account_turn_failure, record_account_turn_failure_for_model,
-    record_completed_turn_account, remaining_budget, resolve_post_text_idle_timeout,
-    salvage_or_verify_output, scan_remaining_frames_for_conv_id, select_idle_deadline,
-    should_failover_fault, should_retry_same_account_output, strip_builtin_code_exec_tail,
+    prepare_chat_turn, record_account_turn_failure_for_model, record_completed_turn_account,
+    remaining_budget, resolve_post_text_idle_timeout, salvage_or_verify_output,
+    scan_remaining_frames_for_conv_id, select_idle_deadline, should_failover_fault,
+    should_retry_same_account_output, strip_builtin_code_exec_tail,
     upload_turn_media_for_candidate_detailed, wait_acquire_account_slot,
 };
 
@@ -156,16 +156,23 @@ pub async fn execute_chat_turn(
                                     uploaded_media = Some(res);
                                 }
                                 Err(e) => {
-                                    record_account_turn_failure(
+                                    record_account_turn_failure_for_model(
                                         store_mu,
                                         accounts_mu,
                                         &candidate.id,
+                                        normalized.model.id,
+                                        serving_cred_gen,
                                         &e,
                                     );
-                                    pool.stats().record_provider_failure(
+                                    pool.stats().record_provider_failure_for_generation(
                                         &candidate.id,
                                         normalized.model.id,
                                         &e,
+                                        crate::gateway::account_meta::credential_generation_is_live(
+                                            accounts_mu,
+                                            &candidate.id,
+                                            serving_cred_gen,
+                                        ),
                                     );
                                     let retryable = should_failover_fault(&pool.policy, &e);
                                     prev_failed = Some((candidate.id.clone(), e.code.clone()));
@@ -252,16 +259,23 @@ pub async fn execute_chat_turn(
                                 {
                                     open_fallback_text = Some(saved);
                                 } else {
-                                    record_account_turn_failure(
+                                    record_account_turn_failure_for_model(
                                         store_mu,
                                         accounts_mu,
                                         &candidate.id,
+                                        normalized.model.id,
+                                        serving_cred_gen,
                                         &e,
                                     );
-                                    pool.stats().record_provider_failure(
+                                    pool.stats().record_provider_failure_for_generation(
                                         &candidate.id,
                                         normalized.model.id,
                                         &e,
+                                        crate::gateway::account_meta::credential_generation_is_live(
+                                            accounts_mu,
+                                            &candidate.id,
+                                            serving_cred_gen,
+                                        ),
                                     );
                                     let retryable = should_failover_fault(&pool.policy, &e);
                                     prev_failed = Some((candidate.id.clone(), e.code.clone()));
@@ -768,10 +782,15 @@ pub async fn execute_chat_turn(
                             acct_slot = Some(slot);
                             continue;
                         }
-                        pool.stats().record_provider_failure(
+                        pool.stats().record_provider_failure_for_generation(
                             &candidate.id,
                             normalized.model.id,
                             &e,
+                            crate::gateway::account_meta::credential_generation_is_live(
+                                accounts_mu,
+                                &candidate.id,
+                                serving_cred_gen,
+                            ),
                         );
                         prev_failed = Some((candidate.id.clone(), e.code.clone()));
                         retained.record(e, Some(candidate.id.clone()), true);

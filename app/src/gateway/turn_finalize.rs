@@ -885,8 +885,13 @@ pub(crate) fn record_stream_account_failure(
         credential_generation,
         err,
     );
+    let generation_live = crate::gateway::account_meta::credential_generation_is_live(
+        accounts_mu,
+        account_id,
+        credential_generation,
+    );
     pool.stats()
-        .record_provider_failure(account_id, model_id, err);
+        .record_provider_failure_for_generation(account_id, model_id, err, generation_live);
 }
 
 #[cfg(test)]

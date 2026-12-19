@@ -222,6 +222,16 @@ impl RequestTimings {
         }
     }
 
+    pub fn finish_attempt_result(&mut self, ok: bool, partial_fallback: bool) {
+        self.finish_attempt(Some(if !ok {
+            "error"
+        } else if partial_fallback {
+            "partial"
+        } else {
+            "ok"
+        }));
+    }
+
     pub fn finish_attempt(&mut self, outcome: Option<&'static str>) {
         let Some(cur) = self.current.take() else {
             return;
@@ -303,6 +313,19 @@ mod tests {
         let snap = timings.snapshot();
         assert_eq!(snap.first_verified_text_ms, Some(70));
         assert_eq!(snap.attempts[1].first_verified_text_ms, None);
+
+        // A streaming partial fallback keeps the adopted initial attempt timing over continuation text.
+        let mut timings = RequestTimings::start(start);
+        timings.begin_attempt_at(start + Duration::from_millis(20));
+        timings.record_first_verified_text_at(start + Duration::from_millis(70));
+        timings.finish_attempt(Some("continuation"));
+        timings.begin_attempt_at(start + Duration::from_millis(200));
+        timings.record_first_verified_text_at(start + Duration::from_millis(240));
+        timings.adopt_last_attempt_text_source();
+        timings.finish_attempt_result(true, true);
+        let snap = timings.snapshot();
+        assert_eq!(snap.first_verified_text_ms, Some(70));
+        assert_eq!(snap.attempts[1].outcome, Some("partial"));
 
         // A retry that emits shorter text before failing still delivers the first attempt's text.
         let mut timings = RequestTimings::start(start);

@@ -25,7 +25,10 @@ use crate::wire::robin::{
 };
 
 mod cooldown;
-pub(crate) use cooldown::{record_account_turn_failure, record_account_turn_failure_for_model};
+pub(crate) use cooldown::{
+    credential_generation_is_live, record_account_turn_failure,
+    record_account_turn_failure_for_model,
+};
 
 #[derive(Debug, Clone)]
 pub struct QuotaRefreshJob {

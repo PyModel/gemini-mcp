@@ -575,9 +575,15 @@ impl AdmissionQueue {
         })
     }
 
-    /// Attempts to acquire a slot immediately without waiting or barging ahead of queued callers.
-    #[must_use]
-    pub(crate) fn try_acquire_now(&self, max_concurrent: u64) -> Option<OwnedActiveGuard> {
+    /// Attempts to acquire a slot immediately without waiting or barging ahead of queued callers,
+    /// tracking `session_group` against the effective per-session cap through the guard lifetime.
+    pub(crate) fn try_acquire_now_grouped(
+        &self,
+        owner: &str,
+        session_group: Option<&str>,
+        max_concurrent: u64,
+        max_concurrent_per_session: u64,
+    ) -> Result<OwnedActiveGuard, GatewayFault> {
         let req_cap = max_concurrent.max(1);
         let mut state = self
             .inner
@@ -589,18 +595,26 @@ impl AdmissionQueue {
             self.inner.max_concurrent.store(cap, Ordering::Release);
         }
         if self.inner.shutting_down.load(Ordering::Acquire) {
-            return None;
+            return Err(shutdown_fault());
         }
         self.inner.dispatch_waiters_locked(&mut state, cap);
         if state.has_ungated_waiter() {
-            return None;
+            return Err(busy_fault());
+        }
+        let group_key = session_group.map(|group| format!("{owner}#{group}"));
+        if !state.group_has_room(group_key.as_deref(), max_concurrent_per_session) {
+            self.inner
+                .total_session_limited
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(session_limit_fault());
         }
         let active = self.inner.active.load(Ordering::Acquire);
         if active < cap {
+            state.group_acquire(group_key.as_deref());
             self.inner.active.fetch_add(1, Ordering::AcqRel);
-            Some(OwnedActiveGuard::new(Arc::clone(&self.inner), None))
+            Ok(OwnedActiveGuard::new(Arc::clone(&self.inner), group_key))
         } else {
-            None
+            Err(busy_fault())
         }
     }
 

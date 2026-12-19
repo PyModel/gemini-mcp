@@ -278,6 +278,46 @@ async fn mcp_and_media_routes_enforce_the_session_group_cap() {
     .unwrap();
     assert!(mcp_text.contains("SESSION_CONCURRENCY_LIMIT"), "{mcp_text}");
 
+    let task = gw
+        .handle_with_remote(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("Host", HOST)
+                .header("Authorization", format!("Bearer {key}"))
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .header("MCP-Protocol-Version", "2025-11-25")
+                .header("x-opencode-session-id", "ses_parent")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0", "id": 42, "method": "tools/call",
+                        "params": {
+                            "name": "gemini_task_start",
+                            "arguments": { "prompt": "FAST", "model": "gemini-neon", "wait_seconds": 1 }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+            LO,
+        )
+        .await;
+    assert_eq!(task.status(), StatusCode::OK);
+    let task_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(task.into_body(), 65_536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let record = &task_json["result"]["structuredContent"];
+    assert_eq!(record["status"], json!("failed"), "{task_json}");
+    assert_eq!(
+        record["errorCode"],
+        json!("SESSION_CONCURRENCY_LIMIT"),
+        "{task_json}"
+    );
+
     let media = gw
         .handle_with_remote(
             Request::builder()

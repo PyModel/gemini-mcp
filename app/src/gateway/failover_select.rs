@@ -788,6 +788,64 @@ mod tests {
     }
 
     #[test]
+    fn quota_refill_scope_future_clock_clamp_and_refill_evidence() {
+        let now = crate::gateway::state::now_ms();
+        let iso = |secs: i64| {
+            crate::gateway::telemetry::format_unix_secs_iso(
+                u64::try_from(i64::try_from(now / 1_000).unwrap() + secs).unwrap(),
+            )
+        };
+        // Unrecognized featureMode is never treated as an account-wide refill.
+        let odd = serde_json::json!({
+            "refillsUpdatedAt": iso(0),
+            "refills": [{"featureMode": 999, "refillAt": iso(7_200)}]
+        });
+        let (account_wait, scoped_wait) =
+            crate::gateway::pool::failure_cooldown_wait_ms(true, Some(&odd), Some(3), None, 0, now);
+        assert_eq!(account_wait, 15_000);
+        assert_eq!(scoped_wait, None);
+        assert_eq!(
+            crate::gateway::pool::quota_refills_future_ms(Some(&odd), Some(3), now),
+            None
+        );
+
+        // Future-dated observations are clamped to the routing clock before the 24h cap.
+        let future_obs = serde_json::json!({
+            "refillsUpdatedAt": iso(86_400),
+            "refills": [{"featureMode": 3, "refillAt": iso(172_800)}]
+        });
+        let deadline =
+            crate::gateway::pool::quota_refills_future_ms(Some(&future_obs), Some(3), now)
+                .expect("bounded future refill");
+        let expected = now + crate::gateway::pool::QUOTA_REFILL_MAX_COOLDOWN_MS;
+        assert!(
+            deadline.abs_diff(expected) <= 1_500,
+            "{deadline} vs {expected}"
+        );
+
+        // A refill-only update for another mode must not revive an expired zero balance.
+        let prior = serde_json::json!({
+            "source": "official", "status": "ok",
+            "updatedAt": iso(-7_200), "budgetsUpdatedAt": iso(-7_200),
+            "budgets": [{"available": 0.0, "max": 2_400.0, "remainingPercent": 0.0}],
+            "refillsUpdatedAt": iso(-7_200),
+            "refills": [{"featureMode": 3, "refillAt": iso(-3_600)}]
+        });
+        let incoming = serde_json::json!({
+            "source": "official", "status": "ok", "updatedAt": iso(0),
+            "budgets": [], "refillsUpdatedAt": iso(0),
+            "refills": [{"featureMode": 1, "refillAt": iso(3_600)}],
+            "remainingPercent": null, "usageRows": []
+        });
+        let merged = crate::wire::passive_quota::merge_quota_observation(Some(&prior), &incoming);
+        assert!(!crate::gateway::pool::quota_primary_budget_exhausted(
+            Some(&merged),
+            Some(3),
+            now,
+        ));
+    }
+
+    #[test]
     fn persisted_model_downgrade_cooldown_only_demotes_affected_model() {
         let now = crate::gateway::state::now_ms();
         let (dir, mut store) = temp_store("model-cool");

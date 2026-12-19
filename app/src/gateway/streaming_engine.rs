@@ -966,7 +966,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
         if partial_fallback {
             timings.adopt_last_attempt_text_source();
         }
-        timings.finish_attempt(Some(if result.is_ok() { "ok" } else { "error" }));
+        timings.finish_attempt_result(result.is_ok(), partial_fallback);
         finish_streaming_turn(
             &mut protocol,
             &sse,

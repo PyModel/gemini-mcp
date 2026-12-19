@@ -370,8 +370,11 @@ impl GatewayApp {
                         | "terms_required"
                 )
             });
+            let at_cap = self.pool.in_flight_count(id) >= self.pool.max_in_flight_per_account();
             let tier = if !eligible {
                 "excluded"
+            } else if at_cap {
+                "busy"
             } else if is_fallback {
                 "fallback"
             } else {
