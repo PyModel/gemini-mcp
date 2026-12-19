@@ -188,7 +188,7 @@ async fn main() {
 
     let result = loop {
         tokio::select! {
-            served = &mut serving => break served.map_err(|e| ("gateway.server_failed", format!("{:?}", e.kind()))),
+            served = &mut serving => break served.map_err(|e| ("gateway.server_failed", format!("{:?}", e.kind()), None)),
             sig = os_signals.wait_event() => {
                 match sig {
                     SignalEvent::Reload => {
@@ -203,8 +203,8 @@ async fn main() {
                         let _ = shutdown_tx.send(());
                         let r = match (signal, tokio::time::timeout(grace, serving).await) {
                             (Ok(()), Ok(Ok(()))) => Ok(()),
-                            (Err(e), _) | (Ok(()), Ok(Err(e))) => Err(("gateway.shutdown_failed", format!("{:?}", e.kind()))),
-                            (Ok(()), Err(_)) => Err(("gateway.shutdown_failed", "SHUTDOWN_TIMEOUT".to_string())),
+                            (Err(e), _) | (Ok(()), Ok(Err(e))) => Err(("gateway.shutdown_failed", format!("{:?}", e.kind()), None)),
+                            (Ok(()), Err(_)) => Err(("gateway.shutdown_failed", "SHUTDOWN_TIMEOUT".to_string(), Some(runtime.active_requests()))),
                         };
                         let rem = grace.saturating_sub(drain_start.elapsed());
                         if !rem.is_zero() {
@@ -220,8 +220,8 @@ async fn main() {
                 let _ = shutdown_tx.send(());
                 let r = match tokio::time::timeout(grace, serving).await {
                     Ok(Ok(())) => Ok(()),
-                    Ok(Err(e)) => Err(("gateway.shutdown_failed", format!("{:?}", e.kind()))),
-                    Err(_) => Err(("gateway.shutdown_failed", "SHUTDOWN_TIMEOUT".to_string())),
+                    Ok(Err(e)) => Err(("gateway.shutdown_failed", format!("{:?}", e.kind()), None)),
+                    Err(_) => Err(("gateway.shutdown_failed", "SHUTDOWN_TIMEOUT".to_string(), Some(runtime.active_requests()))),
                 };
                 let rem = grace.saturating_sub(drain_start.elapsed());
                 if !rem.is_zero() {
@@ -234,16 +234,21 @@ async fn main() {
 
     cli_daemon::remove_pid_record_if_pid(&data_dir, std::process::id());
     runtime.shutdown();
-    if let Err((event, code)) = result {
-        eprintln!(
-            "{}",
-            serde_json::json!({
-                "event": event, "code": code
-            })
-        );
+    if let Err((event, code, active)) = result {
+        eprintln!("{}", shutdown_failed_payload(event, &code, active));
         std::process::exit(1);
     }
     std::process::exit(0);
+}
+
+fn shutdown_failed_payload(event: &str, code: &str, active: Option<u64>) -> serde_json::Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert("event".into(), serde_json::Value::from(event));
+    payload.insert("code".into(), serde_json::Value::from(code));
+    if let Some(active) = active {
+        payload.insert("active".into(), serde_json::Value::from(active));
+    }
+    serde_json::Value::Object(payload)
 }
 
 struct OsSignals {
@@ -336,4 +341,19 @@ fn log_bind_failure(err: &std::io::Error, addr: SocketAddr) {
             "hint": hint,
         })
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_timeout_payload_reports_active_requests() {
+        let payload =
+            shutdown_failed_payload("gateway.shutdown_failed", "SHUTDOWN_TIMEOUT", Some(2));
+        assert_eq!(payload["code"], "SHUTDOWN_TIMEOUT");
+        assert_eq!(payload["active"], 2);
+        let other = shutdown_failed_payload("gateway.server_failed", "Other", None);
+        assert!(other.get("active").is_none());
+    }
 }

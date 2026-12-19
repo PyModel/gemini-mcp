@@ -29,6 +29,7 @@ pub struct ScriptReply {
     pub steps: Vec<Step>,
     pub trailer_status: String,
     pub initial_delay_ms: u64,
+    pub grpc_status_header: Option<String>,
 }
 
 impl ScriptReply {
@@ -38,6 +39,7 @@ impl ScriptReply {
             steps,
             trailer_status: "0".into(),
             initial_delay_ms: 0,
+            grpc_status_header: None,
         }
     }
 
@@ -47,6 +49,7 @@ impl ScriptReply {
             steps: Vec::new(),
             trailer_status: "0".into(),
             initial_delay_ms: 0,
+            grpc_status_header: None,
         }
     }
 }
@@ -140,11 +143,13 @@ pub async fn spawn_upstream(script: ScriptFn) -> (SocketAddr, Arc<Mutex<Vec<Capt
                             let _ = respond.send_response(resp, true);
                             return;
                         }
-                        let resp = Response::builder()
+                        let mut resp = Response::builder()
                             .status(200)
-                            .header("content-type", "application/grpc")
-                            .body(())
-                            .unwrap();
+                            .header("content-type", "application/grpc");
+                        if let Some(ref code) = reply.grpc_status_header {
+                            resp = resp.header("grpc-status", code);
+                        }
+                        let resp = resp.body(()).unwrap();
                         let Ok(mut send) = respond.send_response(resp, false) else {
                             return;
                         };

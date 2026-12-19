@@ -24,7 +24,7 @@ use crate::gateway::media_upload::{
 };
 use crate::gateway::pool::AccountPool;
 use crate::gateway::provider::{
-    UpstreamEndpoints, extract_grpc_message, extract_grpc_status_strict,
+    UpstreamEndpoints, UpstreamLogCtx, extract_grpc_message, extract_grpc_status_strict,
     map_grpc_status_with_message, open_h2_with_token_retry, record_account_turn_failure,
     record_account_turn_success, remaining_budget, send_h2_with_token_retry, should_failover_fault,
     upload_turn_media_for_candidate_detailed,
@@ -78,6 +78,7 @@ pub async fn execute_video_generation(
     env: &EnvSnapshot,
     req: &NormalizedVideoGenRequest,
     max_download_bytes: usize,
+    request_id: &str,
 ) -> Result<GeneratedVideo, GatewayFault> {
     let (candidates, profile, configured_timeout_ms) = {
         let store = store_mu.lock()?;
@@ -266,6 +267,8 @@ pub async fn execute_video_generation(
                         &rpc_url,
                         &wire,
                         open_budget,
+                        request_id,
+                        VIDEO_NATIVE_MODEL,
                         env,
                     )
                     .await
@@ -490,7 +493,15 @@ pub async fn execute_video_generation(
                         };
                         if grpc_code != 0 {
                             let msg = extract_grpc_message(&resp_headers, trailers.as_ref());
-                            let mapped = map_grpc_status_with_message(grpc_code, msg.as_deref());
+                            let mapped = map_grpc_status_with_message(
+                                grpc_code,
+                                msg.as_deref(),
+                                UpstreamLogCtx {
+                                    request_id,
+                                    account_id: &candidate.id,
+                                    model: VIDEO_NATIVE_MODEL,
+                                },
+                            );
                             if !committed
                                 && diag.frame_count == frames_before
                                 && !stale_blob_retried
@@ -619,6 +630,8 @@ pub async fn execute_video_generation(
                             &poll_url,
                             &poll_wire,
                             poll_budget,
+                            request_id,
+                            VIDEO_NATIVE_MODEL,
                             env,
                         )
                         .await
@@ -671,8 +684,16 @@ pub async fn execute_video_generation(
                                 &poll_resp.headers,
                                 poll_resp.trailers.as_ref(),
                             );
-                            return Err(map_grpc_status_with_message(gc, msg.as_deref())
-                                .with_generation_committed(true));
+                            return Err(map_grpc_status_with_message(
+                                gc,
+                                msg.as_deref(),
+                                UpstreamLogCtx {
+                                    request_id,
+                                    account_id: &candidate.id,
+                                    model: VIDEO_NATIVE_MODEL,
+                                },
+                            )
+                            .with_generation_committed(true));
                         }
                         let mut pbuf = poll_resp.body;
                         let pframes = decode_grpc_frames(&mut pbuf).map_err(|_| {

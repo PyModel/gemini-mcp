@@ -526,14 +526,16 @@ impl PassiveQuotaCollector {
     }
 
     pub fn persist(
-        self,
+        &mut self,
         store_mu: &std::sync::Mutex<crate::gateway::state::StateStore>,
         accounts_mu: &std::sync::Mutex<crate::gateway::accounts::AccountManager>,
         account_id: &str,
         expected_cred_gen: u64,
     ) {
-        if let Some(obs) = self.merged
-            && let (Ok(mut st), Ok(accts)) = (store_mu.lock(), accounts_mu.lock())
+        let Some(obs) = self.merged.take() else {
+            return;
+        };
+        if let (Ok(mut st), Ok(accts)) = (store_mu.lock(), accounts_mu.lock())
             && accts.credential_generation(account_id) == expected_cred_gen
         {
             accts.record_quota_deferred(&mut st, account_id, &obs);

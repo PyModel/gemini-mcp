@@ -331,6 +331,7 @@ impl GatewayApp {
             wire_bytes: prep.wire_bytes.clone(),
             base_user_text: &prep.base_user_text,
             media_items: &prep.media_items,
+            request_id: &prep.request_id,
             model_id: compiled.normalized.model.id,
             mode_category: compiled.normalized.model.mode_category,
             thinking_level: compiled.normalized.thinking_level,

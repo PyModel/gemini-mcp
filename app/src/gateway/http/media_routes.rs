@@ -79,6 +79,7 @@ impl GatewayApp {
             &self.endpoints,
             &self.env,
             &req,
+            &req_id,
         )
         .await
         {
@@ -197,6 +198,7 @@ impl GatewayApp {
             &self.endpoints,
             &self.env,
             &req,
+            &req_id,
         )
         .await
         {
@@ -325,6 +327,7 @@ impl GatewayApp {
             &self.env,
             &req,
             MAX_HTTP_JSON_VIDEO_BYTES,
+            &req_id,
         )
         .await
         {

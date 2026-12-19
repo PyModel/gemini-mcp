@@ -569,6 +569,12 @@ impl GatewayApp {
             .map_or_else(|_| StateStore::default_directory(), |s| s.directory.clone())
     }
 
+    /// Returns the number of requests currently holding an admission slot.
+    #[must_use]
+    pub fn active_requests(&self) -> u64 {
+        self.metrics.active.load(Ordering::Acquire)
+    }
+
     /// Returns `true` when there are zero in-flight requests and no non-probe activity has
     /// occurred for at least `idle_for` (`G-16` `--idle-timeout`).
     #[must_use]

@@ -22,7 +22,7 @@ use crate::gateway::media_turn::{
     BackgroundCleanupGuard, scan_remaining_frames_for_conv_id, spawn_detached_idle_cid_cleanup,
 };
 use crate::gateway::provider::{
-    OpenedCandidateStream, OutputVerifyInput, StreamOpenContext, TurnWireBudget,
+    OpenedCandidateStream, OutputVerifyInput, StreamOpenContext, TurnWireBudget, UpstreamLogCtx,
     should_failover_fault, verify_native_output,
 };
 use crate::gateway::request_timings::RequestTimings;
@@ -321,6 +321,9 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                             attribution: attribution.as_deref(),
                                             text: decoded.text.as_deref().unwrap_or(""),
                                             refused,
+                                            request_id: Some(&request_id),
+                                            account_id: Some(&account_id),
+                                            model: Some(normalized.model.id),
                                         })
                                     {
                                         stream_err = Some(e);
@@ -569,6 +572,11 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                     &mut completed,
                     &mut stream_err,
                     guard,
+                    UpstreamLogCtx {
+                        request_id: &request_id,
+                        account_id: &account_id,
+                        model: normalized.model.id,
+                    },
                 )
                 .await;
             }
@@ -583,6 +591,9 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                 attribution: attribution.as_deref(),
                 text: &final_text,
                 refused,
+                request_id: Some(&request_id),
+                account_id: Some(&account_id),
+                model: Some(normalized.model.id),
             };
             salvage_or_verify_output(
                 &mut stream_err,
@@ -621,6 +632,8 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                 token_endpoint: &token_endpoint,
                 rpc_url: &rpc_url,
                 grpc_timeout,
+                request_id: &request_id,
+                model_id: normalized.model.id,
                 env: &env_bg,
             };
             if let Some(ref mut guard) = cleanup_guard {
@@ -685,6 +698,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                     && !remaining_cands.is_empty()
                     && pool_bg.has_free_candidate(remaining_cands);
                 if has_alt {
+                    passive_quota.persist(&store_mu, &accounts_mu, &account_id, serving_cred_gen);
                     timings.finish_attempt(Some("failover"));
                     acct_slot = None;
                     if is_transport {
@@ -701,6 +715,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                         wire_bytes: wire_bytes.clone(),
                         base_user_text: &base_user_text,
                         media_items: &media_items,
+                        request_id: &request_id,
                         model_id: normalized.model.id,
                         mode_category: normalized.model.mode_category,
                         thinking_level: normalized.thinking_level,
@@ -762,6 +777,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                         }
                     }
                 }
+                passive_quota.persist(&store_mu, &accounts_mu, &account_id, serving_cred_gen);
                 match try_pre_output_same_account_retry(
                     err,
                     &pool_bg,
@@ -935,7 +951,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             partial_err.as_ref(),
             !matches!(protocol, StreamProtocol::OpenAiChat { .. }),
         );
-        if result.is_ok() && !partial_fallback {
+        if !partial_fallback || result.is_err() {
             passive_quota.persist(&store_mu, &accounts_mu, &account_id, serving_cred_gen);
         }
         let total_retries = sum_stream_retries(&[

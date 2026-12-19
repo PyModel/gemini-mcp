@@ -180,6 +180,7 @@ pub(crate) async fn run_prepared_mcp_tool(
         Ok(())
     };
 
+    let media_request_id = format!("req_{}", crate::gateway::state::random_hex(12));
     match prepared {
         PreparedMcpTool::Chat {
             chat_body,
@@ -347,6 +348,7 @@ pub(crate) async fn run_prepared_mcp_tool(
                 &endpoints,
                 &env,
                 &req,
+                &media_request_id,
             ))
             .await
             {
@@ -399,6 +401,7 @@ pub(crate) async fn run_prepared_mcp_tool(
                 &env,
                 &req,
                 Some(MAX_HTTP_MCP_INLINE_MUSIC_BYTES),
+                &media_request_id,
             ))
             .await
             {
@@ -461,6 +464,7 @@ pub(crate) async fn run_prepared_mcp_tool(
                 &env,
                 &req,
                 MAX_HTTP_MCP_INLINE_VIDEO_BYTES,
+                &media_request_id,
             ))
             .await
             {

@@ -407,6 +407,8 @@ pub(crate) struct StreamReopenCtx<'a> {
     pub token_endpoint: &'a str,
     pub rpc_url: &'a Url,
     pub grpc_timeout: Duration,
+    pub request_id: &'a str,
+    pub model_id: &'a str,
     pub env: &'a EnvSnapshot,
 }
 
@@ -445,6 +447,8 @@ pub(crate) async fn sleep_and_reopen_stream(
                 wire_bytes,
                 budget,
                 rc.grpc_timeout,
+                rc.request_id,
+                rc.model_id,
                 rc.env,
             ),
             rc.keepalive_interval,
@@ -665,6 +669,8 @@ pub(crate) async fn reopen_stream_with_prompt(
                 Bytes::from(rebuilt),
                 budget,
                 rc.grpc_timeout,
+                rc.request_id,
+                rc.model_id,
                 rc.env,
             ),
             rc.keepalive_interval,

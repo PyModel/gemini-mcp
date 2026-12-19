@@ -879,6 +879,15 @@ pub(crate) async fn finish_streaming_turn(
     revisions: u32,
     timings: Option<RequestTimingsSnapshot>,
 ) {
+    if result.is_ok()
+        && !partial_fallback
+        && let Some(head_ms) = timings
+            .as_ref()
+            .and_then(|t| t.attempts.last())
+            .and_then(|a| a.open_to_headers_ms)
+    {
+        pool_bg.stats().record_head(&account_id, model_id, head_ms);
+    }
     match &result {
         Ok(_) => record_completed_turn_account(
             store_mu,

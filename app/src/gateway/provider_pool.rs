@@ -205,6 +205,8 @@ pub(crate) async fn open_h2_with_token_retry(
     rpc_url: &Url,
     wire_bytes: &[u8],
     timeout: Duration,
+    request_id: &str,
+    model_id: &str,
     env: &EnvSnapshot,
 ) -> Result<H2Stream, GatewayFault> {
     open_h2_with_token_retry_bytes(
@@ -215,6 +217,8 @@ pub(crate) async fn open_h2_with_token_retry(
         rpc_url,
         Bytes::copy_from_slice(wire_bytes),
         timeout,
+        request_id,
+        model_id,
         env,
     )
     .await
@@ -234,6 +238,8 @@ pub(crate) async fn open_h2_with_token_retry_bytes(
     rpc_url: &Url,
     wire_bytes: Bytes,
     timeout: Duration,
+    request_id: &str,
+    model_id: &str,
     env: &EnvSnapshot,
 ) -> Result<H2Stream, GatewayFault> {
     open_h2_with_token_retry_stream(
@@ -245,6 +251,8 @@ pub(crate) async fn open_h2_with_token_retry_bytes(
         wire_bytes,
         timeout,
         timeout,
+        request_id,
+        model_id,
         env,
     )
     .await
@@ -265,6 +273,8 @@ pub(crate) async fn open_h2_with_token_retry_stream(
     wire_bytes: Bytes,
     timeout: Duration,
     grpc_timeout: Duration,
+    request_id: &str,
+    model_id: &str,
     env: &EnvSnapshot,
 ) -> Result<H2Stream, GatewayFault> {
     let deadline = Instant::now() + timeout;
@@ -321,7 +331,11 @@ pub(crate) async fn open_h2_with_token_retry_stream(
             && code != 0
         {
             let msg = extract_grpc_message(&stream.headers, None);
-            return Err(map_grpc_status_with_message(code, msg.as_deref()));
+            return Err(map_grpc_status_with_message(
+                code,
+                msg.as_deref(),
+                UpstreamLogCtx::new(request_id, &candidate.id, model_id),
+            ));
         }
         return Ok(stream);
     }
@@ -337,6 +351,8 @@ pub(crate) async fn send_h2_with_token_retry(
     rpc_url: &Url,
     wire_bytes: &[u8],
     timeout: Duration,
+    request_id: &str,
+    model_id: &str,
     env: &EnvSnapshot,
 ) -> Result<crate::wire::transport::H2UnaryResponse, GatewayFault> {
     let deadline = Instant::now() + timeout;
@@ -391,7 +407,11 @@ pub(crate) async fn send_h2_with_token_retry(
             Some(0) => return Ok(resp),
             Some(code) => {
                 let msg = extract_grpc_message(&resp.headers, resp.trailers.as_ref());
-                return Err(map_grpc_status_with_message(code, msg.as_deref()));
+                return Err(map_grpc_status_with_message(
+                    code,
+                    msg.as_deref(),
+                    UpstreamLogCtx::new(request_id, &candidate.id, model_id),
+                ));
             }
             None => return Err(GatewayFault::new("NATIVE_INVALID_STATUS", 502)),
         }
@@ -415,6 +435,7 @@ pub(crate) struct StreamOpenContext<'a> {
     pub wire_bytes: Bytes,
     pub base_user_text: &'a str,
     pub media_items: &'a [ExtractedMediaItem],
+    pub request_id: &'a str,
     pub model_id: &'a str,
     pub mode_category: u8,
     pub thinking_level: u8,
@@ -603,6 +624,8 @@ pub(crate) async fn open_streaming_candidate(
                     wire_for_cand,
                     step_budget,
                     grpc_timeout,
+                    ctx.request_id,
+                    ctx.model_id,
                     ctx.env,
                 )
                 .await
@@ -661,15 +684,6 @@ pub(crate) async fn open_streaming_candidate(
             match open_res {
                 Ok(stream) => {
                     let headers_at = Instant::now();
-                    let head_ms = u64::try_from(
-                        headers_at
-                            .saturating_duration_since(open_started)
-                            .as_millis(),
-                    )
-                    .unwrap_or(u64::MAX);
-                    ctx.pool
-                        .stats()
-                        .record_head(&candidate.id, ctx.model_id, head_ms);
                     return Ok(OpenedCandidateStream {
                         candidate_idx: idx,
                         candidate: candidate.clone(),
@@ -900,7 +914,7 @@ pub(crate) fn extract_grpc_message(
     Some(crate::gateway::mcp_tasks::redact_diagnostic(&trimmed))
 }
 
-pub(crate) use crate::gateway::failover_select::map_grpc_status_with_message;
+pub(crate) use crate::gateway::failover_select::{UpstreamLogCtx, map_grpc_status_with_message};
 
 pub(crate) use crate::gateway::turn_finalize::{remaining_budget, resolve_post_text_idle_timeout};
 

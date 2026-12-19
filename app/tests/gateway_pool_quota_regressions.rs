@@ -12,12 +12,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use bytes::Bytes;
+use gemini_gateway::gateway::accounts::AccountManager;
 use gemini_gateway::gateway::admission::AdmissionQueue;
 use gemini_gateway::gateway::environment::EnvSnapshot;
+use gemini_gateway::gateway::error::GatewayFault;
 use gemini_gateway::gateway::pool::PoolPolicy;
 use gemini_gateway::gateway::session_affinity::{
     SessionAffinityTable, parse_explicit_session_id, resolve_request_session_id,
 };
+use gemini_gateway::gateway::state::{OpenMode, StateStore, now_ms};
+use gemini_gateway::gateway::telemetry::format_unix_secs_iso;
 use gemini_gateway::wire::passive_quota::decode_passive_quota_fields;
 use gemini_gateway::wire::protobuf::{length_delimited, parse, varint_field};
 use http::Response;
@@ -303,4 +307,83 @@ async fn empty_pool_returns_503_and_admin_quota_trigger_and_delete_cleanup() {
         )
         .await;
     assert_eq!(del.status(), StatusCode::OK);
+}
+
+#[test]
+fn quota_failure_cooldown_tracks_future_refill_and_reaches_cap() {
+    let dir = TempDir::new("quota-cooldown");
+    let state_dir = dir.path().join("state");
+    let mut store = StateStore::open(&state_dir, None, OpenMode::CreateIfMissing).unwrap();
+    store.ensure_initialized().unwrap();
+    let now = now_ms();
+    let refill_iso = format_unix_secs_iso(now / 1_000 + 3_600);
+    store.data.accounts = vec![
+        json!({
+            "id": "acct_refill",
+            "enabled": true,
+            "refreshToken": "rt1",
+            "quota": {"refills": [{"featureMode": 3, "refillAt": refill_iso}]}
+        }),
+        json!({
+            "id": "acct_capped",
+            "enabled": true,
+            "refreshToken": "rt2",
+            "failCount": 5
+        }),
+    ];
+    store.save().unwrap();
+    let accts = AccountManager::default();
+    accts
+        .record_account_failure(
+            &mut store,
+            "acct_refill",
+            &GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429),
+        )
+        .unwrap();
+    let refill_cd = store.data.accounts[0]["cooldownUntil"].as_u64().unwrap();
+    assert!(
+        refill_cd > now + 3_500_000,
+        "expected refillAt cooldown, got {refill_cd} vs {now}"
+    );
+
+    let before = now_ms();
+    accts
+        .record_account_failure(
+            &mut store,
+            "acct_capped",
+            &GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429),
+        )
+        .unwrap();
+    let capped_cd = store.data.accounts[1]["cooldownUntil"].as_u64().unwrap();
+    assert!(
+        capped_cd >= before + 299_000 && capped_cd <= now_ms() + 300_000,
+        "expected 300000ms quota cap, got {capped_cd} vs {before}"
+    );
+}
+
+#[test]
+fn model_downgrade_persists_bounded_per_model_cooldown_across_reload() {
+    let dir = TempDir::new("model-downgrade");
+    let state_dir = dir.path().join("state");
+    let mut store = StateStore::open(&state_dir, None, OpenMode::CreateIfMissing).unwrap();
+    store.ensure_initialized().unwrap();
+    store.data.accounts = vec![json!({
+        "id": "acct_1",
+        "enabled": true,
+        "refreshToken": "rt1"
+    })];
+    store.save().unwrap();
+    let accts = AccountManager::default();
+    let before = now_ms();
+    accts
+        .record_model_downgrade(&mut store, "acct_1", "gemini-neon")
+        .unwrap();
+    let reloaded = StateStore::open(&state_dir, None, OpenMode::OpenExisting).unwrap();
+    let entry = &reloaded.data.accounts[0]["modelStates"]["gemini-neon"];
+    assert_eq!(entry["lastErrorCode"], "MODEL_DOWNGRADE_REJECTED");
+    let cd = entry["cooldownUntil"].as_u64().unwrap();
+    assert!(
+        cd >= before + 299_000 && cd <= now_ms() + 300_000,
+        "expected bounded per-model cooldown, got {cd} vs {before}"
+    );
 }

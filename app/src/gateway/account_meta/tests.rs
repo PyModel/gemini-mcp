@@ -1,0 +1,65 @@
+use super::*;
+use crate::gateway::state::{OpenMode, random_hex};
+
+#[tokio::test]
+async fn poisoned_store_reports_failed_refresh_without_reading_accounts() {
+    let directory = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(random_hex(16));
+    let store = Arc::new(Mutex::new(
+        StateStore::open(&directory, None, OpenMode::OpenExisting).unwrap(),
+    ));
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = store.lock().unwrap();
+        panic!("simulate an interrupted state update");
+    }));
+    assert!(poisoned.is_err() && store.is_poisoned());
+
+    let (updated, failed, results) = refresh_all_accounts_metadata(
+        &store,
+        &Arc::new(Mutex::new(AccountManager::default())),
+        &UpstreamEndpoints::default(),
+        &EnvSnapshot::default(),
+    )
+    .await;
+
+    assert_eq!((updated, failed), (0, 1));
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["status"], "failed");
+    assert_eq!(results[0]["code"], "INTERNAL_ERROR");
+    assert!(store.is_poisoned());
+}
+
+#[test]
+fn stale_turn_success_does_not_promote_reconnected_credentials() {
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("gm-token-bind-{}", random_hex(8)));
+    let mut store = StateStore::open(&dir, None, OpenMode::CreateIfMissing).unwrap();
+    store.ensure_initialized().unwrap();
+    store.data.accounts.push(json!({
+        "id": "acct_reconn",
+        "enabled": true,
+        "refreshToken": "rt_new",
+        "terms": { "status": "unknown" }
+    }));
+    store.save().unwrap();
+    let accts = AccountManager::default();
+    // Stale turn using old refresh token must NOT mark new credentials accepted.
+    accts
+        .record_account_success_for_token(&mut store, "acct_reconn", Some("rt_old"))
+        .unwrap();
+    assert_eq!(store.data.accounts[0]["terms"]["status"], json!("unknown"));
+    // Matching refresh token promotes cleanly.
+    accts
+        .record_account_success_for_token(&mut store, "acct_reconn", Some("rt_new"))
+        .unwrap();
+    assert_eq!(store.data.accounts[0]["terms"]["status"], json!("accepted"));
+    assert_eq!(
+        store.data.accounts[0]["terms"]["source"],
+        json!("upstream_verified")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

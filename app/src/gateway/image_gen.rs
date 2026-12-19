@@ -29,10 +29,10 @@ use crate::gateway::media_upload::{
 };
 use crate::gateway::pool::{AccountPool, CandidateSelectionOpts, TierOrder};
 use crate::gateway::provider::{
-    CandidateAccount, UpstreamEndpoints, extract_grpc_message, extract_grpc_status_strict,
-    map_grpc_status_with_message, open_h2_with_token_retry, record_account_turn_failure,
-    record_account_turn_success, remaining_budget, should_failover_fault,
-    upload_turn_media_for_candidate_detailed,
+    CandidateAccount, UpstreamEndpoints, UpstreamLogCtx, extract_grpc_message,
+    extract_grpc_status_strict, map_grpc_status_with_message, open_h2_with_token_retry,
+    record_account_turn_failure, record_account_turn_success, remaining_budget,
+    should_failover_fault, upload_turn_media_for_candidate_detailed,
 };
 use crate::gateway::provider_pool::eligible_candidates_with_opts;
 use crate::gateway::state::StateStore;
@@ -149,6 +149,10 @@ async fn retry_stale_blob_upload(
 /// Executes `/v1/images/generations` and MCP `gemini_generate_image` via streaming HTTP/2
 /// `ProcessQuery`, with `complete_grace`/`asset_idle` stall recovery, shared I2I upload cache,
 /// and strict `generation_committed` retry boundaries.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "media pipeline threads the HTTP request id into structured upstream logs"
+)]
 pub async fn execute_image_generation(
     store_mu: &Mutex<StateStore>,
     accounts_mu: &Mutex<AccountManager>,
@@ -157,6 +161,7 @@ pub async fn execute_image_generation(
     endpoints: &UpstreamEndpoints,
     env: &EnvSnapshot,
     req: &NormalizedImageGenRequest,
+    request_id: &str,
 ) -> Result<GeneratedImage, GatewayFault> {
     let (routing_model, mode_category, thinking_level, smart_model_selection) =
         image_model_spec(&req.model);
@@ -345,6 +350,8 @@ pub async fn execute_image_generation(
                         &rpc_url,
                         &wire_bytes,
                         open_budget,
+                        request_id,
+                        routing_model,
                         env,
                     )
                     .await;
@@ -484,7 +491,15 @@ pub async fn execute_image_generation(
                         if grpc_code != 0 {
                             let msg =
                                 extract_grpc_message(&resp_headers, consumed.trailers.as_ref());
-                            let mapped = map_grpc_status_with_message(grpc_code, msg.as_deref());
+                            let mapped = map_grpc_status_with_message(
+                                grpc_code,
+                                msg.as_deref(),
+                                UpstreamLogCtx {
+                                    request_id,
+                                    account_id: &candidate.id,
+                                    model: routing_model,
+                                },
+                            );
                             // Pre-frame gRPC trailer stale-blob rejection -> evict cache and retry upload once.
                             if !turn_committed
                                 && diag.frame_count == frames_before

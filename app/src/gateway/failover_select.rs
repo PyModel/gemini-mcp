@@ -6,6 +6,25 @@
 
 use crate::gateway::error::GatewayFault;
 
+/// Structured metadata attached to upstream gRPC error logs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UpstreamLogCtx<'a> {
+    pub request_id: &'a str,
+    pub account_id: &'a str,
+    pub model: &'a str,
+}
+
+impl<'a> UpstreamLogCtx<'a> {
+    #[must_use]
+    pub(crate) const fn new(request_id: &'a str, account_id: &'a str, model: &'a str) -> Self {
+        Self {
+            request_id,
+            account_id,
+            model,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct RetainedAttempt {
     fault: GatewayFault,
@@ -121,8 +140,8 @@ fn should_replace(
     next: &GatewayFault,
     next_opened: bool,
 ) -> bool {
-    if next.code == "NATIVE_TURN_TIMEOUT" && !is_specific_upstream_verdict(&prev.code) {
-        return true;
+    if next.code == "NATIVE_TURN_TIMEOUT" {
+        return next_opened || !is_specific_upstream_verdict(&prev.code);
     }
     if next_opened != prev_opened {
         return next_opened;
@@ -162,7 +181,11 @@ fn is_secondary_transport_fault(code: &str) -> bool {
     )
 }
 
-pub(crate) fn map_grpc_status_with_message(code: u32, message: Option<&str>) -> GatewayFault {
+pub(crate) fn map_grpc_status_with_message(
+    code: u32,
+    message: Option<&str>,
+    log_ctx: UpstreamLogCtx<'_>,
+) -> GatewayFault {
     let fault = match code {
         7 | 16 => GatewayFault::new("NATIVE_PERMISSION_OR_AUTH", 403),
         8 => GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429),
@@ -179,19 +202,26 @@ pub(crate) fn map_grpc_status_with_message(code: u32, message: Option<&str>) -> 
         1 => GatewayFault::new("REQUEST_CANCELLED", 499),
         _ => GatewayFault::new("NATIVE_TURN_FAILED", 502),
     };
-    if let Some(m) = message {
-        eprintln!(
-            "upstream.grpc_error grpc_status={code} fault={} msg={}",
-            fault.code,
-            crate::gateway::redact::escape_controls(m)
-        );
-    } else {
-        eprintln!(
-            "upstream.grpc_error grpc_status={code} fault={}",
-            fault.code
-        );
-    }
+    eprintln!("{}", grpc_error_event(code, &fault, message, log_ctx));
     fault.with_upstream_response()
+}
+
+fn grpc_error_event(
+    code: u32,
+    fault: &GatewayFault,
+    message: Option<&str>,
+    log_ctx: UpstreamLogCtx<'_>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "event": "upstream.grpc_error",
+        "at": crate::gateway::telemetry::now_iso(),
+        "fault": fault.code,
+        "grpc_status": code,
+        "request_id": log_ctx.request_id,
+        "account_id": log_ctx.account_id,
+        "model": log_ctx.model,
+        "message": message.map(crate::gateway::redact::escape_controls),
+    })
 }
 
 /// Selects and ranks candidate accounts under full routing options (tier order, quality, affinity).
@@ -260,6 +290,23 @@ pub(crate) fn eligible_candidates_with_opts(
         let tier_rank = opts.prefer_tier_order.map_or(0, |o| o.rank(acc));
         let terms_blocked = acc.pointer("/terms/status").and_then(Value::as_str) == Some("error");
         let mid = model_id.unwrap_or("");
+        let feature_mode = crate::openai::models::lookup_native_model(mid).map(|s| s.mode_category);
+        let quota_refill_ms =
+            crate::gateway::pool::quota_refills_future_ms(acc.get("quota"), feature_mode, now);
+        let quota_exhausted =
+            crate::gateway::pool::quota_primary_budget_exhausted(acc.get("quota"));
+        let model_cooldown_until = if mid.is_empty() {
+            0
+        } else {
+            acc.get("modelStates")
+                .and_then(|m| m.get(mid))
+                .and_then(|s| s.get("cooldownUntil"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        let effective_cooldown = cooldown_until
+            .max(quota_refill_ms.unwrap_or(0))
+            .max(model_cooldown_until);
         let at_cap =
             forced_id.is_none() && pool.in_flight_count(id) >= pool.max_in_flight_per_account();
         let is_paced = forced_id.is_none() && !mid.is_empty() && pool.stats().is_paced(id, mid);
@@ -270,13 +317,17 @@ pub(crate) fn eligible_candidates_with_opts(
             refresh_token: rt.to_string(),
             direct_access_token: direct,
             priority,
-            cooldown_until,
+            cooldown_until: effective_cooldown,
         };
         if at_cap {
             busy.push((tier_rank, cand));
             continue;
         }
-        if (cooldown_until > now || terms_blocked || is_paced || is_downgrade_cool)
+        if (effective_cooldown > now
+            || terms_blocked
+            || is_paced
+            || is_downgrade_cool
+            || quota_exhausted)
             && forced_id.is_none()
         {
             cooling.push((tier_rank, cand));
@@ -390,5 +441,169 @@ mod tests {
         );
         assert_eq!(resolved.code, "NATIVE_QUOTA_EXHAUSTED");
         assert_eq!(active, "a1");
+    }
+
+    #[test]
+    fn post_open_turn_timeout_replaces_earlier_quota_verdict() {
+        let mut ret = FailedAttemptRetention::new();
+        ret.record(
+            GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429),
+            Some("a1".into()),
+            true,
+        );
+        ret.record(
+            GatewayFault::new("NATIVE_TURN_TIMEOUT", 504),
+            Some("a2".into()),
+            true,
+        );
+        let (fault, acct) = ret.into_pair(None);
+        assert_eq!(fault.code, "NATIVE_TURN_TIMEOUT");
+        assert_eq!(acct.as_deref(), Some("a2"));
+
+        let mut pre_open = FailedAttemptRetention::new();
+        pre_open.record(
+            GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429),
+            Some("a1".into()),
+            true,
+        );
+        pre_open.record(
+            GatewayFault::new("NATIVE_TURN_TIMEOUT", 504),
+            Some("a2".into()),
+            false,
+        );
+        let (fault, acct) = pre_open.into_pair(None);
+        assert_eq!(fault.code, "NATIVE_QUOTA_EXHAUSTED");
+        assert_eq!(acct.as_deref(), Some("a1"));
+    }
+
+    fn temp_store(tag: &str) -> (std::path::PathBuf, crate::gateway::state::StateStore) {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join(format!(
+                "gm-failover-{tag}-{}",
+                crate::gateway::state::random_hex(8)
+            ));
+        let store = crate::gateway::state::StateStore::open(
+            &dir,
+            None,
+            crate::gateway::state::OpenMode::CreateIfMissing,
+        )
+        .unwrap();
+        (dir, store)
+    }
+
+    fn candidate_ids(store: &crate::gateway::state::StateStore, model: &str) -> Vec<String> {
+        let pool =
+            crate::gateway::pool::AccountPool::new(crate::gateway::pool::PoolPolicy::default());
+        eligible_candidates_with_opts(
+            store,
+            &pool,
+            Some(model),
+            None,
+            crate::gateway::pool::CandidateSelectionOpts::default(),
+        )
+        .into_iter()
+        .map(|c| c.id)
+        .collect()
+    }
+
+    #[test]
+    fn future_quota_refill_or_zero_primary_budget_demotes_account() {
+        let now = crate::gateway::state::now_ms();
+        let refill_at = crate::gateway::telemetry::format_unix_secs_iso(now / 1_000 + 3_600);
+        let (dir, mut store) = temp_store("quota-demote");
+        store.data.accounts = vec![
+            serde_json::json!({
+                "id": "acct_refill",
+                "enabled": true,
+                "refreshToken": "rt1",
+                "quota": {
+                    "budgets": [{"available": 100.0, "max": 100.0, "remainingPercent": 100.0}],
+                    "refills": [{"featureMode": 3, "refillAt": refill_at}]
+                }
+            }),
+            serde_json::json!({
+                "id": "acct_healthy",
+                "enabled": true,
+                "refreshToken": "rt2",
+                "quota": {"budgets": [{"available": 90.0, "max": 100.0, "remainingPercent": 90.0}]}
+            }),
+        ];
+        assert_eq!(
+            candidate_ids(&store, "gemini-neon"),
+            vec!["acct_healthy".to_string(), "acct_refill".to_string()]
+        );
+        // A refill scoped to another feature mode does not demote helium.
+        assert_eq!(
+            candidate_ids(&store, "gemini-helium"),
+            vec!["acct_refill".to_string(), "acct_healthy".to_string()]
+        );
+
+        // Zero primary budget demotes even without a refill timestamp.
+        store.data.accounts[0] = serde_json::json!({
+            "id": "acct_exhausted",
+            "enabled": true,
+            "refreshToken": "rt1",
+            "quota": {"budgets": [{"available": 0.0, "max": 2400.0, "remainingPercent": 0.0}]}
+        });
+        assert_eq!(
+            candidate_ids(&store, "gemini-neon"),
+            vec!["acct_healthy".to_string(), "acct_exhausted".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_model_downgrade_cooldown_only_demotes_affected_model() {
+        let now = crate::gateway::state::now_ms();
+        let (dir, mut store) = temp_store("model-cool");
+        store.data.accounts = vec![
+            serde_json::json!({
+                "id": "acct_1",
+                "enabled": true,
+                "refreshToken": "rt1",
+                "modelStates": {
+                    "gemini-neon": {
+                        "lastErrorCode": "MODEL_DOWNGRADE_REJECTED",
+                        "lastErrorAt": now,
+                        "cooldownUntil": now + 300_000
+                    }
+                }
+            }),
+            serde_json::json!({
+                "id": "acct_2",
+                "enabled": true,
+                "refreshToken": "rt2"
+            }),
+        ];
+        assert_eq!(
+            candidate_ids(&store, "gemini-neon"),
+            vec!["acct_2".to_string(), "acct_1".to_string()]
+        );
+        assert_eq!(
+            candidate_ids(&store, "gemini-helium"),
+            vec!["acct_1".to_string(), "acct_2".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grpc_error_event_is_structured_with_full_context() {
+        let ctx = UpstreamLogCtx::new("req_test", "acct_1", "gemini-neon");
+        let fault = GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429);
+        let event = grpc_error_event(8, &fault, Some("limit reached"), ctx);
+        assert_eq!(event["event"], "upstream.grpc_error");
+        assert_eq!(event["fault"], "NATIVE_QUOTA_EXHAUSTED");
+        assert_eq!(event["grpc_status"], 8);
+        assert_eq!(event["request_id"], "req_test");
+        assert_eq!(event["account_id"], "acct_1");
+        assert_eq!(event["model"], "gemini-neon");
+        assert_eq!(event["message"], "limit reached");
+        assert!(
+            event["at"]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z') && s.contains('T'))
+        );
     }
 }

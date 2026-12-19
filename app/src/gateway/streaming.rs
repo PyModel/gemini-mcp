@@ -183,6 +183,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
         wire_bytes: prep.wire_bytes.clone(),
         base_user_text: &prep.base_user_text,
         media_items: &prep.media_items,
+        request_id: &prep.request_id,
         model_id: normalized.model.id,
         mode_category: normalized.model.mode_category,
         thinking_level: normalized.thinking_level,

@@ -3,8 +3,12 @@
 //! records, racing launchers and servers that are still booting.
 
 use std::fs;
+use std::io::Write;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gemini_gateway::cli_daemon::{DaemonPidRecord, read_pid_record, write_pid_record};
@@ -371,4 +375,140 @@ async fn start_waits_for_a_booting_server_instead_of_spawning_a_duplicate() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_waits_for_a_booting_server_behind_a_stale_pid_record() {
     assert_start_reports_booting_server("booting-stale", true).await;
+}
+
+#[test]
+fn daemon_shutdown_timeout_reports_active_turn_and_cleans_pid() {
+    let tmp = TempDir::new("shutdown-active");
+    let data_dir = init_data_dir(&tmp);
+    let _guard = StopGuard(data_dir.clone());
+    let mut store = StateStore::open(&data_dir, None, OpenMode::OpenExisting).unwrap();
+    let api_key = store.create_key("shutdown-test").unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    store.data.settings["timeoutMs"] = json!(30_000);
+    store.data.accounts = vec![json!({
+        "id": "acct_slow",
+        "enabled": true,
+        "priority": 1,
+        "refreshToken": "rt_slow",
+        "accessToken": "tok_slow"
+    })];
+    store.save().unwrap();
+    drop(store);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let stop_proxy = Arc::new(AtomicBool::new(false));
+    let stop_proxy_bg = Arc::clone(&stop_proxy);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let proxy_thread = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while !stop_proxy_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    held.push(stream);
+                    let _ = tx.send(());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(held);
+    });
+
+    let proxy_url = format!("http://{proxy_addr}");
+    let (start_status, start_out, start_err) = run_cli_capture(
+        Command::new(BIN)
+            .args(["start", "--daemon", "--auto-port"])
+            .env("GATEWAY_DATA_DIR", &data_dir)
+            .env("GATEWAY_SHUTDOWN_GRACE_SECS", "1")
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .env(
+                "GATEWAY_OAUTH_CLIENT_ID",
+                "123456-mockclient.apps.googleusercontent.com",
+            )
+            .env("GATEWAY_OAUTH_CLIENT_SECRET", "mock-client-secret"),
+        tmp.path(),
+        "start",
+    );
+    assert!(
+        start_status.success(),
+        "start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_out),
+        String::from_utf8_lossy(&start_err)
+    );
+    let start_json: Value = serde_json::from_slice(&start_out).unwrap();
+    let port = start_json["port"].as_u64().unwrap();
+    let url_host = "127.0.0.1";
+
+    // Background metadata refresh opens the first outbound connection to the proxy.
+    rx.recv_timeout(Duration::from_secs(3))
+        .expect("background metadata refresh did not reach loopback proxy");
+    while rx.try_recv().is_ok() {}
+
+    let mut client =
+        std::net::TcpStream::connect((url_host, u16::try_from(port).unwrap())).unwrap();
+    let body = json!({
+        "model": "gemini-neon",
+        "messages": [{ "role": "user", "content": "hold during shutdown" }]
+    })
+    .to_string();
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {url_host}:{port}\r\nAuthorization: Bearer {api_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    client.write_all(req.as_bytes()).unwrap();
+    client.flush().unwrap();
+
+    // The active turn reaches the hanging proxy and stays in flight.
+    rx.recv_timeout(Duration::from_secs(3))
+        .expect("active turn did not reach loopback proxy");
+
+    let stop_started = Instant::now();
+    let (stop_status, stop_out, stop_err) = run_cli_capture(
+        Command::new(BIN)
+            .arg("stop")
+            .env("GATEWAY_DATA_DIR", &data_dir),
+        tmp.path(),
+        "stop",
+    );
+    assert!(
+        stop_status.success(),
+        "stop failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&stop_out),
+        String::from_utf8_lossy(&stop_err)
+    );
+    assert!(
+        stop_started.elapsed() < Duration::from_secs(5),
+        "shutdown took {:?}",
+        stop_started.elapsed()
+    );
+    let stop_json: Value = serde_json::from_slice(&stop_out).unwrap();
+    assert_eq!(stop_json["stopped"], json!(true));
+    assert!(read_pid_record(&data_dir).unwrap().is_none());
+
+    let log = fs::read_to_string(data_dir.join("gateway.log")).unwrap();
+    let timeout_event = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|v| {
+            v["event"] == json!("gateway.shutdown_failed") && v["code"] == json!("SHUTDOWN_TIMEOUT")
+        })
+        .unwrap_or_else(|| panic!("missing SHUTDOWN_TIMEOUT event in log: {log}"));
+    assert!(
+        timeout_event["active"].as_u64().unwrap_or(0) > 0,
+        "expected active > 0: {timeout_event}"
+    );
+
+    stop_proxy.store(true, Ordering::Release);
+    drop(client);
+    let _ = proxy_thread.join();
 }

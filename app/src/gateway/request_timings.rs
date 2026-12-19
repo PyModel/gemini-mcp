@@ -16,7 +16,7 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
-fn elapsed_ms(from: Instant, to: Instant) -> u64 {
+pub(crate) fn elapsed_ms(from: Instant, to: Instant) -> u64 {
     u64::try_from(to.saturating_duration_since(from).as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -158,9 +158,6 @@ impl RequestTimings {
 
     pub fn record_first_verified_text(&mut self) {
         let now = Instant::now();
-        if self.first_verified_text_ms.is_none() {
-            self.first_verified_text_ms = Some(elapsed_ms(self.started_at, now));
-        }
         if let Some(ref mut cur) = self.current
             && cur.first_verified_text_ms.is_none()
         {
@@ -191,6 +188,9 @@ impl RequestTimings {
             return;
         };
         let now = Instant::now();
+        if matches!(outcome, Some("ok" | "partial")) {
+            self.first_verified_text_ms = cur.first_verified_text_ms;
+        }
         if self.attempts.len() < MAX_TIMING_ATTEMPTS {
             self.attempts.push(AttemptTimingSnapshot {
                 attempt: cur.attempt,
