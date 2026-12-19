@@ -5,6 +5,13 @@ Releases follow Semantic Versioning (`0.Y.Z` pre-1.0) automated via Release Plea
 
 > **Disclaimer:** Independent open-source software provided "AS IS" without warranty. Use at your own risk.
 
+## [0.8.0](https://github.com/PyModel/gemini-mcp/compare/v0.7.0...v0.8.0) (2026-12-19)
+
+
+### Features
+
+* **admin:** refine account layout and add request quota filters ([65f1d70](https://github.com/PyModel/gemini-mcp/commit/65f1d704416034a951a18ce3d640cade7e8f891b))
+
 ## [0.7.0](https://github.com/PyModel/gemini-mcp/compare/v0.6.0...v0.7.0) (2026-12-19)
 
 
