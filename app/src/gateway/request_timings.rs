@@ -97,8 +97,6 @@ pub struct RequestTimings {
     omitted_attempts: usize,
     total_attempts: usize,
     current: Option<ActiveAttempt>,
-    /// Request-relative first-verified-text time of the latest attempt that produced text.
-    last_attempt_first_verified_text_ms: Option<u64>,
     /// Request-relative timing of retained text delivered as partial output.
     partial_text_source_ms: Option<u64>,
 }
@@ -117,7 +115,6 @@ impl RequestTimings {
             omitted_attempts: 0,
             total_attempts: 0,
             current: None,
-            last_attempt_first_verified_text_ms: None,
             partial_text_source_ms: None,
         }
     }
@@ -199,9 +196,13 @@ impl RequestTimings {
         self.partial_text_source_ms = source_ms;
     }
 
-    /// Marks the latest text-producing attempt as the source of partial fallback output.
-    pub(crate) fn adopt_last_attempt_text_source(&mut self) {
-        self.partial_text_source_ms = self.last_attempt_first_verified_text_ms;
+    /// Finishes an attempt that published text and is reopening a continuation, preserving the
+    /// first continuation source's request-relative text timing if continuation later falls back.
+    pub(crate) fn finish_continuation_attempt(&mut self) {
+        if self.partial_text_source_ms.is_none() {
+            self.partial_text_source_ms = self.current_first_verified_text_request_ms();
+        }
+        self.finish_attempt(Some("continuation"));
     }
 
     pub fn record_first_published_text(&mut self) {
@@ -241,16 +242,11 @@ impl RequestTimings {
         let attempt_text_ms = cur
             .first_verified_text_ms
             .map(|ms| started_at_ms.saturating_add(ms));
-        if let Some(ms) = attempt_text_ms {
-            self.last_attempt_first_verified_text_ms = Some(ms);
-        }
         if matches!(outcome, Some("ok" | "partial")) {
             let retained = self.partial_text_source_ms.take();
             let winner = if outcome == Some("partial") {
                 // Delivered partial output can come from an earlier, longer retained attempt.
-                retained
-                    .or(attempt_text_ms)
-                    .or(self.last_attempt_first_verified_text_ms)
+                retained.or(attempt_text_ms)
             } else {
                 attempt_text_ms.or(retained)
             };
@@ -314,17 +310,28 @@ mod tests {
         assert_eq!(snap.first_verified_text_ms, Some(70));
         assert_eq!(snap.attempts[1].first_verified_text_ms, None);
 
-        // A streaming partial fallback keeps the adopted initial attempt timing over continuation text.
+        // A streaming partial fallback keeps the continuation source timing over continuation text.
         let mut timings = RequestTimings::start(start);
         timings.begin_attempt_at(start + Duration::from_millis(20));
         timings.record_first_verified_text_at(start + Duration::from_millis(70));
-        timings.finish_attempt(Some("continuation"));
+        timings.finish_continuation_attempt();
         timings.begin_attempt_at(start + Duration::from_millis(200));
         timings.record_first_verified_text_at(start + Duration::from_millis(240));
-        timings.adopt_last_attempt_text_source();
         timings.finish_attempt_result(true, true);
         let snap = timings.snapshot();
         assert_eq!(snap.first_verified_text_ms, Some(70));
+        assert_eq!(snap.attempts[1].outcome, Some("partial"));
+
+        // Direct partial fallback after a failed attempt must not inherit the failed attempt's text.
+        let mut timings = RequestTimings::start(start);
+        timings.begin_attempt_at(start + Duration::from_millis(10));
+        timings.record_first_verified_text_at(start + Duration::from_millis(15));
+        timings.finish_attempt(Some("failover"));
+        timings.begin_attempt_at(start + Duration::from_millis(50));
+        timings.record_first_verified_text_at(start + Duration::from_millis(120));
+        timings.finish_attempt_result(true, true);
+        let snap = timings.snapshot();
+        assert_eq!(snap.first_verified_text_ms, Some(120));
         assert_eq!(snap.attempts[1].outcome, Some("partial"));
 
         // A retry that emits shorter text before failing still delivers the first attempt's text.

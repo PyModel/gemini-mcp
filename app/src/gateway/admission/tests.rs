@@ -220,3 +220,61 @@ async fn session_cap_policy_changes_apply_to_active_and_queued_waiters() {
     drop(a1);
     q.wait_idle().await;
 }
+
+#[test]
+fn try_acquire_now_grouped_rejects_poisoned_state() {
+    let q = AdmissionQueue::new();
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = q.inner.state.lock().unwrap();
+        panic!("poison admission state");
+    }));
+    assert!(poisoned.is_err());
+    let err = q.try_acquire_now_grouped("k", Some("g"), 2, 1).unwrap_err();
+    assert_eq!(err.code, "INTERNAL_ERROR");
+    assert_eq!(err.http_status(), 500);
+}
+
+#[tokio::test]
+async fn queued_timeout_uses_live_session_cap_policy() {
+    // Disabling the session cap while global slots stay full returns MAX_CONCURRENT_REQUESTS.
+    let q = AdmissionQueue::new();
+    q.reconfigure_with_session_cap(2, 5_000, 1);
+    let a1 = q
+        .acquire_with_target("k", 0, limited("a", 1), 2, 0, 8)
+        .await
+        .unwrap();
+    let b1 = q
+        .acquire_with_target("k", 0, limited("b", 1), 2, 0, 8)
+        .await
+        .unwrap();
+    let q2 = q.clone();
+    let waiter = tokio::spawn(async move {
+        q2.acquire_with_target("k", 0, limited("a", 1), 2, 120, 8)
+            .await
+    });
+    wait_queued(&q, 1).await;
+    q.reconfigure_with_session_cap(2, 5_000, 0);
+    let err = waiter.await.unwrap().unwrap_err();
+    assert_eq!(err.code, "MAX_CONCURRENT_REQUESTS");
+    drop(a1);
+    drop(b1);
+    q.wait_idle().await;
+
+    // Lowering the session cap while a global slot frees returns SESSION_CONCURRENCY_LIMIT.
+    q.reconfigure_with_session_cap(1, 5_000, 2);
+    let a1 = q
+        .acquire_with_target("k", 0, limited("a", 2), 1, 0, 8)
+        .await
+        .unwrap();
+    let q2 = q.clone();
+    let waiter = tokio::spawn(async move {
+        q2.acquire_with_target("k", 0, limited("a", 2), 1, 120, 8)
+            .await
+    });
+    wait_queued(&q, 1).await;
+    q.reconfigure_with_session_cap(2, 5_000, 1);
+    let err = waiter.await.unwrap().unwrap_err();
+    assert_eq!(err.code, "SESSION_CONCURRENCY_LIMIT");
+    drop(a1);
+    q.wait_idle().await;
+}

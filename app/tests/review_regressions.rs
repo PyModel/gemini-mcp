@@ -247,3 +247,139 @@ async fn unary_finalization_rejection_still_persists_observed_quota() {
         "quota observation must persist before finalization rejects output: {ov}"
     );
 }
+
+#[tokio::test]
+async fn streaming_partial_fallback_after_failover_uses_active_attempt_ttft() {
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    let prose = "Verified second-account prose for direct partial fallback. ".repeat(50);
+    let prose_bg = prose.clone();
+    let a2_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let a2_hits_bg = Arc::clone(&a2_hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let prose = prose_bg.clone();
+            let a2_hits = Arc::clone(&a2_hits_bg);
+            tokio::spawn(async move {
+                let Ok(mut conn) = h2::server::handshake(sock).await else {
+                    return;
+                };
+                let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
+                let kill_tx = Arc::new(std::sync::Mutex::new(Some(kill_tx)));
+                loop {
+                    tokio::select! {
+                        _ = &mut kill_rx => { drop(conn); return; }
+                        accepted = conn.accept() => {
+                            let Some(Ok((req, mut respond))) = accepted else { return; };
+                            let auth = req
+                                .headers()
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            let prose = prose.clone();
+                            let a2_hits = Arc::clone(&a2_hits);
+                            let kill_tx = Arc::clone(&kill_tx);
+                            tokio::spawn(async move {
+                                let mut body = req.into_body();
+                                while let Some(Ok(chunk)) = body.data().await {
+                                    let _ = body.flow_control().release_capacity(chunk.len());
+                                }
+                                if auth.contains("tok_2")
+                                    && a2_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0
+                                {
+                                    // Continuation reopen fails before headers -> direct PartialFallback on attempt 2.
+                                    if let Some(tx) = kill_tx.lock().unwrap().take() {
+                                        let _ = tx.send(());
+                                    }
+                                    return;
+                                }
+                                let resp = Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .body(())
+                                    .unwrap();
+                                let Ok(mut send) = respond.send_response(resp, false) else {
+                                    return;
+                                };
+                                if auth.contains("tok_1") {
+                                    // Attempt 1 emits a held canned-failure sentence then fails pre-publish.
+                                    let _ = send.send_data(
+                                        Bytes::from(text_frame(
+                                            "I seem to be encountering an error. Can I try something else for you?",
+                                            Some(3),
+                                            None,
+                                        )),
+                                        false,
+                                    );
+                                    let mut tr = HeaderMap::new();
+                                    tr.insert("grpc-status", HeaderValue::from_static("8"));
+                                    let _ = send.send_trailers(tr);
+                                } else {
+                                    // Attempt 2 waits so its request-relative TTFT is distinct, emits prose,
+                                    // then drops the connection.
+                                    tokio::time::sleep(Duration::from_millis(60)).await;
+                                    let _ = send.send_data(
+                                        Bytes::from(text_frame(&prose, Some(3), None)),
+                                        false,
+                                    );
+                                    tokio::time::sleep(Duration::from_millis(25)).await;
+                                    if let Some(tx) = kill_tx.lock().unwrap().take() {
+                                        let _ = tx.send(());
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let tmp = TempDir::new("stream-partial-after-failover");
+    let (gw, key) = make_gw(
+        tmp.path(),
+        addr,
+        PoolPolicy {
+            allow_failover: true,
+            allow_quota_failover: true,
+            ..PoolPolicy::default()
+        },
+        &json!({ "timeoutMs": 5_000 }),
+        vec![
+            json!({
+                "id": "acct_1", "enabled": true, "priority": 1,
+                "refreshToken": "rt_1", "accessToken": "tok_1"
+            }),
+            json!({
+                "id": "acct_2", "enabled": true, "priority": 2,
+                "refreshToken": "rt_2", "accessToken": "tok_2"
+            }),
+        ],
+        EnvSnapshot::default(),
+    );
+    let req = json!({
+        "model": "gemini-neon",
+        "stream": true,
+        "messages": [{ "role": "user", "content": "stream failover partial" }]
+    });
+    let (st, raw) = send_post(&gw, &key, &req).await;
+    assert_eq!(st, StatusCode::OK, "{raw}");
+    assert!(raw.contains("\"incomplete\":true"), "{raw}");
+    let ov = admin_overview(&gw).await;
+    let timings = &ov["requests"][0]["timings"];
+    let attempts = timings["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{timings}");
+    assert_eq!(attempts[0]["outcome"], json!("failover"));
+    assert_eq!(attempts[1]["outcome"], json!("partial"));
+    let expected = attempts[1]["startedAtMs"].as_u64().unwrap()
+        + attempts[1]["firstVerifiedTextMs"].as_u64().unwrap();
+    assert_eq!(
+        timings["firstVerifiedTextMs"],
+        json!(expected),
+        "partial fallback on attempt 2 must not inherit failed attempt 1's TTFT: {timings}"
+    );
+}

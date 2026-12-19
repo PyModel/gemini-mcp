@@ -382,7 +382,42 @@ struct WaiterCleanup<'a> {
     bucket: String,
     id: u64,
     armed: bool,
-    timed_out: bool,
+}
+
+impl WaiterCleanup<'_> {
+    fn remove_waiter_locked(&self, state: &mut QueueState) -> bool {
+        let Some(bytes) = state.tier_mut(&self.owner).remove(&self.bucket, self.id) else {
+            return false;
+        };
+        state.total_pending = state.total_pending.saturating_sub(1);
+        state.queued_bytes = state.queued_bytes.saturating_sub(bytes);
+        self.inner
+            .pending_queue
+            .store(state.total_pending, Ordering::Release);
+        self.inner
+            .queued_bytes
+            .store(state.queued_bytes, Ordering::Release);
+        true
+    }
+
+    /// Removes the timed-out waiter and reports whether its session group is still at cap under
+    /// the live admission policy.
+    fn finish_timeout(
+        &mut self,
+        group: Option<&str>,
+        group_cap: u64,
+    ) -> Result<bool, GatewayFault> {
+        self.armed = false;
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
+        if self.remove_waiter_locked(&mut state) {
+            self.inner.total_timed_out.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(!state.group_has_room(group, group_cap))
+    }
 }
 
 impl Drop for WaiterCleanup<'_> {
@@ -395,22 +430,10 @@ impl Drop for WaiterCleanup<'_> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(bytes) = state.tier_mut(&self.owner).remove(&self.bucket, self.id) {
-            state.total_pending = state.total_pending.saturating_sub(1);
-            state.queued_bytes = state.queued_bytes.saturating_sub(bytes);
+        if self.remove_waiter_locked(&mut state) {
             self.inner
-                .pending_queue
-                .store(state.total_pending, Ordering::Release);
-            self.inner
-                .queued_bytes
-                .store(state.queued_bytes, Ordering::Release);
-            if self.timed_out {
-                self.inner.total_timed_out.fetch_add(1, Ordering::Relaxed);
-            } else {
-                self.inner
-                    .total_cancelled_while_queued
-                    .fetch_add(1, Ordering::Relaxed);
-            }
+                .total_cancelled_while_queued
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -589,7 +612,7 @@ impl AdmissionQueue {
             .inner
             .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
         let cap = state.configured_cap.unwrap_or(req_cap).max(1);
         if state.configured_cap.is_none() {
             self.inner.max_concurrent.store(cap, Ordering::Release);
@@ -618,9 +641,8 @@ impl AdmissionQueue {
         }
     }
 
-    /// Acquires one slot immediately or waits fairly in round-robin order per `owner` (per
-    /// session group when the target carries a session limit); `"admin"` is prioritized
-    /// ahead of caller keys/tokens.
+    /// Acquires one slot immediately or waits fairly in round-robin order per `owner`; `"admin"`
+    /// is prioritized ahead of caller keys/tokens.
     pub async fn acquire(
         &self,
         owner: &str,
@@ -679,7 +701,8 @@ impl AdmissionQueue {
             .session_limit
             .as_ref()
             .map(|l| format!("{owner}#{}", l.group));
-        let (waiter_id, rx, group_limited) = {
+        let group_for_timeout = group.clone();
+        let (waiter_id, rx) = {
             let mut state = self
                 .inner
                 .state
@@ -746,7 +769,7 @@ impl AdmissionQueue {
                 .queued_bytes
                 .store(state.queued_bytes, Ordering::Release);
             self.inner.total_queued.fetch_add(1, Ordering::Relaxed);
-            (id, rx, !group_room)
+            (id, rx)
         };
 
         let mut cleanup = WaiterCleanup {
@@ -755,7 +778,6 @@ impl AdmissionQueue {
             bucket: owner.to_string(),
             id: waiter_id,
             armed: true,
-            timed_out: false,
         };
         let res = tokio::time::timeout(Duration::from_millis(queue_wait_ms), rx).await;
         match res {
@@ -772,8 +794,8 @@ impl AdmissionQueue {
                 }
             }
             Err(_) => {
-                cleanup.timed_out = true;
-                drop(cleanup);
+                let group_limited =
+                    cleanup.finish_timeout(group_for_timeout.as_deref(), group_cap)?;
                 Err(if group_limited {
                     session_limit_fault()
                 } else {

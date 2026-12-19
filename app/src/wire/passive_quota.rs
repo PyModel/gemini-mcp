@@ -407,27 +407,27 @@ fn preserved_refill_key(entry: &Value) -> Option<(u8, u64)> {
     }
 }
 
-/// Retains the earliest prior refill per mode when a refill-only update replaces `refills`,
-/// preserving evidence that can retire a retained zero budget after its refill falls due.
-fn preserve_refill_evidence(
-    incoming: &mut Vec<Value>,
-    prior: &[Value],
-    prior_budget_observed_ms: Option<u64>,
-) {
-    let Some(observed_ms) = prior_budget_observed_ms else {
-        return;
-    };
+/// Retains the earliest in-window prior refill per mode absent from `incoming` when a refill-only
+/// update preserves a zero budget, so the zero balance still retires once its refill falls due
+/// without extending an expired 24h cap or duplicating replaced modes.
+fn preserve_refill_evidence(incoming: &mut Vec<Value>, prior: &[Value], observed_ms: u64) {
+    let incoming_keys: std::collections::BTreeSet<(u8, u64)> =
+        incoming.iter().filter_map(preserved_refill_key).collect();
+    let max_at = observed_ms.saturating_add(crate::gateway::pool::QUOTA_REFILL_MAX_COOLDOWN_MS);
     let mut earliest: std::collections::BTreeMap<(u8, u64), (u64, Value)> =
         std::collections::BTreeMap::new();
     for entry in prior {
         let Some(key) = preserved_refill_key(entry) else {
             continue;
         };
+        if incoming_keys.contains(&key) {
+            continue;
+        }
         let Some(at) = entry
             .get("refillAt")
             .and_then(Value::as_str)
             .and_then(crate::gateway::pool::parse_iso_timestamp_ms)
-            .filter(|at| *at > observed_ms)
+            .filter(|at| *at > observed_ms && *at <= max_at)
         else {
             continue;
         };
@@ -439,9 +439,7 @@ fn preserve_refill_evidence(
         }
     }
     for (_, (_, entry)) in earliest {
-        if !incoming.contains(&entry) {
-            incoming.push(entry);
-        }
+        incoming.push(entry);
     }
 }
 
@@ -517,20 +515,22 @@ pub fn merge_quota_observation(prior: Option<&Value>, incoming: &Value) -> Value
                         .and_then(Value::as_array)
                         .cloned()
                         .unwrap_or_default();
-                    let retained_budgets = !budgets_replaced
+                    let retained_zero_budget = !budgets_replaced
                         && merged
                             .get("budgets")
                             .and_then(Value::as_array)
-                            .is_some_and(|a| !a.is_empty());
-                    if retained_budgets
+                            .and_then(|a| a.first())
+                            .is_some_and(crate::gateway::pool::budget_is_zero);
+                    if retained_zero_budget
+                        && let Some(observed_ms) = prior_budget_observed_ms
+                        && incoming_ms.is_none_or(|im| {
+                            im < observed_ms
+                                .saturating_add(crate::gateway::pool::QUOTA_REFILL_MAX_COOLDOWN_MS)
+                        })
                         && let Some(prior_refills) =
                             merged.get("refills").and_then(Value::as_array).cloned()
                     {
-                        preserve_refill_evidence(
-                            &mut refills,
-                            &prior_refills,
-                            prior_budget_observed_ms,
-                        );
+                        preserve_refill_evidence(&mut refills, &prior_refills, observed_ms);
                     }
                     merged.insert(arr_key.into(), Value::Array(refills));
                 } else if let Some(arr) = inc.get(arr_key) {

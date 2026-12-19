@@ -282,7 +282,7 @@ pub(crate) fn failure_cooldown_wait_ms(
     (account_wait, scoped_wait)
 }
 
-fn budget_is_zero(primary: &Value) -> bool {
+pub(crate) fn budget_is_zero(primary: &Value) -> bool {
     if let Some(available) = primary.get("available").and_then(Value::as_f64) {
         return available <= 0.0;
     }
