@@ -5,6 +5,25 @@ Releases follow Semantic Versioning (`0.Y.Z` pre-1.0) automated via Release Plea
 
 > **Disclaimer:** Independent open-source software provided "AS IS" without warranty. Use at your own risk.
 
+## [0.7.0](https://github.com/PyModel/gemini-mcp/compare/v0.6.0...v0.7.0) (2026-12-19)
+
+
+### Features
+
+* **gateway:** fix explicit-tier downgrades, harden recovery, helium MCP, and Admin UI ([d8efed3](https://github.com/PyModel/gemini-mcp/commit/d8efed3fc08d16fd9c67ca55d0449b6485ab3fdb))
+* **gateway:** harden routing, streaming recovery, helium MCP, and UI ([27f84d0](https://github.com/PyModel/gemini-mcp/commit/27f84d0e49f5e148ef604836fb015272b6ab5f4f))
+
+
+### Bug Fixes
+
+* **gateway:** fence shutdown state writes and fix streaming scan edges ([bbba456](https://github.com/PyModel/gemini-mcp/commit/bbba456615805faf8af72b1d8eb3238aa23cda5f))
+* **gateway:** resolve PR [#34](https://github.com/PyModel/gemini-mcp/issues/34) review findings in routing and streaming ([41ec345](https://github.com/PyModel/gemini-mcp/commit/41ec3451f7b0e81286222332fe67afe07d19fc9a))
+
+
+### Performance Improvements
+
+* **gateway:** raise per-account concurrency and defer hot-path fsyncs ([589ab69](https://github.com/PyModel/gemini-mcp/commit/589ab698db448f1c3bdcc87315387977cc1acc33))
+
 ## [0.6.0](https://github.com/PyModel/gemini-mcp/compare/v0.5.0...v0.6.0) (2026-12-18)
 
 
