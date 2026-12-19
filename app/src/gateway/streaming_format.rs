@@ -513,10 +513,20 @@ pub(crate) fn downgrade_backoff_delay_for(
 
 /// Returns the raw byte offset (`>= already_emitted`) safe to feed into [`StreamingTextFilter`]
 /// while preserving any ```` ```tool_call ```` or `~~~tool_call` fence for structured extraction.
+#[cfg(test)]
 pub(crate) fn safe_tool_raw_prefix_end(
     text: &str,
     already_emitted: usize,
     hold_for_tools: bool,
+) -> usize {
+    safe_tool_raw_prefix_end_inner(text, already_emitted, hold_for_tools, None)
+}
+
+fn safe_tool_raw_prefix_end_inner(
+    text: &str,
+    already_emitted: usize,
+    hold_for_tools: bool,
+    cr_scanner: Option<&mut crate::openai::caller_result::CallerResultPreviewScanner>,
 ) -> usize {
     if !hold_for_tools {
         return text.len();
@@ -549,8 +559,10 @@ pub(crate) fn safe_tool_raw_prefix_end(
         }
         offset += line.len();
     }
-    let cr_cut =
-        crate::openai::caller_result::caller_result_preview_cut_from(text, already_emitted);
+    let cr_cut = match cr_scanner {
+        Some(scanner) => scanner.preview_cut(text, already_emitted),
+        None => crate::openai::caller_result::caller_result_preview_cut_from(text, already_emitted),
+    };
     stop.min(cr_cut)
 }
 
@@ -647,6 +659,7 @@ pub(crate) fn advance_safe_stream_delta(
     stream_view: &str,
     raw_emitted: &mut String,
     text_filter: &mut crate::openai::text_filter::StreamingTextFilter,
+    cr_scanner: &mut crate::openai::caller_result::CallerResultPreviewScanner,
     emitted_text: &str,
     nonce_open_tag: Option<&str>,
     hold_for_tools: bool,
@@ -663,16 +676,18 @@ pub(crate) fn advance_safe_stream_delta(
     }
     let tool_end = match nonce_open_tag {
         Some(open_tag) if hold_for_tools => {
-            crate::openai::tool_nonce::safe_tool_raw_prefix_end_with_open_tag(
+            crate::openai::tool_nonce::safe_tool_raw_prefix_end_with_open_tag_cached(
                 stream_view,
                 raw_emitted.len(),
                 open_tag,
+                cr_scanner,
             )
         }
-        _ => safe_tool_raw_prefix_end(
+        _ => safe_tool_raw_prefix_end_inner(
             stream_view,
             raw_emitted.len(),
             hold_for_tools && hold_legacy_tool_fences,
+            Some(cr_scanner),
         ),
     };
     let ready_to_commit = (!has_tool_nonce

@@ -1,5 +1,6 @@
 //! Shared HTTP request parsing, URI validation, and security-header response helpers.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -394,6 +395,82 @@ pub(crate) struct ValidatedListenerConfig {
 }
 
 #[must_use]
+/// Precomputed origin/host/CORS policy derived once from a gateway's expected origin URL,
+/// eliminating per-request `Url::parse`, string lowercasing, and `BTreeSet` allocation.
+#[derive(Debug, Clone)]
+pub(in crate::gateway) struct CachedOriginPolicy {
+    pub origin_str: String,
+    pub expected_url: Url,
+    pub expected_host: String,
+    pub expected_port: String,
+    pub default_port: &'static str,
+    pub is_loopback_http: bool,
+    pub allowed_origins: BTreeSet<String>,
+}
+
+impl CachedOriginPolicy {
+    #[must_use]
+    pub(in crate::gateway) fn from_origin_str(origin_str: String) -> Option<Self> {
+        let expected_url = Url::parse(&origin_str).ok()?;
+        let default_port = if expected_url.scheme() == "https" {
+            "443"
+        } else {
+            "80"
+        };
+        let expected_port = expected_url
+            .port()
+            .map_or_else(|| default_port.to_string(), |p| p.to_string());
+        let expected_host = expected_url
+            .host_str()
+            .unwrap_or("127.0.0.1")
+            .to_ascii_lowercase();
+        let loopback_hosts = ["127.0.0.1", "localhost", "[::1]"];
+        let is_loopback_http =
+            expected_url.scheme() == "http" && loopback_hosts.contains(&expected_host.as_str());
+        let port_suffix = if expected_port == default_port {
+            String::new()
+        } else {
+            format!(":{expected_port}")
+        };
+        let mut allowed_origins = BTreeSet::new();
+        if is_loopback_http {
+            for h in loopback_hosts {
+                allowed_origins.insert(format!("http://{h}{port_suffix}"));
+            }
+        } else {
+            allowed_origins.insert(expected_url.origin().ascii_serialization());
+        }
+        Some(Self {
+            origin_str,
+            expected_url,
+            expected_host,
+            expected_port,
+            default_port,
+            is_loopback_http,
+            allowed_origins,
+        })
+    }
+
+    #[must_use]
+    pub(in crate::gateway) fn is_admin_host(
+        &self,
+        parsed: &crate::gateway::security::ParsedHost,
+    ) -> bool {
+        let loopback_hosts = ["127.0.0.1", "localhost", "[::1]"];
+        let host_ok = if self.is_loopback_http {
+            loopback_hosts.contains(&parsed.hostname.as_str())
+        } else {
+            parsed.hostname == self.expected_host
+        };
+        let req_port = if parsed.port.is_empty() {
+            self.default_port
+        } else {
+            parsed.port.as_str()
+        };
+        host_ok && req_port == self.expected_port
+    }
+}
+
 pub(crate) fn validate_listener_config(
     env: &EnvSnapshot,
     base_host: &str,

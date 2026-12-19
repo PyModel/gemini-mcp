@@ -552,6 +552,11 @@ impl GatewayApp {
         if next_keepalive != self.startup_h2_keepalive {
             restart_required.push("http2PingIntervalMs");
         }
+        if crate::gateway::environment::parse_max_in_flight_per_account_env(&next_env)?
+            != self.pool.max_in_flight_per_account()
+        {
+            restart_required.push("maxInFlightPerAccount");
+        }
 
         let (eff_max_concurrent, eff_queue_wait_ms) = {
             let mut store = self.store.lock()?;

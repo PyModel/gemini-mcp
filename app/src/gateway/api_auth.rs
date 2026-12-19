@@ -233,11 +233,25 @@ impl GatewayApp {
         });
     }
 
-    /// Writes pending key usage; a failure is logged and retried on the next flush.
+    /// Writes pending key usage and deferred metadata outside the `StateStore` mutex;
+    /// a failure restores the dirty flag and retries on the next flush.
     pub(crate) fn flush_key_usage(&self) {
-        let result = match self.store.lock() {
-            Ok(mut store) => store.flush_key_usage(),
+        let prepared = match self.store.lock() {
+            Ok(mut store) => store.prepare_deferred_flush(),
             Err(poisoned) => Err(poisoned.into()),
+        };
+        let result = match prepared {
+            Ok(Some(snap)) => {
+                let res = snap.write();
+                if res.is_err()
+                    && let Ok(mut store) = self.store.lock()
+                {
+                    store.mark_deferred_flush_failed();
+                }
+                res
+            }
+            Ok(None) => Ok(()),
+            Err(err) => Err(err),
         };
         if let Err(err) = result {
             eprintln!(

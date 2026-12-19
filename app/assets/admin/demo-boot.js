@@ -2,7 +2,8 @@
 /* Synthetic fixture exists only in memory, and is constructed only under ?demo=1. */
 function syncDemoAccountRouting(a) {
   a.routingAllowed = a.routingAllowed !== false;
-  a.routingEligible = Boolean(a.routingAllowed && a.enabled && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && !accountTermsRequired(a) && (!finite(a.inFlight) || a.inFlight < 2));
+  a.maxInFlight = accountMaxInFlight(a);
+  a.routingEligible = Boolean(a.routingAllowed && a.enabled && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && !accountTermsRequired(a) && (!finite(a.inFlight) || a.inFlight < a.maxInFlight));
   return a;
 }
 function emptyDemoTelemetryEntry() {
@@ -39,7 +40,7 @@ function summarizeDemoModelTelemetry(accounts = [], models = ['gemini-neon', 'ge
 function syncDemoState(target = demo) {
   if (!target) return target;
   target.accounts.forEach(syncDemoAccountRouting);
-  target.ready = target.accounts.some(accountRoutingEligible);
+  target.ready = target.accounts.some(accountHealthyRoutable);
   return target;
 }
 function makeDemo() {
@@ -210,7 +211,7 @@ async function demoApi(path, method, data) {
     if (path === '/keys') return { keys: demo.keys.filter(k => !k.revokedAt).map(k => clone(demoKeyEntry(k))) };
     if (path === '/settings') return clone(demo.settings);
     if (path === '/model-mappings') return { mappings: clone(demo.modelMappings) };
-    if (path === '/diagnostics') { syncDemoState(); return { demo: true, version: demo.version, mode: demo.mode, toolProtocol: demo.toolProtocol, ready: demo.ready, metrics: clone(demo.metrics), modelTelemetry: clone(demo.modelTelemetry), accountCounts: { total: demo.accounts.length, ready: demo.accounts.filter(accountRoutingEligible).length }, settings: clone(demo.settings) }; }
+    if (path === '/diagnostics') { syncDemoState(); return { demo: true, version: demo.version, mode: demo.mode, toolProtocol: demo.toolProtocol, ready: demo.ready, metrics: clone(demo.metrics), modelTelemetry: clone(demo.modelTelemetry), accountCounts: { total: demo.accounts.length, ready: demo.accounts.filter(accountHealthyRoutable).length }, settings: clone(demo.settings) }; }
   }
   const audit = (action, target) => demo.audit.unshift({ id: `audit_demo_${demo.audit.length + 1}`, at: new Date().toISOString(), action, target });
   if (path === '/logout') return {};

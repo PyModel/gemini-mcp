@@ -47,6 +47,7 @@ pub struct PoolPolicy {
     pub allow_empty_response_failover: bool,
     pub allow_automatic_recovery: bool,
     pub routing_account_ids: Option<BTreeSet<String>>,
+    pub max_in_flight_per_account: usize,
 }
 
 impl Default for PoolPolicy {
@@ -57,6 +58,7 @@ impl Default for PoolPolicy {
             allow_empty_response_failover: false,
             allow_automatic_recovery: false,
             routing_account_ids: None,
+            max_in_flight_per_account: DEFAULT_MAX_IN_FLIGHT_PER_ACCOUNT,
         }
     }
 }
@@ -262,8 +264,8 @@ pub fn account_supports_model(acc: &Value, model_id: &str) -> bool {
     !plan_excluded
 }
 
-/// Maximum simultaneous active upstream turns permitted on a single account.
-pub(crate) const MAX_IN_FLIGHT_PER_ACCOUNT: usize = 2;
+/// Default maximum simultaneous active upstream turns permitted on a single account.
+pub(crate) const DEFAULT_MAX_IN_FLIGHT_PER_ACCOUNT: usize = 6;
 
 /// RAII guard decrementing an account's live in-flight request count on drop.
 pub(crate) struct AccountInFlightGuard {
@@ -405,27 +407,34 @@ impl AccountPool {
     }
 
     #[must_use]
+    pub fn max_in_flight_per_account(&self) -> usize {
+        self.policy.max_in_flight_per_account.max(1)
+    }
+
+    #[must_use]
     pub(crate) fn has_free_candidate(
         &self,
         candidates: &[crate::gateway::provider::CandidateAccount],
     ) -> bool {
+        let cap = self.max_in_flight_per_account();
         let map = self
             .in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         candidates
             .iter()
-            .any(|c| map.get(&c.id).copied().unwrap_or(0) < MAX_IN_FLIGHT_PER_ACCOUNT)
+            .any(|c| map.get(&c.id).copied().unwrap_or(0) < cap)
     }
 
     #[must_use]
     pub(crate) fn acquire_account_slot(&self, account_id: &str) -> Option<AccountInFlightGuard> {
+        let cap = self.max_in_flight_per_account();
         let mut map = self
             .in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map.entry(account_id.to_string()).or_insert(0);
-        if *entry >= MAX_IN_FLIGHT_PER_ACCOUNT {
+        if *entry >= cap {
             return None;
         }
         *entry += 1;
@@ -480,7 +489,7 @@ impl AccountPool {
                 continue;
             }
             any_eligible = true;
-            if in_flight_map.get(id).copied().unwrap_or(0) >= MAX_IN_FLIGHT_PER_ACCOUNT {
+            if in_flight_map.get(id).copied().unwrap_or(0) >= self.max_in_flight_per_account() {
                 continue;
             }
             if target.forced_account.is_some() || mid.is_empty() || !self.stats.is_paced(id, mid) {
@@ -611,11 +620,12 @@ impl AccountPool {
                     .as_ref()
                     .is_none_or(|set| set.contains(id.as_str()));
                 let in_flight = self.in_flight_count(&id);
+                let max_in_flight = self.max_in_flight_per_account();
                 let routing_eligible = routing_allowed
                     && enabled
                     && status == "ready"
                     && has_refresh
-                    && in_flight < MAX_IN_FLIGHT_PER_ACCOUNT;
+                    && in_flight < max_in_flight;
                 let routing_exclusion_reason = if !enabled {
                     Some("disabled")
                 } else if !has_refresh {
@@ -624,7 +634,7 @@ impl AccountPool {
                     Some(status.as_str())
                 } else if !routing_allowed {
                     Some("routing_policy")
-                } else if in_flight >= MAX_IN_FLIGHT_PER_ACCOUNT {
+                } else if in_flight >= max_in_flight {
                     Some("account_busy")
                 } else {
                     None
@@ -657,6 +667,7 @@ impl AccountPool {
                 );
                 m.insert("routingEligibilityByModel".into(), Value::Object(by_model));
                 m.insert("inFlight".into(), Value::from(in_flight));
+                m.insert("maxInFlight".into(), Value::from(max_in_flight));
                 m.insert(
                     "softCooling".into(),
                     Value::Bool(self.stats.is_any_soft_cooling(&id)),
@@ -709,8 +720,10 @@ mod tests {
 
         let global = AccountPool::new(PoolPolicy {
             routing_account_ids: Some(ids(&["a", "c"])),
+            max_in_flight_per_account: 2,
             ..PoolPolicy::default()
         });
+        assert_eq!(open.max_in_flight_per_account(), 6);
         let narrowed = global.restricted_to(Some(&ids(&["a", "b"])));
         assert_eq!(narrowed.policy.routing_account_ids, Some(ids(&["a"])));
         let disjoint = global.restricted_to(Some(&ids(&["b"])));

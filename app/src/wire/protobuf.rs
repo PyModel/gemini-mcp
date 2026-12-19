@@ -125,7 +125,7 @@ fn parse_sequence<'a>(
     if depth > MAX_DEPTH {
         return Err(ProtoError::new("Group nesting exceeds limit"));
     }
-    let mut fields = Vec::new();
+    let mut fields = Vec::with_capacity(8);
     let mut pos = start;
     while pos < input.len() {
         *count += 1;

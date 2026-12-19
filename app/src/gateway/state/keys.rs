@@ -349,7 +349,7 @@ impl StateStore {
             return Err(err);
         }
         if !activating {
-            self.key_usage_dirty = true;
+            self.mark_deferred_dirty();
         }
         Ok(grant)
     }
@@ -369,9 +369,11 @@ impl StateStore {
     ///
     /// The save fault; the usage stays marked for the next flush.
     pub fn flush_key_usage(&mut self) -> Result<(), GatewayFault> {
-        if self.key_usage_dirty {
+        if self
+            .key_usage_dirty
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             self.save()?;
-            self.key_usage_dirty = false;
         }
         Ok(())
     }
@@ -578,7 +580,7 @@ impl StateStore {
             .find(|k| k.id == id && k.revoked_at.is_none())
         {
             add_usage(&mut rec.token_usage, model, tokens);
-            self.key_usage_dirty = true;
+            self.mark_deferred_dirty();
         }
     }
 

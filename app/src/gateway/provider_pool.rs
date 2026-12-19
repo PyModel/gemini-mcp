@@ -448,6 +448,24 @@ pub(crate) struct OpenedCandidateStream {
     pub credential_generation: u64,
 }
 
+/// Waits up to `deadline` to re-acquire an in-flight slot for `account_id` after a backoff sleep.
+pub(crate) async fn wait_acquire_account_slot(
+    pool: &AccountPool,
+    account_id: &str,
+    deadline: Instant,
+) -> Result<AccountInFlightGuard, GatewayFault> {
+    loop {
+        let rem = remaining_budget(deadline)?;
+        let mut slot_rx = pool.subscribe_slot_release();
+        if let Some(guard) = pool.acquire_account_slot(account_id) {
+            return Ok(guard);
+        }
+        if tokio::time::timeout(rem, slot_rx.changed()).await.is_err() {
+            return Err(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504));
+        }
+    }
+}
+
 /// Opens the first reachable streaming candidate starting at `start_idx`, uploading per-account
 /// Scotty media, recording upstream failures, and holding a live per-account in-flight slot.
 pub(crate) async fn open_streaming_candidate(

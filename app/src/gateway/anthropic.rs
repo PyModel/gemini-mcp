@@ -125,7 +125,7 @@ impl GatewayApp {
         }
 
         let slot = self
-            .acquire_concurrency_slot_for(
+            .acquire_concurrency_slot_with_settings(
                 grant.owner(),
                 raw_body_bytes,
                 crate::gateway::admission::DispatchTarget {
@@ -133,6 +133,7 @@ impl GatewayApp {
                     bound_accounts: grant.bound_account_ids().cloned(),
                     forced_account: None,
                 },
+                &settings,
             )
             .await?;
         let started = Instant::now();

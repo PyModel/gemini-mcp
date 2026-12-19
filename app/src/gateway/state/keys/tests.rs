@@ -215,12 +215,21 @@ fn flush_writes_pending_usage_once() {
     );
     t.store.flush_key_usage().unwrap();
     assert_eq!(count_on_disk(&t.store), json!(2));
-    assert!(!t.store.key_usage_dirty);
+    assert!(
+        !t.store
+            .key_usage_dirty
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
     t.store.unlock();
     t.store.flush_key_usage().unwrap();
     t.store.authenticate_at(&secret, T0 + 2).unwrap();
     assert_eq!(t.store.flush_key_usage().unwrap_err().code, "STATE_CLOSED");
-    assert!(t.store.key_usage_dirty, "a failed flush retries later");
+    assert!(
+        t.store
+            .key_usage_dirty
+            .load(std::sync::atomic::Ordering::Acquire),
+        "a failed flush retries later"
+    );
 }
 
 #[test]

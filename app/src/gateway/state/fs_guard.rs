@@ -1,6 +1,7 @@
 //! Owner-only path checks, the runtime.lock identity and the directory flock behind `StateStore`.
 
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::Path;
 
 use crate::gateway::environment::check_no_symlink_ancestors;
@@ -145,4 +146,47 @@ pub(super) fn acquire_dir_flock(dir: &Path) -> Result<File, GatewayFault> {
         Err(TryLockError::WouldBlock) => Err(GatewayFault::new("STATE_IN_USE", 503)),
         Err(TryLockError::Error(_)) => Err(GatewayFault::new("STATE_LOCK_UNAVAILABLE", 503)),
     }
+}
+
+/// Atomically writes `serialized` to `file` inside `directory` via a `0600` temp file,
+/// `sync_all`, rename, and Unix parent-directory `sync_all`.
+pub(super) fn write_state_file_atomic(
+    directory: &Path,
+    file: &Path,
+    serialized: &str,
+) -> Result<(), GatewayFault> {
+    ensure_private_dir(directory)?;
+    match fs::symlink_metadata(file) {
+        Ok(_) => check_private_path(file, false)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(GatewayFault::new("UNSAFE_STATE_PATH", 503)),
+    }
+    let tmp = directory.join(format!(".state-{}.tmp", super::random_hex(12)));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
+    f.write_all(serialized.as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|_| {
+            let _ = fs::remove_file(&tmp);
+            GatewayFault::new("INTERNAL_ERROR", 500)
+        })?;
+    drop(f);
+    fs::rename(&tmp, file).map_err(|_| {
+        let _ = fs::remove_file(&tmp);
+        GatewayFault::new("INTERNAL_ERROR", 500)
+    })?;
+    // Rename committed the new state. Returning an error here would roll back only memory.
+    #[cfg(unix)]
+    if let Err(err) = File::open(directory).and_then(|dir| dir.sync_all()) {
+        eprintln!("state.directory_sync_failed {}", err.kind());
+    }
+    Ok(())
 }

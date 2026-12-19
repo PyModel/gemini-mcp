@@ -760,7 +760,13 @@ impl AccountManager {
         if already_fresh {
             return Ok(());
         }
-        persist_account_edit(store, account_id, |acc| {
+        if let Some(acc) = store
+            .data
+            .accounts
+            .iter_mut()
+            .find(|a| a.get("id").and_then(Value::as_str) == Some(account_id))
+            .and_then(Value::as_object_mut)
+        {
             let states = acc
                 .entry("modelStates")
                 .or_insert_with(|| Value::Object(Map::new()));
@@ -770,7 +776,8 @@ impl AccountManager {
                     json!({ "state": "verified", "checkedAt": now }),
                 );
             }
-        })?;
+            store.mark_deferred_dirty();
+        }
         Ok(())
     }
 
@@ -897,6 +904,24 @@ impl AccountManager {
             acc.insert("updatedAt".into(), Value::from(now_ms()));
         })?)?;
         Ok(merged_out.unwrap_or(quota))
+    }
+
+    /// Updates passive quota in memory immediately and marks the store dirty for coalesced
+    /// background persistence, avoiding synchronous `fsync()` stalls on the hot turn path.
+    pub fn record_quota_deferred(&self, store: &mut StateStore, id: &str, quota: &Value) {
+        if let Some(acc) = store
+            .data
+            .accounts
+            .iter_mut()
+            .find(|a| a.get("id").and_then(Value::as_str) == Some(id))
+            .and_then(Value::as_object_mut)
+        {
+            let merged =
+                crate::wire::passive_quota::merge_quota_observation(acc.get("quota"), quota);
+            acc.insert("quota".into(), merged);
+            acc.insert("updatedAt".into(), Value::from(now_ms()));
+            store.mark_deferred_dirty();
+        }
     }
 }
 

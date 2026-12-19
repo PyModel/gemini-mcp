@@ -26,8 +26,8 @@ use crate::wire::transport::{
 };
 
 const MAX_POOLED_CONNS: usize = 32;
-const IDLE_CONN_TTL: Duration = Duration::from_secs(60);
-const MAX_CONN_AGE: Duration = Duration::from_secs(120);
+const IDLE_CONN_TTL: Duration = Duration::from_secs(180);
+const MAX_CONN_AGE: Duration = Duration::from_secs(600);
 pub(super) const H2_INITIAL_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 pub(super) const H2_INITIAL_CONN_WINDOW: u32 = 8 * 1024 * 1024;
 pub(super) const H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
