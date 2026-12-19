@@ -5,6 +5,15 @@ Releases follow Semantic Versioning (`0.Y.Z` pre-1.0) automated via Release Plea
 
 > **Disclaimer:** Independent open-source software provided "AS IS" without warranty. Use at your own risk.
 
+## [0.9.1](https://github.com/PyModel/gemini-mcp/compare/v0.9.0...v0.9.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **gateway:** address PR [#42](https://github.com/PyModel/gemini-mcp/issues/42) review findings ([f8572a1](https://github.com/PyModel/gemini-mcp/commit/f8572a14c4d7a8796a2ea59c7205f67f7bdfa60c))
+* **gateway:** harden quota refill merge, partial TTFT, and admission edge cases ([74648e5](https://github.com/PyModel/gemini-mcp/commit/74648e54c7a731ce7650c6c41bf4337a980913b3))
+* **gateway:** harden quota refill merge, partial TTFT, and admission edge cases ([70c3b29](https://github.com/PyModel/gemini-mcp/commit/70c3b295d591d7e5f3a9baab17ff14b9492812cd))
+
 ## [0.9.0](https://github.com/PyModel/gemini-mcp/compare/v0.8.0...v0.9.0) (2026-12-19)
 
 

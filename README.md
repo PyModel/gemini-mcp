@@ -4,8 +4,8 @@
 
 <p align="center">
   <!-- x-release-please-start-version -->
-  <a href="https://github.com/PyModel/gemini-mcp/releases/latest"><img src="https://img.shields.io/badge/Version-v0.9.0?style=flat-square"
-       alt="Version v0.9.0"></a>
+  <a href="https://github.com/PyModel/gemini-mcp/releases/latest"><img src="https://img.shields.io/badge/Version-v0.9.1?style=flat-square"
+       alt="Version v0.9.1"></a>
   <!-- x-release-please-end -->
   <a href="https://github.com/PyModel/gemini-mcp/releases"><img src="https://img.shields.io/github/downloads/PyModel/gemini-mcp/total?style=flat-square&label=Downloads&color=0ea5e9" alt="GitHub Downloads"></a>
   <a href="https://github.com/PyModel/gemini-mcp/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/PyModel/gemini-mcp/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
@@ -588,7 +588,7 @@ During outages the upstream can answer with a canned sentence, such as "I seem t
 | `gemini-gateway mcp` | Concurrent stdio MCP bridge to `POST /mcp` |
 | `gemini-gateway native-youtube [status\|on\|off\|default]` | Inspect or toggle Native YouTube analysis |
 | `gemini-gateway import-profile` | Configure Google OAuth client profile JSON from stdin (server stopped) |
-| `gemini-gateway --version` | Print package version (`0.9.0`) | <!-- x-release-please-version -->
+| `gemini-gateway --version` | Print package version (`0.9.1`) | <!-- x-release-please-version -->
 
 ---
 
