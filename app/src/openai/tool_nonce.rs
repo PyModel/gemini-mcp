@@ -13,7 +13,7 @@ use crate::gateway::state::random_hex;
 use crate::openai::contract::ToolChoice;
 use crate::openai::tool_protocol::ExtractedToolOutput;
 use crate::openai::tool_repair::{
-    parse_nonce_tool_payload, try_extract_eof_complete_json, unwrap_tool_arguments,
+    parse_nonce_tool_payloads, try_extract_eof_complete_json, unwrap_tool_arguments,
 };
 
 const CALLER_RESULT_MARKER: &str = "[Caller tool result]";
@@ -346,41 +346,44 @@ pub fn extract_nonce_tool_calls(
             return Err(GatewayFault::new("MALFORMED_TOOL_CALL", 502)
                 .with_tool_protocol_reason("closing_fence"));
         };
-        let parsed = parse_nonce_tool_payload(payload)?;
-        let Some(obj) = parsed.as_object() else {
-            return Err(GatewayFault::new("MALFORMED_TOOL_CALL", 502)
-                .with_tool_protocol_reason("non_object_payload"));
-        };
-        let name = obj.get("name").and_then(Value::as_str).ok_or_else(|| {
-            GatewayFault::new("MALFORMED_TOOL_CALL", 502).with_tool_protocol_reason("missing_name")
-        })?;
-        let schema = declared_schemas.get(name).ok_or_else(|| {
-            GatewayFault::new("UNDECLARED_TOOL_CALL", 502)
-                .with_tool_protocol_reason("undeclared_tool")
-        })?;
-        let args = unwrap_tool_arguments(obj.get("arguments"))?;
-        prompt_tool_schema_rs::port::validate_prompt_tool_arguments(
-            &crate::openai::contract::escape_wire_markers(&args),
-            &crate::openai::contract::escape_wire_markers(schema),
-        )
-        .map_err(|_| {
-            GatewayFault::new("TOOL_ARGUMENT_SCHEMA_MISMATCH", 502)
-                .with_tool_protocol_reason("schema_mismatch")
-        })?;
-        let args_str = serde_json::to_string(&args).map_err(|_| {
-            GatewayFault::new("MALFORMED_TOOL_CALL", 502).with_tool_protocol_reason("invalid_json")
-        })?;
-        if calls.len() >= MAX_TOOL_CALLS_PER_TURN {
-            return Err(GatewayFault::new("TOOL_SIZE_LIMIT", 502));
-        }
-        calls.push(json!({
-            "id": format!("call_{}", random_hex(12)),
-            "type": "function",
-            "function": {
-                "name": name,
-                "arguments": args_str,
+        for parsed in parse_nonce_tool_payloads(payload)? {
+            let Some(obj) = parsed.as_object() else {
+                return Err(GatewayFault::new("MALFORMED_TOOL_CALL", 502)
+                    .with_tool_protocol_reason("non_object_payload"));
+            };
+            let name = obj.get("name").and_then(Value::as_str).ok_or_else(|| {
+                GatewayFault::new("MALFORMED_TOOL_CALL", 502)
+                    .with_tool_protocol_reason("missing_name")
+            })?;
+            let schema = declared_schemas.get(name).ok_or_else(|| {
+                GatewayFault::new("UNDECLARED_TOOL_CALL", 502)
+                    .with_tool_protocol_reason("undeclared_tool")
+            })?;
+            let args = unwrap_tool_arguments(obj.get("arguments"))?;
+            prompt_tool_schema_rs::port::validate_prompt_tool_arguments(
+                &crate::openai::contract::escape_wire_markers(&args),
+                &crate::openai::contract::escape_wire_markers(schema),
+            )
+            .map_err(|_| {
+                GatewayFault::new("TOOL_ARGUMENT_SCHEMA_MISMATCH", 502)
+                    .with_tool_protocol_reason("schema_mismatch")
+            })?;
+            let args_str = serde_json::to_string(&args).map_err(|_| {
+                GatewayFault::new("MALFORMED_TOOL_CALL", 502)
+                    .with_tool_protocol_reason("invalid_json")
+            })?;
+            if calls.len() >= MAX_TOOL_CALLS_PER_TURN {
+                return Err(GatewayFault::new("TOOL_SIZE_LIMIT", 502));
             }
-        }));
+            calls.push(json!({
+                "id": format!("call_{}", random_hex(12)),
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": args_str,
+                }
+            }));
+        }
 
         rest = after_close;
         if wrapped_fence {

@@ -213,6 +213,15 @@ proptest! {
     }
 
     #[test]
+    fn tool_json_repair_never_rewrites_valid_json(value in policy_value(), key in ".{0,12}") {
+        use gemini_gateway::openai::tool_repair::{parse_nonce_tool_payload, repair_tool_json_syntax};
+        let doc = json!({ key: value, "s": "a\\d \" \n \u{1} é" });
+        let text = doc.to_string();
+        prop_assert_eq!(repair_tool_json_syntax(&text), None);
+        prop_assert_eq!(parse_nonce_tool_payload(&text).unwrap(), doc);
+    }
+
+    #[test]
     fn grpc_frame_decoder_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..256)) {
         let mut buf = bytes;
         let _ = decode_grpc_frames(&mut buf);
@@ -596,8 +605,9 @@ proptest! {
         ],
     ) {
         use gemini_gateway::openai::tool_repair::{
-            has_unclosed_tool_envelope, parse_nonce_tool_payload, repair_tool_json_syntax,
-            strip_inner_code_fence, try_extract_eof_complete_json, unwrap_tool_arguments,
+            diagnose_tool_json, has_unclosed_tool_envelope, parse_nonce_tool_payload,
+            parse_nonce_tool_payloads, repair_tool_json_syntax, strip_inner_code_fence,
+            try_extract_eof_complete_json, unwrap_tool_arguments,
         };
 
         let nonce = "a1b2c3d4";
@@ -606,6 +616,13 @@ proptest! {
         let _ = strip_inner_code_fence(&raw);
         let _ = repair_tool_json_syntax(&raw);
         let _ = try_extract_eof_complete_json(&raw);
+        let _ = diagnose_tool_json(&raw).describe(raw.len());
+        if let Ok(calls) = parse_nonce_tool_payloads(&raw) {
+            prop_assert!(!calls.is_empty());
+        }
+        if let Err(err) = parse_nonce_tool_payload(&raw) {
+            prop_assert!(err.tool_protocol_detail().is_some(), "failures name a detail");
+        }
 
         if let Ok(parsed) = parse_nonce_tool_payload(&raw)
             && let Ok(args) = unwrap_tool_arguments(Some(&parsed))

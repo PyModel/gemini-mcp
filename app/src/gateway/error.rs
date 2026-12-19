@@ -35,6 +35,8 @@ pub struct FaultExtra {
     pub previous_request_id: Option<String>,
     pub quota_reason: Option<String>,
     pub tool_protocol_reason: Option<String>,
+    /// Payload-free detail for `tool_protocol_reason`, such as `truncated, 812 bytes`.
+    pub tool_protocol_detail: Option<String>,
     pub retry_after_secs: Option<u64>,
     pub upstream_response: bool,
 }
@@ -189,6 +191,20 @@ impl GatewayFault {
     }
 
     #[must_use]
+    pub fn with_tool_protocol_detail(mut self, detail: impl Into<String>) -> Self {
+        self.extra_mut().tool_protocol_detail = Some(detail.into());
+        self
+    }
+
+    #[must_use]
+    pub fn tool_protocol_detail(&self) -> Option<&str> {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.tool_protocol_detail.as_deref())
+            .filter(|d| is_valid_tool_detail(d))
+    }
+
+    #[must_use]
     pub fn with_retry_after_secs(mut self, secs: u64) -> Self {
         self.extra_mut().retry_after_secs = Some(secs);
         self
@@ -245,7 +261,14 @@ impl GatewayFault {
         let public_msg = extra
             .and_then(|e| e.public_message.as_deref())
             .filter(|m| !m.is_empty());
-        format_public_message(code, terminal, tool_reason, param, public_msg)
+        format_public_message(
+            code,
+            terminal,
+            tool_reason,
+            self.tool_protocol_detail(),
+            param,
+            public_msg,
+        )
     }
 
     /// Formats a deduplicated MCP error message (`[CODE] message` only when `message` does not
@@ -304,7 +327,14 @@ impl GatewayFault {
             .and_then(|e| e.public_message.as_deref())
             .filter(|m| !m.is_empty());
 
-        let message = format_public_message(code, terminal, tool_reason, param, public_msg);
+        let message = format_public_message(
+            code,
+            terminal,
+            tool_reason,
+            self.tool_protocol_detail(),
+            param,
+            public_msg,
+        );
 
         let err_type = if terminal {
             "server_error"
@@ -438,10 +468,18 @@ fn valid_tool_reason<'a>(
         })
 }
 
+fn is_valid_tool_detail(detail: &str) -> bool {
+    (1..=96).contains(&detail.len())
+        && detail
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b','))
+}
+
 fn format_public_message(
     code: &str,
     terminal: bool,
     tool_reason: Option<&str>,
+    tool_detail: Option<&str>,
     param: Option<&str>,
     public_msg: Option<&str>,
 ) -> String {
@@ -452,6 +490,11 @@ fn format_public_message(
         format!(
             "{code}: upstream emitted a synthetic caller tool result marker. No tool call was released."
         )
+    } else if code == "MALFORMED_TOOL_CALL"
+        && tool_reason == Some("invalid_json")
+        && let Some(d) = tool_detail
+    {
+        format!("{code}: tool call JSON is invalid ({d}). No tool call was released.")
     } else if code == "MALFORMED_TOOL_CALL"
         && let Some(r) = tool_reason
     {
