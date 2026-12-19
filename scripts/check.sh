@@ -36,21 +36,21 @@ if ((deny_status != 0)); then
 fi
 rm -f "$deny_log"
 RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings" cargo doc --workspace --all-features --no-deps --locked
-for reference in ../src/gateway/state.mjs ../native-wire/consumer-tool-codec.mjs; do
-  if [[ ! -f "$reference" ]]; then
-    echo "SKIP Node comparison missing $reference" >&2
+# Checked-in Node parity fixtures are required; missing fixtures fail the gate.
+for fixture in app/tests/fixtures/node_state_scrypt_parity.json app/tests/fixtures/node_wire_parity.json; do
+  if [[ ! -f "$fixture" ]]; then
+    echo "missing parity fixture $fixture" >&2
+    exit 1
   fi
 done
 # Scrub inherited proxy and gateway/gemini env vars before running tests so host settings
-# cannot leak into loopback fixtures (preserving explicit GEMINI_REQUIRE_NODE_PARITY).
+# cannot leak into loopback fixtures.
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
 while IFS= read -r var; do
   unset "$var"
 done < <(compgen -e GATEWAY_ || true)
 while IFS= read -r var; do
-  if [[ "$var" != "GEMINI_REQUIRE_NODE_PARITY" ]]; then
-    unset "$var"
-  fi
+  unset "$var"
 done < <(compgen -e GEMINI_ || true)
 
 # Keep MSRV 1.89 in its own target dir and run sequentially so parallel

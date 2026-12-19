@@ -670,31 +670,7 @@ pub async fn execute_video_generation(
                                 return Err(e.with_generation_committed(true));
                             }
                         };
-                        let gc = extract_grpc_status_strict(
-                            &poll_resp.headers,
-                            poll_resp.trailers.as_ref(),
-                        )
-                        .map_err(|e| e.with_generation_committed(true))?;
-                        let Some(gc) = gc else {
-                            return Err(GatewayFault::new("NATIVE_INVALID_STATUS", 502)
-                                .with_generation_committed(true));
-                        };
-                        if gc != 0 {
-                            let msg = extract_grpc_message(
-                                &poll_resp.headers,
-                                poll_resp.trailers.as_ref(),
-                            );
-                            return Err(map_grpc_status_with_message(
-                                gc,
-                                msg.as_deref(),
-                                UpstreamLogCtx {
-                                    request_id,
-                                    account_id: &candidate.id,
-                                    model: VIDEO_NATIVE_MODEL,
-                                },
-                            )
-                            .with_generation_committed(true));
-                        }
+                        // send_h2_with_token_retry already rejected any nonzero gRPC status.
                         let mut pbuf = poll_resp.body;
                         let pframes = decode_grpc_frames(&mut pbuf).map_err(|_| {
                             GatewayFault::new("NATIVE_VIDEO_RESPONSE_INVALID", 502)

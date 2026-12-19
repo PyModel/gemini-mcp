@@ -1,0 +1,9 @@
+{
+  "nodeVersion": "v24.22.2",
+  "generator": "Node crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 }) matching StateStore password records",
+  "password": "test-admin-password-1234",
+  "salt": "0123456789abcdef0123456789abcdef0123456789abcdef",
+  "hash": "c545d74c8d3946be119d7df604c202f940dac17db58ae6795964e51f89602d30d95a9484136aaf03c5d51ec1967c32f8513359d60e9d6c8f70b9c99ecd615372",
+  "keyFixture": "gsk_replay_fixture_key_0000000000000000000000000",
+  "keySha256": "48b3e9fd9eddea5983e40e02989ccb3746589645cafd0aa070471f8b0e18d96e"
+}
