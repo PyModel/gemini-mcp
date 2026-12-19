@@ -13,6 +13,7 @@ use gemini_gateway::gateway::native_tool_diag::{
     NativeToolMode, NativeToolTurnTracker, is_safe_web_url, is_thought_summary_status,
 };
 use gemini_gateway::gateway::security::parse_host_header;
+use gemini_gateway::gateway::session_affinity::resolve_concurrency_group;
 use gemini_gateway::gateway::state::{
     ClearableField, KeyLimits, MAX_DURATION_DAYS, MAX_KEY_BATCH, ModelMapping, TokenPrices,
     canonical_key_model, map_model, parse_key_create, parse_key_patch, validate_model_alias,
@@ -210,6 +211,35 @@ proptest! {
     fn varint_round_trips(n in any::<u64>()) {
         let encoded = encode_varint(n);
         prop_assert_eq!(read_varint(&encoded, 0).unwrap(), (n, encoded.len()));
+    }
+
+    #[test]
+    fn concurrency_group_resolution_never_panics(
+        parent in ".{0,160}",
+        own in ".{0,160}",
+        ua in prop_oneof![Just("pi/1.0"), Just("opencode/2.6"), Just("")],
+    ) {
+        let mut headers = axum::http::HeaderMap::new();
+        for (name, value) in [
+            ("x-opencode-parent-session-id", parent.as_str()),
+            ("x-session-id", own.as_str()),
+            ("user-agent", ua),
+        ] {
+            if let Ok(v) = axum::http::HeaderValue::from_str(value) {
+                headers.insert(name, v);
+            }
+        }
+        let group = resolve_concurrency_group(&headers, &json!({ "prompt_cache_key": own }));
+        prop_assert!(group.is_none_or(|g| g.len() == 16));
+    }
+
+    #[test]
+    fn tool_json_repair_never_rewrites_valid_json(value in policy_value(), key in ".{0,12}") {
+        use gemini_gateway::openai::tool_repair::{parse_nonce_tool_payload, repair_tool_json_syntax};
+        let doc = json!({ key: value, "s": "a\\d \" \n \u{1} é" });
+        let text = doc.to_string();
+        prop_assert_eq!(repair_tool_json_syntax(&text), None);
+        prop_assert_eq!(parse_nonce_tool_payload(&text).unwrap(), doc);
     }
 
     #[test]
@@ -596,8 +626,9 @@ proptest! {
         ],
     ) {
         use gemini_gateway::openai::tool_repair::{
-            has_unclosed_tool_envelope, parse_nonce_tool_payload, repair_tool_json_syntax,
-            strip_inner_code_fence, try_extract_eof_complete_json, unwrap_tool_arguments,
+            diagnose_tool_json, has_unclosed_tool_envelope, parse_nonce_tool_payload,
+            parse_nonce_tool_payloads, repair_tool_json_syntax, strip_inner_code_fence,
+            try_extract_eof_complete_json, unwrap_tool_arguments,
         };
 
         let nonce = "a1b2c3d4";
@@ -606,6 +637,13 @@ proptest! {
         let _ = strip_inner_code_fence(&raw);
         let _ = repair_tool_json_syntax(&raw);
         let _ = try_extract_eof_complete_json(&raw);
+        let _ = diagnose_tool_json(&raw).describe(raw.len());
+        if let Ok(calls) = parse_nonce_tool_payloads(&raw) {
+            prop_assert!(!calls.is_empty());
+        }
+        if let Err(err) = parse_nonce_tool_payload(&raw) {
+            prop_assert!(err.tool_protocol_detail().is_some(), "failures name a detail");
+        }
 
         if let Ok(parsed) = parse_nonce_tool_payload(&raw)
             && let Ok(args) = unwrap_tool_arguments(Some(&parsed))

@@ -627,6 +627,16 @@ cargo build --profile dist --locked --bin gemini-gateway
 
 `./scripts/check.sh` enforces the 1,000-line file cap, `rustfmt`, Clippy (`-D warnings` on default and `--all-features`), `cargo-deny`, rustdoc, workspace tests across default/`--no-default-features`/`--all-features`, and MSRV `1.88.0`/`1.89.0`. See [AGENTS.md](AGENTS.md) for targeted test commands.
 
+### Live provider smoke (opt-in)
+
+Real upstream requests never run in `./scripts/check.sh`. To validate the production gRPC chat path with an authorized account and API key:
+
+```bash
+GATEWAY_LIVE_SMOKE=1 GATEWAY_DATA_DIR=/path/to/state GATEWAY_LIVE_API_KEY=gsk_... ./scripts/live-smoke.sh
+```
+
+Run `./scripts/live-smoke.sh --help` for options (`GATEWAY_LIVE_MODEL` defaults to `gemini-helium`). The command refuses to run without explicit `GATEWAY_LIVE_SMOKE=1` authorization.
+
 ## License
 
 [MIT](LICENSE)

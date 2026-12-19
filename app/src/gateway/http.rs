@@ -569,6 +569,12 @@ impl GatewayApp {
             .map_or_else(|_| StateStore::default_directory(), |s| s.directory.clone())
     }
 
+    /// Returns the number of requests currently holding an admission slot.
+    #[must_use]
+    pub fn active_requests(&self) -> u64 {
+        self.metrics.active.load(Ordering::Acquire)
+    }
+
     /// Returns `true` when there are zero in-flight requests and no non-probe activity has
     /// occurred for at least `idle_for` (`G-16` `--idle-timeout`).
     #[must_use]
@@ -604,24 +610,22 @@ impl GatewayApp {
         self.metrics.wait_idle().await;
     }
 
-    pub(crate) async fn acquire_concurrency_slot_for(
-        &self,
-        owner: &str,
-        raw_bytes: usize,
-        target: crate::gateway::admission::DispatchTarget,
-    ) -> Result<OwnedActiveGuard, GatewayFault> {
-        let s = self.store.lock()?.settings();
-        self.acquire_concurrency_slot_with_settings(owner, raw_bytes, target, &s)
-            .await
-    }
-
+    /// Acquires an admission slot. A request carrying a `session_group` is always tracked by that
+    /// group; its active slots count against `maxConcurrentPerSession` when non-zero.
     pub(crate) async fn acquire_concurrency_slot_with_settings(
         &self,
         owner: &str,
         raw_bytes: usize,
-        target: crate::gateway::admission::DispatchTarget,
+        mut target: crate::gateway::admission::DispatchTarget,
+        session_group: Option<String>,
         s: &crate::gateway::state::GatewaySettings,
     ) -> Result<OwnedActiveGuard, GatewayFault> {
+        if let Some(group) = session_group {
+            target.session_limit = Some(crate::gateway::admission::SessionLimit {
+                group,
+                cap: s.max_concurrent_per_session,
+            });
+        }
         let eff_wait = s.queue_wait_ms.min(s.timeout_ms);
         let guard = self
             .metrics

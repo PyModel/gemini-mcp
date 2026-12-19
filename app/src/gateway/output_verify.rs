@@ -64,6 +64,9 @@ pub(crate) struct OutputVerifyInput<'a> {
     pub attribution: Option<&'a str>,
     pub text: &'a str,
     pub refused: bool,
+    pub request_id: Option<&'a str>,
+    pub account_id: Option<&'a str>,
+    pub model: Option<&'a str>,
 }
 
 /// Checks whether `haystack` contains ASCII word `word` (case-insensitive, word boundaries).
@@ -217,17 +220,33 @@ pub(crate) fn is_async_deep_think_placeholder(text: &str) -> bool {
     })
 }
 
+fn output_rejection_event(
+    code: &str,
+    input: &OutputVerifyInput<'_>,
+    attribution_mode: Option<u8>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "event": "upstream.output_rejected",
+        "at": crate::gateway::telemetry::now_iso(),
+        "fault": code,
+        "requested_mode": input.requested_mode,
+        "resolved_mode": input.resolved_mode,
+        "fallback": input.fallback,
+        "downgrade_reason": input.downgrade_reason,
+        "attribution_mode": attribution_mode,
+        "refused": input.refused,
+        "request_id": input.request_id,
+        "account_id": input.account_id,
+        "model": input.model,
+    })
+}
+
 fn log_output_rejection(code: &str, input: &OutputVerifyInput<'_>, attribution_mode: Option<u8>) {
     use std::io::Write as _;
     let _ = writeln!(
         std::io::stderr().lock(),
-        "upstream.output_rejected fault={code} requested_mode={} resolved_mode={:?} fallback={:?} downgrade_reason={:?} attribution_mode={:?} refused={}",
-        input.requested_mode,
-        input.resolved_mode,
-        input.fallback,
-        input.downgrade_reason,
-        attribution_mode,
-        input.refused,
+        "{}",
+        output_rejection_event(code, input, attribution_mode)
     );
 }
 
@@ -322,5 +341,33 @@ mod tests {
             "I'm on it. Here is your actual answer."
         ));
         assert!(!holds_async_deep_think_prefix("sent", "I'm on it."));
+    }
+
+    #[test]
+    fn output_rejection_event_is_structured_with_context_and_no_prompt_text() {
+        let input = OutputVerifyInput {
+            requested_mode: 3,
+            resolved_mode: Some(6),
+            fallback: None,
+            downgrade_reason: Some(6),
+            attribution: None,
+            text: "secret prompt text",
+            refused: false,
+            request_id: Some("req_test"),
+            account_id: Some("acct_1"),
+            model: Some("gemini-neon"),
+        };
+        let event = output_rejection_event("NATIVE_QUOTA_EXHAUSTED", &input, None);
+        assert_eq!(event["event"], "upstream.output_rejected");
+        assert!(
+            event["at"]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z') && s.contains('T'))
+        );
+        assert_eq!(event["fault"], "NATIVE_QUOTA_EXHAUSTED");
+        assert_eq!(event["request_id"], "req_test");
+        assert_eq!(event["account_id"], "acct_1");
+        assert_eq!(event["model"], "gemini-neon");
+        assert!(!event.to_string().contains("secret prompt text"));
     }
 }

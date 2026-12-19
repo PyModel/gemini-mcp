@@ -501,6 +501,35 @@ async fn reload_env_invalid_max_in_flight_returns_422_without_mutating_state() {
     assert_eq!(err.code, "INVALID_MAX_IN_FLIGHT_PER_ACCOUNT");
 }
 
+#[tokio::test]
+async fn reload_env_applies_max_concurrent_per_session_default_and_validates_first() {
+    let dir = TempDir::new("reload-session-cap");
+    let (h2_addr, _) = spawn_mock_h2(0, false).await;
+    let lo = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let (gw, _api_key) = make_gw(
+        dir.path(),
+        h2_addr,
+        PoolPolicy::default(),
+        &json!({ "maxConcurrent": 8 }),
+        vec![ready_account("acc_r")],
+        EnvSnapshot::from_pairs(BTreeMap::<String, String>::new()),
+    );
+    let before = admin_overview(&gw, lo).await;
+    assert_eq!(before["settings"]["maxConcurrentPerSession"], json!(0));
+
+    let env = EnvSnapshot::from_pairs([("GATEWAY_MAX_CONCURRENT_PER_SESSION", "3")]);
+    gw.reload_env_snapshot(&env).await.unwrap();
+    let after = admin_overview(&gw, lo).await;
+    assert_eq!(after["settings"]["maxConcurrentPerSession"], json!(3));
+
+    let bad = EnvSnapshot::from_pairs([("GATEWAY_MAX_CONCURRENT_PER_SESSION", "65")]);
+    let err = gw.reload_env_snapshot(&bad).await.unwrap_err();
+    assert_eq!(err.http_status(), 422);
+    assert_eq!(err.code, "INVALID_MAX_CONCURRENT_PER_SESSION");
+    let unchanged = admin_overview(&gw, lo).await;
+    assert_eq!(unchanged["settings"]["maxConcurrentPerSession"], json!(3));
+}
+
 #[test]
 fn stream_tool_marker_watch_handles_utf8_boundaries_and_reset() {
     use gemini_gateway::openai::tool_nonce::StreamToolMarkerWatch;

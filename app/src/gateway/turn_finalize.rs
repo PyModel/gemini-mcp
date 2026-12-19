@@ -627,6 +627,7 @@ pub(crate) async fn drain_and_verify_unary_trailers(
     completed: &mut bool,
     stream_err: &mut Option<GatewayFault>,
     bg_cleanup: &mut Option<crate::gateway::media_turn::BackgroundCleanupGuard>,
+    log_ctx: crate::gateway::failover_select::UpstreamLogCtx<'_>,
 ) {
     let mut tail = if !use_temp && !hit_eof {
         std::mem::take(buf)
@@ -666,6 +667,7 @@ pub(crate) async fn drain_and_verify_unary_trailers(
                     *stream_err = Some(crate::gateway::provider::map_grpc_status_with_message(
                         code,
                         msg.as_deref(),
+                        log_ctx,
                     ));
                 }
                 Ok(_) => {
@@ -742,6 +744,7 @@ pub(crate) async fn drain_and_verify_stream_trailers(
     completed: &mut bool,
     stream_err: &mut Option<GatewayFault>,
     cleanup_guard: &mut crate::gateway::media_turn::BackgroundCleanupGuard,
+    log_ctx: crate::gateway::failover_select::UpstreamLogCtx<'_>,
 ) {
     let mut conv_id = None;
     let trailer_res = drain_stream_trailers_observing_cid(
@@ -770,6 +773,7 @@ pub(crate) async fn drain_and_verify_stream_trailers(
                     let fault = crate::gateway::provider::map_grpc_status_with_message(
                         code,
                         msg.as_deref(),
+                        log_ctx,
                     );
                     if final_text.is_empty()
                         && !used_cached_keys.is_empty()
@@ -870,6 +874,7 @@ pub(crate) fn record_stream_account_failure(
     pool: &AccountPool,
     account_id: &str,
     model_id: &str,
+    credential_generation: u64,
     err: &GatewayFault,
 ) {
     crate::gateway::provider::record_account_turn_failure_for_model(
@@ -877,28 +882,43 @@ pub(crate) fn record_stream_account_failure(
         accounts_mu,
         account_id,
         model_id,
+        credential_generation,
         err,
     );
+    let generation_live = crate::gateway::account_meta::credential_generation_is_live(
+        accounts_mu,
+        account_id,
+        credential_generation,
+    );
     pool.stats()
-        .record_provider_failure(account_id, model_id, err);
+        .record_provider_failure_for_generation(account_id, model_id, err, generation_live);
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::gateway::provider_pool::map_grpc_status_with_message;
+    use crate::gateway::provider_pool::{UpstreamLogCtx, map_grpc_status_with_message};
+
+    fn test_log_ctx() -> UpstreamLogCtx<'static> {
+        UpstreamLogCtx {
+            request_id: "req_test",
+            account_id: "acct_test",
+            model: "gemini-neon",
+        }
+    }
 
     #[test]
     fn maps_grpc_status_9_terms_message_to_native_terms_required() {
         let f = map_grpc_status_with_message(
             9,
             Some("BardStatusException: accept our terms of service."),
+            test_log_ctx(),
         );
         assert_eq!(
             (f.code.as_str(), f.http_status()),
             ("NATIVE_TERMS_REQUIRED", 403)
         );
         assert!(f.to_string().contains("terms of service"));
-        let o = map_grpc_status_with_message(9, Some("Other precondition"));
+        let o = map_grpc_status_with_message(9, Some("Other precondition"), test_log_ctx());
         assert_eq!(
             (o.code.as_str(), o.http_status()),
             ("NATIVE_PRECONDITION_REQUIRED", 400)

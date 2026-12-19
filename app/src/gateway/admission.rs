@@ -1,5 +1,6 @@
 //! Fair per-owner round-robin concurrency admission queue with priority tiers, direct
-//! `oneshot` handoff (no barging or cancel-swallowed wakeups), and graceful idle drain (`Wave 2`).
+//! `oneshot` handoff (no barging or cancel-swallowed wakeups), graceful idle drain (`Wave 2`),
+//! and an optional per-session active-slot cap so one client session cannot hold every slot.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -22,6 +23,15 @@ pub(crate) struct DispatchTarget {
     pub model: Option<String>,
     pub bound_accounts: Option<BTreeSet<String>>,
     pub forced_account: Option<String>,
+    pub session_limit: Option<SessionLimit>,
+}
+
+/// Caps one client session group (a session and its subagents) at `cap` active slots; `0` means
+/// uncapped. A configured admission session cap overrides this per-waiter value before dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionLimit {
+    pub group: String,
+    pub cap: u64,
 }
 
 pub(crate) type DispatchPredicate = Arc<dyn Fn(&DispatchTarget) -> bool + Send + Sync>;
@@ -31,11 +41,15 @@ pub(crate) type DispatchPredicate = Arc<dyn Fn(&DispatchTarget) -> bool + Send +
 #[derive(Debug)]
 pub struct OwnedActiveGuard {
     inner: Option<Arc<AdmissionInner>>,
+    group: Option<String>,
 }
 
 impl OwnedActiveGuard {
-    fn new(inner: Arc<AdmissionInner>) -> Self {
-        Self { inner: Some(inner) }
+    fn new(inner: Arc<AdmissionInner>, group: Option<String>) -> Self {
+        Self {
+            inner: Some(inner),
+            group,
+        }
     }
 
     fn disarm(&mut self) {
@@ -48,7 +62,7 @@ impl Drop for OwnedActiveGuard {
         let Some(inner) = self.inner.take() else {
             return;
         };
-        inner.release_slot();
+        inner.release_slot(self.group.take().as_deref());
     }
 }
 
@@ -57,7 +71,23 @@ struct Waiter {
     id: u64,
     raw_bytes: usize,
     target: DispatchTarget,
+    /// Session group key (`owner#group`) counted against `target.session_limit`.
+    group: Option<String>,
     tx: oneshot::Sender<OwnedActiveGuard>,
+}
+
+fn waiter_has_group_room(
+    group_active: &BTreeMap<String, u64>,
+    w: &Waiter,
+    session_cap_override: Option<u64>,
+) -> bool {
+    match (&w.group, &w.target.session_limit) {
+        (Some(g), Some(limit)) => {
+            let cap = session_cap_override.unwrap_or(limit.cap);
+            cap == 0 || group_active.get(g).copied().unwrap_or(0) < cap
+        }
+        _ => true,
+    }
 }
 
 #[derive(Debug, Default)]
@@ -134,9 +164,13 @@ struct QueueState {
     total_pending: u64,
     queued_bytes: usize,
     configured_cap: Option<u64>,
+    /// Latest effective per-session cap from operator settings (`Some(0)` disables the cap).
+    session_cap_override: Option<u64>,
     queue_disabled: bool,
     high: RoundRobinTier,
     normal: RoundRobinTier,
+    /// Active slots held per session group key.
+    group_active: BTreeMap<String, u64>,
 }
 
 impl QueueState {
@@ -148,11 +182,53 @@ impl QueueState {
         }
     }
 
+    fn group_has_room(&self, group: Option<&str>, target_cap: u64) -> bool {
+        let cap = self.session_cap_override.unwrap_or(target_cap);
+        cap == 0 || group.is_none_or(|g| self.group_active.get(g).copied().unwrap_or(0) < cap)
+    }
+
+    /// Whether any queued waiter could use a free global slot now. Waiters held only by their
+    /// session cap never need one: their own group's release hands them its slot.
+    fn has_ungated_waiter(&self) -> bool {
+        [&self.high, &self.normal].into_iter().any(|tier| {
+            tier.buckets
+                .values()
+                .flatten()
+                .any(|w| waiter_has_group_room(&self.group_active, w, self.session_cap_override))
+        })
+    }
+
+    fn group_acquire(&mut self, group: Option<&str>) {
+        if let Some(g) = group {
+            let n = self.group_active.entry(g.to_string()).or_insert(0);
+            *n = n.saturating_add(1);
+        }
+    }
+
+    fn group_release(&mut self, group: Option<&str>) {
+        if let Some(g) = group
+            && let Some(n) = self.group_active.get_mut(g)
+        {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.group_active.remove(g);
+            }
+        }
+    }
+
+    /// Pops the next waiter in round-robin order that `pred` accepts and whose session group
+    /// is below its cap. Closed waiters always pop so they are discarded.
     fn pop_next_matching(&mut self, mut pred: impl FnMut(&Waiter) -> bool) -> Option<Waiter> {
+        let group_active = &self.group_active;
+        let session_cap_override = self.session_cap_override;
+        let mut admissible = |w: &Waiter| {
+            w.tx.is_closed()
+                || (waiter_has_group_room(group_active, w, session_cap_override) && pred(w))
+        };
         let waiter = self
             .high
-            .pop_next_matching(&mut pred)
-            .or_else(|| self.normal.pop_next_matching(pred))?;
+            .pop_next_matching(&mut admissible)
+            .or_else(|| self.normal.pop_next_matching(&mut admissible))?;
         self.total_pending = self.total_pending.saturating_sub(1);
         self.queued_bytes = self.queued_bytes.saturating_sub(waiter.raw_bytes);
         Some(waiter)
@@ -176,6 +252,7 @@ struct AdmissionInner {
     total_rejected_full: AtomicU64,
     total_rejected_drained: AtomicU64,
     total_cancelled_while_queued: AtomicU64,
+    total_session_limited: AtomicU64,
     shutting_down: Arc<AtomicBool>,
     max_concurrent: AtomicU64,
     idle_notify: Notify,
@@ -203,6 +280,7 @@ impl AdmissionInner {
             total_rejected_full: AtomicU64::new(0),
             total_rejected_drained: AtomicU64::new(0),
             total_cancelled_while_queued: AtomicU64::new(0),
+            total_session_limited: AtomicU64::new(0),
             shutting_down: Arc::new(AtomicBool::new(false)),
             max_concurrent: AtomicU64::new(1),
             idle_notify: Notify::new(),
@@ -236,10 +314,12 @@ impl AdmissionInner {
             if waiter.tx.is_closed() {
                 continue;
             }
+            state.group_acquire(waiter.group.as_deref());
             self.active.fetch_add(1, Ordering::AcqRel);
-            let guard = OwnedActiveGuard::new(Arc::clone(self));
+            let guard = OwnedActiveGuard::new(Arc::clone(self), waiter.group.clone());
             if let Err(mut returned) = waiter.tx.send(guard) {
                 returned.disarm();
+                state.group_release(waiter.group.as_deref());
                 let prev = self.active.fetch_sub(1, Ordering::AcqRel);
                 if prev <= 1 {
                     self.idle_notify.notify_waiters();
@@ -248,11 +328,12 @@ impl AdmissionInner {
         }
     }
 
-    fn release_slot(self: &Arc<Self>) {
+    fn release_slot(self: &Arc<Self>, group: Option<&str>) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.group_release(group);
         let shutting_down = self.shutting_down.load(Ordering::Acquire);
         let cap = self.max_concurrent.load(Ordering::Acquire).max(1);
         let cur_active = self.active.load(Ordering::Acquire);
@@ -272,13 +353,17 @@ impl AdmissionInner {
                 if waiter.tx.is_closed() {
                     continue;
                 }
-                let guard = OwnedActiveGuard::new(Arc::clone(self));
+                state.group_acquire(waiter.group.as_deref());
+                let guard = OwnedActiveGuard::new(Arc::clone(self), waiter.group.clone());
                 match waiter.tx.send(guard) {
                     Ok(()) => {
                         self.dispatch_waiters_locked(&mut state, cap);
                         return;
                     }
-                    Err(mut returned) => returned.disarm(),
+                    Err(mut returned) => {
+                        returned.disarm();
+                        state.group_release(waiter.group.as_deref());
+                    }
                 }
             }
         }
@@ -294,6 +379,7 @@ impl AdmissionInner {
 struct WaiterCleanup<'a> {
     inner: &'a AdmissionInner,
     owner: String,
+    bucket: String,
     id: u64,
     armed: bool,
     timed_out: bool,
@@ -309,7 +395,7 @@ impl Drop for WaiterCleanup<'_> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(bytes) = state.tier_mut(&self.owner).remove(&self.owner, self.id) {
+        if let Some(bytes) = state.tier_mut(&self.owner).remove(&self.bucket, self.id) {
             state.total_pending = state.total_pending.saturating_sub(1);
             state.queued_bytes = state.queued_bytes.saturating_sub(bytes);
             self.inner
@@ -417,6 +503,30 @@ impl AdmissionQueue {
 
     /// Updates concurrency settings; when `queue_wait_ms == 0`, immediately rejects queued waiters.
     pub fn reconfigure(&self, max_concurrent: u64, queue_wait_ms: u64) {
+        self.reconfigure_impl(max_concurrent, queue_wait_ms, None);
+    }
+
+    /// Updates concurrency settings including the effective per-session cap (`0` disables it) and
+    /// dispatches queued waiters under the new cap before returning.
+    pub fn reconfigure_with_session_cap(
+        &self,
+        max_concurrent: u64,
+        queue_wait_ms: u64,
+        max_concurrent_per_session: u64,
+    ) {
+        self.reconfigure_impl(
+            max_concurrent,
+            queue_wait_ms,
+            Some(max_concurrent_per_session),
+        );
+    }
+
+    fn reconfigure_impl(
+        &self,
+        max_concurrent: u64,
+        queue_wait_ms: u64,
+        session_cap_override: Option<u64>,
+    ) {
         let cap = max_concurrent.max(1);
         let drained = {
             let mut state = self
@@ -425,6 +535,9 @@ impl AdmissionQueue {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.configured_cap = Some(cap);
+            if let Some(session_cap) = session_cap_override {
+                state.session_cap_override = Some(session_cap);
+            }
             state.queue_disabled = queue_wait_ms == 0;
             self.inner.max_concurrent.store(cap, Ordering::Release);
             if queue_wait_ms == 0 {
@@ -458,12 +571,19 @@ impl AdmissionQueue {
             "totalRejectedFull": self.inner.total_rejected_full.load(Ordering::Relaxed),
             "totalRejectedDrained": self.inner.total_rejected_drained.load(Ordering::Relaxed),
             "totalCancelledWhileQueued": self.inner.total_cancelled_while_queued.load(Ordering::Relaxed),
+            "totalSessionLimited": self.inner.total_session_limited.load(Ordering::Relaxed),
         })
     }
 
-    /// Attempts to acquire a slot immediately without waiting or barging ahead of queued callers.
-    #[must_use]
-    pub(crate) fn try_acquire_now(&self, max_concurrent: u64) -> Option<OwnedActiveGuard> {
+    /// Attempts to acquire a slot immediately without waiting or barging ahead of queued callers,
+    /// tracking `session_group` against the effective per-session cap through the guard lifetime.
+    pub(crate) fn try_acquire_now_grouped(
+        &self,
+        owner: &str,
+        session_group: Option<&str>,
+        max_concurrent: u64,
+        max_concurrent_per_session: u64,
+    ) -> Result<OwnedActiveGuard, GatewayFault> {
         let req_cap = max_concurrent.max(1);
         let mut state = self
             .inner
@@ -475,23 +595,32 @@ impl AdmissionQueue {
             self.inner.max_concurrent.store(cap, Ordering::Release);
         }
         if self.inner.shutting_down.load(Ordering::Acquire) {
-            return None;
+            return Err(shutdown_fault());
         }
         self.inner.dispatch_waiters_locked(&mut state, cap);
-        if state.total_pending > 0 {
-            return None;
+        if state.has_ungated_waiter() {
+            return Err(busy_fault());
+        }
+        let group_key = session_group.map(|group| format!("{owner}#{group}"));
+        if !state.group_has_room(group_key.as_deref(), max_concurrent_per_session) {
+            self.inner
+                .total_session_limited
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(session_limit_fault());
         }
         let active = self.inner.active.load(Ordering::Acquire);
         if active < cap {
+            state.group_acquire(group_key.as_deref());
             self.inner.active.fetch_add(1, Ordering::AcqRel);
-            Some(OwnedActiveGuard::new(Arc::clone(&self.inner)))
+            Ok(OwnedActiveGuard::new(Arc::clone(&self.inner), group_key))
         } else {
-            None
+            Err(busy_fault())
         }
     }
 
-    /// Acquires one slot immediately or waits fairly in round-robin order per `owner`
-    /// (`"admin"` is prioritized ahead of caller keys/tokens).
+    /// Acquires one slot immediately or waits fairly in round-robin order per `owner` (per
+    /// session group when the target carries a session limit); `"admin"` is prioritized
+    /// ahead of caller keys/tokens.
     pub async fn acquire(
         &self,
         owner: &str,
@@ -545,7 +674,12 @@ impl AdmissionQueue {
         queue_max_pending: u64,
     ) -> Result<OwnedActiveGuard, GatewayFault> {
         let req_cap = max_concurrent.max(1);
-        let (waiter_id, rx) = {
+        let group_cap = target.session_limit.as_ref().map_or(0, |l| l.cap);
+        let group = target
+            .session_limit
+            .as_ref()
+            .map(|l| format!("{owner}#{}", l.group));
+        let (waiter_id, rx, group_limited) = {
             let mut state = self
                 .inner
                 .state
@@ -562,9 +696,16 @@ impl AdmissionQueue {
             let active = self.inner.active.load(Ordering::Acquire);
             let pred = self.inner.pred_clone();
             let model_dispatchable = pred.as_ref().is_none_or(|f| f(&target));
-            if active < cap && model_dispatchable {
+            let group_room = state.group_has_room(group.as_deref(), group_cap);
+            if active < cap && model_dispatchable && group_room {
+                state.group_acquire(group.as_deref());
                 self.inner.active.fetch_add(1, Ordering::AcqRel);
-                return Ok(OwnedActiveGuard::new(Arc::clone(&self.inner)));
+                return Ok(OwnedActiveGuard::new(Arc::clone(&self.inner), group));
+            }
+            if !group_room {
+                self.inner
+                    .total_session_limited
+                    .fetch_add(1, Ordering::Relaxed);
             }
             let fits_sockets = active.saturating_add(state.total_pending) < MAX_TOTAL_SOCKETS;
             let fits_bytes = state.queued_bytes.saturating_add(raw_bytes) <= MAX_QUEUED_RAW_BYTES;
@@ -574,6 +715,9 @@ impl AdmissionQueue {
                 || !fits_sockets
                 || !fits_bytes
             {
+                if !group_room {
+                    return Err(session_limit_fault());
+                }
                 self.inner
                     .total_rejected_full
                     .fetch_add(1, Ordering::Relaxed);
@@ -582,12 +726,14 @@ impl AdmissionQueue {
             state.next_id = state.next_id.wrapping_add(1);
             let id = state.next_id;
             let (tx, rx) = oneshot::channel();
+            // Keep owner-level round-robin rotation; session eligibility is checked per waiter.
             state.tier_mut(owner).push(
                 owner.to_string(),
                 Waiter {
                     id,
                     raw_bytes,
                     target,
+                    group,
                     tx,
                 },
             );
@@ -600,12 +746,13 @@ impl AdmissionQueue {
                 .queued_bytes
                 .store(state.queued_bytes, Ordering::Release);
             self.inner.total_queued.fetch_add(1, Ordering::Relaxed);
-            (id, rx)
+            (id, rx, !group_room)
         };
 
         let mut cleanup = WaiterCleanup {
             inner: &self.inner,
             owner: owner.to_string(),
+            bucket: owner.to_string(),
             id: waiter_id,
             armed: true,
             timed_out: false,
@@ -627,7 +774,11 @@ impl AdmissionQueue {
             Err(_) => {
                 cleanup.timed_out = true;
                 drop(cleanup);
-                Err(busy_fault())
+                Err(if group_limited {
+                    session_limit_fault()
+                } else {
+                    busy_fault()
+                })
             }
         }
     }
@@ -654,32 +805,9 @@ fn busy_fault() -> GatewayFault {
     GatewayFault::new("MAX_CONCURRENT_REQUESTS", 429).with_retry_after_secs(1)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn non_hol_dispatch_predicate_allows_ready_model_past_blocked_waiter() {
-        let q = AdmissionQueue::new();
-        q.set_dispatch_predicate(Arc::new(|t| t.model.as_deref() != Some("blocked-model")));
-        let q_blocked = q.clone();
-        let blocked = tokio::spawn(async move {
-            q_blocked
-                .acquire_with("k1", 512, Some("blocked-model".into()), 2, 2_000, 8)
-                .await
-        });
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while q.snapshot(8, 2_000)["queued"].as_u64().unwrap_or(0) == 0 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::task::yield_now().await;
-        }
-        let guard = q
-            .acquire_with("k2", 512, Some("fast-model".into()), 2, 0, 8)
-            .await
-            .unwrap();
-        drop(guard);
-        q.reconfigure(2, 0);
-        let err = blocked.await.unwrap().unwrap_err();
-        assert_eq!(err.code, "MAX_CONCURRENT_REQUESTS");
-    }
+fn session_limit_fault() -> GatewayFault {
+    GatewayFault::new("SESSION_CONCURRENCY_LIMIT", 429).with_retry_after_secs(1)
 }
+
+#[cfg(test)]
+mod tests;

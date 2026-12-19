@@ -562,6 +562,8 @@ impl crate::gateway::http::GatewayApp {
                     None
                 };
                 let max_prompt = usize::try_from(settings.max_prompt_bytes).unwrap_or(0);
+                let session_group =
+                    crate::gateway::session_affinity::resolve_concurrency_group(headers, &rpc_msg);
                 if matches!(
                     tool_name,
                     "gemini_task_start" | "gemini_task_status" | "gemini_task_cancel"
@@ -577,6 +579,7 @@ impl crate::gateway::http::GatewayApp {
                             max_prompt,
                             settings.thinking_policy(),
                             grant,
+                            session_group.clone(),
                         ),
                         cancel_rx,
                     )
@@ -616,17 +619,30 @@ impl crate::gateway::http::GatewayApp {
                     model: Some(prepared.native_model().to_string()),
                     bound_accounts: grant.bound_account_ids().cloned(),
                     forced_account: None,
+                    session_limit: None,
                 };
                 let slot_res = if let Some((_, cancel_rx)) = &mut in_flight {
-                    let acquire_fut = self.acquire_concurrency_slot_for(grant.owner(), 0, target);
+                    let acquire_fut = self.acquire_concurrency_slot_with_settings(
+                        grant.owner(),
+                        0,
+                        target,
+                        session_group.clone(),
+                        &settings,
+                    );
                     tokio::select! {
                         biased;
                         _ = cancel_rx => Err(GatewayFault::new("REQUEST_CANCELLED", 499)),
                         res = acquire_fut => res,
                     }
                 } else {
-                    self.acquire_concurrency_slot_for(grant.owner(), 0, target)
-                        .await
+                    self.acquire_concurrency_slot_with_settings(
+                        grant.owner(),
+                        0,
+                        target,
+                        session_group,
+                        &settings,
+                    )
+                    .await
                 };
                 let slot = match slot_res {
                     Ok(slot) => slot,

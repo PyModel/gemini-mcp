@@ -277,7 +277,7 @@ function playgroundPage() {
       S.output && el('pre', { id: 'playground-output', tabindex: '0', 'aria-label': 'Test response' }, S.output),
       !S.testBusy && (S.output || S.testError) && el('div', { class: 'actions' }, S.output && btn([icon('copy'), 'Copy response'], () => copy(S.output), { id: 'copy-test-response' }), btn('Clear result', () => { S.output = ''; S.testError = ''; S.testResult = null; updateContent(); }, { id: 'clear-test-result' }), link('requests', 'Request history'))))))];
 }
-const editableSettings = ['timeoutMs', 'maxConcurrent', 'maxRequestImages', 'queueWaitMs', 'queueMaxPending', 'downgradeBackoffRetries', 'prefixCacheEnabled', 'continuation', 'allowRemoteImages', 'mcpEnabled', 'nativeYoutubeEnabled', 'defaultThinkingLevel', 'extendedThinkingEnabled', 'sessionTtlMs', 'maxSessions'];
+const editableSettings = ['timeoutMs', 'maxConcurrent', 'maxConcurrentPerSession', 'maxRequestImages', 'queueWaitMs', 'queueMaxPending', 'downgradeBackoffRetries', 'prefixCacheEnabled', 'continuation', 'allowRemoteImages', 'mcpEnabled', 'nativeYoutubeEnabled', 'defaultThinkingLevel', 'extendedThinkingEnabled', 'sessionTtlMs', 'maxSessions'];
 const thinkingLevelOptions = [['auto', 'Auto (model default)'], ['off', 'Off (level 0)'], ['low', 'Low (level 1)'], ['medium', 'Medium (level 2)'], ['high', 'High (level 2)']];
 function readableMilliseconds(value) {
   if (!Number.isInteger(value) || value < 0) return 'Enter whole milliseconds.';
@@ -289,6 +289,7 @@ function settingsPage() {
   const names = {
     timeoutMs: 'Request timeout (ms)',
     maxConcurrent: 'Max concurrent requests',
+    maxConcurrentPerSession: 'Max concurrent per session (0 = off)',
     maxRequestImages: 'Max images per request (0 = 256)',
     queueWaitMs: 'Queue timeout (ms, 0 = off)',
     queueMaxPending: 'Max queued requests (1–32)',
@@ -315,7 +316,7 @@ function settingsPage() {
   const thinkingSelect = select('setting-defaultThinkingLevel', thinkingLevelOptions, draft.defaultThinkingLevel ?? 'auto', value => changed('defaultThinkingLevel', value));
   thinkingSelect.disabled = S.settingsBusy; thinkingSelect.setAttribute('aria-describedby', 'default-thinking-help');
   const form = el('form', { id: 'settings-form', class: 'form-stack', onSubmit: event => { event.preventDefault(); saveSettings(); } },
-    el('fieldset', {}, el('legend', {}, 'Request limits'), el('div', { class: 'form-grid' }, field('timeoutMs', { min: 1000, max: 600000 }), field('maxConcurrent', { max: 64 }), field('maxRequestImages', { min: '0', max: '256', help: 'The default limit is 24 images. Requests above the limit return HTTP 413. Set 0 to allow up to 256.' }))),
+    el('fieldset', {}, el('legend', {}, 'Request limits'), el('div', { class: 'form-grid' }, field('timeoutMs', { min: 1000, max: 600000 }), field('maxConcurrent', { max: 64 }), field('maxConcurrentPerSession', { min: '0', max: '64', help: 'Caps one client session and its subagents so other sessions keep a slot. Requests group by x-opencode-parent-session-id, x-opencode-session-id or x-session-id. Set 0 to turn the cap off.' }), field('maxRequestImages', { min: '0', max: '256', help: 'The default limit is 24 images. Requests above the limit return HTTP 413. Set 0 to allow up to 256.' }))),
     el('fieldset', {}, el('legend', {}, 'Queue and retries'), el('div', { class: 'form-grid' },
       field('queueWaitMs', { min: '0', max: '90000', validate: v => (v !== '' && Number.isInteger(v) && v !== 0 && (v < 100 || v > 90000)) ? 'Use 0 (disabled) or 100–90000 ms.' : '', help: 'Set 100–90,000 ms to wait for an available slot. At 0, excess requests return HTTP 429 immediately.' }),
       field('queueMaxPending', { min: '1', max: '32', help: 'The queue holds up to 16 requests by default.' }),

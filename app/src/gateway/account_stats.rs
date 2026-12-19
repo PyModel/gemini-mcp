@@ -120,13 +120,15 @@ impl EphemeralAccountStats {
         }
     }
 
-    /// Increments the consecutive failure streak for provider/gateway faults; ignores client and
-    /// abandoned faults so bad caller payloads never cool an account.
-    pub(crate) fn record_provider_failure(
+    /// Increments the consecutive failure streak and soft-cooling for provider/gateway faults;
+    /// ignores client and abandoned faults so bad caller payloads never cool an account. A stale
+    /// credential generation keeps streak metadata but cannot add the RAM downgrade-cooling penalty.
+    pub(crate) fn record_provider_failure_for_generation(
         &self,
         account_id: &str,
         model_id: &str,
         fault: &GatewayFault,
+        generation_live: bool,
     ) {
         if account_id.is_empty()
             || model_id.is_empty()
@@ -152,7 +154,7 @@ impl EphemeralAccountStats {
         }
         stat.last_fail_at = Some(now);
         let streak = stat.streak;
-        if fault.code == "MODEL_DOWNGRADE_REJECTED" {
+        if generation_live && fault.code == "MODEL_DOWNGRADE_REJECTED" {
             let shift = streak.saturating_sub(1).min(3);
             let pace_secs = 15u64.saturating_mul(1u64 << shift).min(120);
             let until = now + Duration::from_secs(pace_secs);
@@ -302,6 +304,46 @@ impl EphemeralAccountStats {
         }
     }
 
+    /// Verifies the ephemeral stats lock is healthy before a persisted cooldown clear commits.
+    pub(crate) fn ensure_cooling_state_healthy(&self) -> Result<(), GatewayFault> {
+        let guard = self
+            .maps
+            .lock()
+            .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
+        drop(guard);
+        Ok(())
+    }
+
+    /// Clears RAM-only pacing, downgrade cooling, and failure streaks for `account_id`.
+    pub(crate) fn clear_account_cooling(&self, account_id: &str) -> Result<(), GatewayFault> {
+        if account_id.is_empty() {
+            return Ok(());
+        }
+        let cleared_pacing = {
+            let mut maps = self
+                .maps
+                .lock()
+                .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
+            let before = maps.pacing.len();
+            maps.pacing.retain(|(acct, _), _| acct != account_id);
+            let had_pacing = maps.pacing.len() != before;
+            maps.downgrade_cool
+                .retain(|(acct, _), _| acct != account_id);
+            maps.entries.retain(|(acct, _), stat| {
+                if acct == account_id {
+                    stat.streak = 0;
+                    stat.last_fail_at = None;
+                }
+                true
+            });
+            had_pacing
+        };
+        if cleared_pacing {
+            self.notify_capacity();
+        }
+        Ok(())
+    }
+
     /// Removes all ephemeral stats and RAM pacing entries for a deleted account.
     pub(crate) fn forget_account(&self, account_id: &str) {
         let mut maps = self
@@ -380,4 +422,40 @@ fn maybe_evict(map: &mut HashMap<(String, String), AccountModelStat>, now: Insta
             .is_some_and(|t| now.saturating_duration_since(t) <= EWMA_FRESH);
         head_fresh || is_entry_soft_cooling(s, now)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_generation_keeps_streak_but_skips_downgrade_cooling() {
+        let stats = EphemeralAccountStats::new();
+        let fault = GatewayFault::new("MODEL_DOWNGRADE_REJECTED", 502);
+        for _ in 0..3 {
+            stats.record_provider_failure_for_generation("acct", "gemini-neon", &fault, false);
+        }
+        assert!(!stats.is_downgrade_cooling("acct", "gemini-neon"));
+        assert!(stats.is_soft_cooling("acct", "gemini-neon"));
+        stats.record_provider_failure_for_generation("acct", "gemini-neon", &fault, true);
+        assert!(stats.is_downgrade_cooling("acct", "gemini-neon"));
+    }
+
+    #[test]
+    fn clear_cooling_rejects_poisoned_lock() {
+        let stats = EphemeralAccountStats::new();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = stats.maps.lock().unwrap();
+            panic!("poison stats");
+        }));
+        assert!(poisoned.is_err());
+        assert_eq!(
+            stats.ensure_cooling_state_healthy().unwrap_err().code,
+            "INTERNAL_ERROR"
+        );
+        assert_eq!(
+            stats.clear_account_cooling("acct").unwrap_err().code,
+            "INTERNAL_ERROR"
+        );
+    }
 }

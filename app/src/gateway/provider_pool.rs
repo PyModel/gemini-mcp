@@ -8,6 +8,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderValue};
 use url::Url;
 
+use crate::gateway::account_meta::credential_generation_is_live;
 use crate::gateway::accounts::AccountManager;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::{FaultKind, GatewayFault, parse_retry_after_secs};
@@ -119,55 +120,6 @@ pub(crate) fn mark_account_model_verified(
     }
 }
 
-pub(crate) fn record_account_turn_failure(
-    store_mu: &Mutex<StateStore>,
-    accounts_mu: &Mutex<AccountManager>,
-    account_id: &str,
-    fault: &GatewayFault,
-) {
-    record_account_turn_failure_opt_model(store_mu, accounts_mu, account_id, None, fault);
-}
-
-pub(crate) fn record_account_turn_failure_for_model(
-    store_mu: &Mutex<StateStore>,
-    accounts_mu: &Mutex<AccountManager>,
-    account_id: &str,
-    model_id: &str,
-    fault: &GatewayFault,
-) {
-    record_account_turn_failure_opt_model(store_mu, accounts_mu, account_id, Some(model_id), fault);
-}
-
-fn record_account_turn_failure_opt_model(
-    store_mu: &Mutex<StateStore>,
-    accounts_mu: &Mutex<AccountManager>,
-    account_id: &str,
-    model_id: Option<&str>,
-    fault: &GatewayFault,
-) {
-    let persist = || -> Result<(), GatewayFault> {
-        let mut store = store_mu.lock()?;
-        let mut acct_mgr = accounts_mu.lock()?;
-        if let Err(err) = acct_mgr.flush_rotated_refresh_token(&mut store, account_id) {
-            eprintln!("account.rotation_persist_failed {}", err.code);
-        }
-        if fault.code == "OAUTH_TOKEN_REVOKED" {
-            acct_mgr.mark_account_auth_error(&mut store, account_id, "OAUTH_TOKEN_REVOKED");
-            return Ok(());
-        }
-        acct_mgr.record_account_failure(&mut store, account_id, fault)?;
-        if fault.code == "MODEL_DOWNGRADE_REJECTED"
-            && let Some(mid) = model_id
-        {
-            acct_mgr.record_model_downgrade(&mut store, account_id, mid)?;
-        }
-        Ok(())
-    };
-    if let Err(err) = persist() {
-        eprintln!("account.cooldown_persist_failed {}", err.code);
-    }
-}
-
 pub(crate) fn record_account_turn_success(
     store_mu: &Mutex<StateStore>,
     accounts_mu: &Mutex<AccountManager>,
@@ -205,6 +157,8 @@ pub(crate) async fn open_h2_with_token_retry(
     rpc_url: &Url,
     wire_bytes: &[u8],
     timeout: Duration,
+    request_id: &str,
+    model_id: &str,
     env: &EnvSnapshot,
 ) -> Result<H2Stream, GatewayFault> {
     open_h2_with_token_retry_bytes(
@@ -215,6 +169,8 @@ pub(crate) async fn open_h2_with_token_retry(
         rpc_url,
         Bytes::copy_from_slice(wire_bytes),
         timeout,
+        request_id,
+        model_id,
         env,
     )
     .await
@@ -234,6 +190,8 @@ pub(crate) async fn open_h2_with_token_retry_bytes(
     rpc_url: &Url,
     wire_bytes: Bytes,
     timeout: Duration,
+    request_id: &str,
+    model_id: &str,
     env: &EnvSnapshot,
 ) -> Result<H2Stream, GatewayFault> {
     open_h2_with_token_retry_stream(
@@ -245,6 +203,8 @@ pub(crate) async fn open_h2_with_token_retry_bytes(
         wire_bytes,
         timeout,
         timeout,
+        request_id,
+        model_id,
         env,
     )
     .await
@@ -265,6 +225,8 @@ pub(crate) async fn open_h2_with_token_retry_stream(
     wire_bytes: Bytes,
     timeout: Duration,
     grpc_timeout: Duration,
+    request_id: &str,
+    model_id: &str,
     env: &EnvSnapshot,
 ) -> Result<H2Stream, GatewayFault> {
     let deadline = Instant::now() + timeout;
@@ -321,7 +283,11 @@ pub(crate) async fn open_h2_with_token_retry_stream(
             && code != 0
         {
             let msg = extract_grpc_message(&stream.headers, None);
-            return Err(map_grpc_status_with_message(code, msg.as_deref()));
+            return Err(map_grpc_status_with_message(
+                code,
+                msg.as_deref(),
+                UpstreamLogCtx::new(request_id, &candidate.id, model_id),
+            ));
         }
         return Ok(stream);
     }
@@ -337,6 +303,8 @@ pub(crate) async fn send_h2_with_token_retry(
     rpc_url: &Url,
     wire_bytes: &[u8],
     timeout: Duration,
+    request_id: &str,
+    model_id: &str,
     env: &EnvSnapshot,
 ) -> Result<crate::wire::transport::H2UnaryResponse, GatewayFault> {
     let deadline = Instant::now() + timeout;
@@ -391,7 +359,11 @@ pub(crate) async fn send_h2_with_token_retry(
             Some(0) => return Ok(resp),
             Some(code) => {
                 let msg = extract_grpc_message(&resp.headers, resp.trailers.as_ref());
-                return Err(map_grpc_status_with_message(code, msg.as_deref()));
+                return Err(map_grpc_status_with_message(
+                    code,
+                    msg.as_deref(),
+                    UpstreamLogCtx::new(request_id, &candidate.id, model_id),
+                ));
             }
             None => return Err(GatewayFault::new("NATIVE_INVALID_STATUS", 502)),
         }
@@ -415,6 +387,7 @@ pub(crate) struct StreamOpenContext<'a> {
     pub wire_bytes: Bytes,
     pub base_user_text: &'a str,
     pub media_items: &'a [ExtractedMediaItem],
+    pub request_id: &'a str,
     pub model_id: &'a str,
     pub mode_category: u8,
     pub thinking_level: u8,
@@ -538,15 +511,20 @@ pub(crate) async fn open_streaming_candidate(
                 {
                     Ok(r) => r,
                     Err(e) => {
-                        record_account_turn_failure(
+                        crate::gateway::account_meta::record_account_turn_failure_for_model(
                             ctx.store_mu,
                             ctx.accounts_mu,
                             &candidate.id,
+                            ctx.model_id,
+                            cred_gen,
                             &e,
                         );
-                        ctx.pool
-                            .stats()
-                            .record_provider_failure(&candidate.id, ctx.model_id, &e);
+                        ctx.pool.stats().record_provider_failure_for_generation(
+                            &candidate.id,
+                            ctx.model_id,
+                            &e,
+                            credential_generation_is_live(ctx.accounts_mu, &candidate.id, cred_gen),
+                        );
                         let retryable = should_failover_fault(&ctx.pool.policy, &e);
                         prev_failed = Some((candidate.id.clone(), e.code.clone()));
                         retained.record_open_failure(e, Some(candidate.id.clone()));
@@ -603,6 +581,8 @@ pub(crate) async fn open_streaming_candidate(
                     wire_for_cand,
                     step_budget,
                     grpc_timeout,
+                    ctx.request_id,
+                    ctx.model_id,
                     ctx.env,
                 )
                 .await
@@ -661,15 +641,6 @@ pub(crate) async fn open_streaming_candidate(
             match open_res {
                 Ok(stream) => {
                     let headers_at = Instant::now();
-                    let head_ms = u64::try_from(
-                        headers_at
-                            .saturating_duration_since(open_started)
-                            .as_millis(),
-                    )
-                    .unwrap_or(u64::MAX);
-                    ctx.pool
-                        .stats()
-                        .record_head(&candidate.id, ctx.model_id, head_ms);
                     return Ok(OpenedCandidateStream {
                         candidate_idx: idx,
                         candidate: candidate.clone(),
@@ -686,10 +657,20 @@ pub(crate) async fn open_streaming_candidate(
                     });
                 }
                 Err(e) => {
-                    record_account_turn_failure(ctx.store_mu, ctx.accounts_mu, &candidate.id, &e);
-                    ctx.pool
-                        .stats()
-                        .record_provider_failure(&candidate.id, ctx.model_id, &e);
+                    crate::gateway::account_meta::record_account_turn_failure_for_model(
+                        ctx.store_mu,
+                        ctx.accounts_mu,
+                        &candidate.id,
+                        ctx.model_id,
+                        cred_gen,
+                        &e,
+                    );
+                    ctx.pool.stats().record_provider_failure_for_generation(
+                        &candidate.id,
+                        ctx.model_id,
+                        &e,
+                        credential_generation_is_live(ctx.accounts_mu, &candidate.id, cred_gen),
+                    );
                     let retryable = should_failover_fault(&ctx.pool.policy, &e);
                     prev_failed = Some((candidate.id.clone(), e.code.clone()));
                     retained.record_open_failure(e, Some(candidate.id.clone()));
@@ -900,7 +881,7 @@ pub(crate) fn extract_grpc_message(
     Some(crate::gateway::mcp_tasks::redact_diagnostic(&trimmed))
 }
 
-pub(crate) use crate::gateway::failover_select::map_grpc_status_with_message;
+pub(crate) use crate::gateway::failover_select::{UpstreamLogCtx, map_grpc_status_with_message};
 
 pub(crate) use crate::gateway::turn_finalize::{remaining_budget, resolve_post_text_idle_timeout};
 

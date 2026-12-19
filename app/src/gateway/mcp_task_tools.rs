@@ -38,6 +38,7 @@ impl crate::gateway::http::GatewayApp {
         max_prompt_bytes: usize,
         thinking: crate::openai::thinking::ThinkingPolicy,
         grant: &crate::gateway::api_auth::ApiGrant,
+        session_group: Option<String>,
     ) -> crate::gateway::mcp::McpToolOutcome {
         use std::sync::atomic::Ordering;
         use std::time::Instant;
@@ -222,6 +223,7 @@ impl crate::gateway::http::GatewayApp {
                 let env = self.env.clone();
                 let task_id_bg = task_id.clone();
                 let notify_bg = Arc::clone(&notify);
+                let owner = grant.owner().to_string();
 
                 let handle = tokio::spawn(async move {
                     let started = Instant::now();
@@ -235,14 +237,17 @@ impl crate::gateway::http::GatewayApp {
                         }
                     };
                     let max_c = settings.max_concurrent.max(1);
-                    let Some(_slot) = admission.try_acquire_now(max_c) else {
-                        tasks_arc.fail_task(
-                            &task_id_bg,
-                            "MAX_CONCURRENT_REQUESTS",
-                            "MAX_CONCURRENT_REQUESTS",
-                            0,
-                        );
-                        return;
+                    let _slot = match admission.try_acquire_now_grouped(
+                        &owner,
+                        session_group.as_deref(),
+                        max_c,
+                        settings.max_concurrent_per_session,
+                    ) {
+                        Ok(slot) => slot,
+                        Err(e) => {
+                            tasks_arc.fail_task(&task_id_bg, &e.code, &e.to_string(), 0);
+                            return;
+                        }
                     };
                     let _model_flight =
                         ModelInFlightGuard::enter(Arc::clone(&telemetry_arc), norm.model.id, None);

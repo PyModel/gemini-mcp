@@ -21,7 +21,7 @@ use gemini_gateway::gateway::http::GatewayApp;
 use gemini_gateway::gateway::pool::{AccountPool, PoolPolicy};
 use gemini_gateway::gateway::provider::UpstreamEndpoints;
 use gemini_gateway::gateway::security::{AdminAuthMode, CookieSecurity, Security};
-use gemini_gateway::gateway::state::{OpenMode, StateStore, random_hex, scrypt_hex};
+use gemini_gateway::gateway::state::{OpenMode, StateStore, random_hex, scrypt_hex, sha256_hex};
 use gemini_gateway::openai::contract::{normalize_chat_request, normalize_responses_request};
 use gemini_gateway::wire::protobuf::{length_delimited, varint_field};
 use gemini_gateway::wire::robin::{decode_grpc_frames, encode_grpc_frame};
@@ -135,95 +135,53 @@ fn cli_subcommands_match_bin_gemini_gateway_contract() {
 fn node_and_rust_state_store_and_scrypt_are_byte_compatible() {
     let tmp = TempStateDir::new("node-rust-compat");
     let dir = tmp.path();
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    if !repo_root.join("src/gateway/state.mjs").is_file() {
-        assert!(
-            std::env::var_os("GEMINI_REQUIRE_NODE_PARITY").is_none(),
-            "GEMINI_REQUIRE_NODE_PARITY is set but ../src/gateway/state.mjs is missing"
-        );
-        eprintln!(
-            "skipped: live Node StateStore parity (../src/gateway/state.mjs absent); checking the pinned vector"
-        );
-        // Standalone lifted crate copy (no JS repo present): verify pinned Node v24.22.2 vector + StateStore.
-        let mut s = StateStore::open(
-            dir,
-            Some("test-admin-password-1234"),
-            OpenMode::CreateIfMissing,
-        )
+    let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/node_state_scrypt_parity.json");
+    let fixture: Value =
+        serde_json::from_str(&fs::read_to_string(&fixture_path).unwrap_or_else(|err| {
+            panic!(
+                "required Node parity fixture {} missing: {err}",
+                fixture_path.display()
+            )
+        }))
         .unwrap();
-        assert!(s.verify_runtime_password("test-admin-password-1234"));
-        assert!(!s.verify_runtime_password(&"a".repeat(300)));
-        let created = s.create_key("Standalone").unwrap();
-        assert!(s.authenticate(created["key"].as_str().unwrap()).is_ok());
-        return;
-    }
-    let repo_root = repo_root.canonicalize().unwrap();
-
-    let node_out = Command::new("node")
-        .current_dir(&repo_root)
-        .env("GATEWAY_DATA_DIR", dir)
-        .env("GATEWAY_ADMIN_PASSWORD", "test-admin-password-1234")
-        .args([
-            "-e",
-            r"
-            import('./src/gateway/state.mjs').then(({ StateStore }) => {
-              const s = new StateStore();
-              const created = s.createKey('From Node');
-              console.log(JSON.stringify({ key: created.key, salt: s.runtimeAdmin.salt, hash: s.runtimeAdmin.hash }));
-            });
-            ",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        node_out.status.success(),
-        "node stderr: {}",
-        String::from_utf8_lossy(&node_out.stderr)
+    let password = fixture["password"].as_str().unwrap();
+    let salt = fixture["salt"].as_str().unwrap();
+    let node_hash = fixture["hash"].as_str().unwrap();
+    assert_eq!(scrypt_hex(password, salt).unwrap(), node_hash);
+    let key_fixture = fixture["keyFixture"].as_str().unwrap();
+    assert_eq!(
+        sha256_hex(key_fixture),
+        fixture["keySha256"].as_str().unwrap()
     );
-    let node_data: Value = serde_json::from_slice(&node_out.stdout).unwrap();
-    let api_key = node_data["key"].as_str().unwrap();
-    let salt = node_data["salt"].as_str().unwrap();
-    let node_hash = node_data["hash"].as_str().unwrap();
 
-    let rust_hash = scrypt_hex("test-admin-password-1234", salt).unwrap();
-    assert_eq!(rust_hash, node_hash);
-
-    // Without runtime password, stale state.json admin hash must NOT authenticate.
-    let no_env_store = StateStore::open(dir, None, OpenMode::OpenExisting).unwrap();
-    assert!(!no_env_store.verify_runtime_password("test-admin-password-1234"));
-
-    // With runtime password, Rust verifies Node's password, authenticates Node's key, and saves.
-    let mut store = StateStore::open(
-        dir,
-        Some("test-admin-password-1234"),
-        OpenMode::OpenExisting,
-    )
-    .unwrap();
-    assert!(store.verify_runtime_password("test-admin-password-1234"));
+    let mut store = StateStore::open(dir, Some(password), OpenMode::CreateIfMissing).unwrap();
+    assert!(store.verify_runtime_password(password));
     assert!(!store.verify_runtime_password(&"a".repeat(300)));
+    let admin = store.data.admin.as_ref().expect("runtime admin record");
+    assert_eq!(scrypt_hex(password, &admin.salt).unwrap(), admin.hash);
+    let created = store.create_key("Standalone").unwrap();
+    let api_key = created["key"].as_str().unwrap();
     assert!(store.authenticate(api_key).is_ok());
     store
         .update_settings(&json!({ "nativeYoutubeEnabled": true }))
         .unwrap();
+    drop(store);
 
-    let verify_node = Command::new("node")
-        .current_dir(&repo_root)
-        .env("GATEWAY_DATA_DIR", dir)
-        .args([
-            "-e",
-            r"
-            import('./src/gateway/state.mjs').then(({ StateStore }) => {
-              const s = new StateStore({ createIfMissing: false });
-              console.log(JSON.stringify({ yt: s.settings().nativeYoutubeEnabled, keys: s.listKeys().length }));
-            });
-            ",
-        ])
-        .output()
-        .unwrap();
-    assert!(verify_node.status.success());
-    let back: Value = serde_json::from_slice(&verify_node.stdout).unwrap();
-    assert_eq!(back["yt"], json!(true));
-    assert_eq!(back["keys"], json!(1));
+    // Without runtime password, state.json admin hash must NOT authenticate.
+    let no_env_store = StateStore::open(dir, None, OpenMode::OpenExisting).unwrap();
+    assert!(!no_env_store.verify_runtime_password(password));
+    drop(no_env_store);
+    let mut reopened = StateStore::open(dir, Some(password), OpenMode::OpenExisting).unwrap();
+    assert!(reopened.verify_runtime_password(password));
+    assert!(reopened.authenticate(api_key).is_ok());
+    assert!(reopened.settings().native_youtube_enabled);
+    assert_eq!(reopened.list_keys().len(), 1);
+    drop(reopened);
+    let persisted: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(persisted["settings"]["nativeYoutubeEnabled"], json!(true));
+    assert_eq!(persisted["keys"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]

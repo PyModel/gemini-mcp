@@ -12,12 +12,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use bytes::Bytes;
+use gemini_gateway::gateway::accounts::AccountManager;
 use gemini_gateway::gateway::admission::AdmissionQueue;
 use gemini_gateway::gateway::environment::EnvSnapshot;
+use gemini_gateway::gateway::error::GatewayFault;
 use gemini_gateway::gateway::pool::PoolPolicy;
 use gemini_gateway::gateway::session_affinity::{
     SessionAffinityTable, parse_explicit_session_id, resolve_request_session_id,
 };
+use gemini_gateway::gateway::state::{OpenMode, StateStore, now_ms};
+use gemini_gateway::gateway::telemetry::format_unix_secs_iso;
 use gemini_gateway::wire::passive_quota::decode_passive_quota_fields;
 use gemini_gateway::wire::protobuf::{length_delimited, parse, varint_field};
 use http::Response;
@@ -303,4 +307,318 @@ async fn empty_pool_returns_503_and_admin_quota_trigger_and_delete_cleanup() {
         )
         .await;
     assert_eq!(del.status(), StatusCode::OK);
+}
+
+#[test]
+fn quota_failure_cooldown_tracks_future_refill_and_reaches_cap() {
+    let dir = TempDir::new("quota-cooldown");
+    let state_dir = dir.path().join("state");
+    let mut store = StateStore::open(&state_dir, None, OpenMode::CreateIfMissing).unwrap();
+    store.ensure_initialized().unwrap();
+    let now = now_ms();
+    let refill_iso = format_unix_secs_iso(now / 1_000 + 3_600);
+    store.data.accounts = vec![
+        json!({
+            "id": "acct_refill",
+            "enabled": true,
+            "refreshToken": "rt1",
+            "quota": {
+                "refillsUpdatedAt": format_unix_secs_iso(now / 1_000),
+                "refills": [{"featureMode": 3, "refillAt": refill_iso}]
+            }
+        }),
+        json!({
+            "id": "acct_capped",
+            "enabled": true,
+            "refreshToken": "rt2",
+            "failCount": 5
+        }),
+    ];
+    store.save().unwrap();
+    let accts = AccountManager::default();
+    let before = now_ms();
+    accts
+        .record_account_failure_for_model(
+            &mut store,
+            "acct_refill",
+            Some("gemini-neon"),
+            &GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429),
+        )
+        .unwrap();
+    let account_cd = store.data.accounts[0]["cooldownUntil"].as_u64().unwrap();
+    assert!(
+        account_cd >= before + 14_000 && account_cd <= now_ms() + 16_000,
+        "feature-specific refill must stay out of the account-wide timer: {account_cd} vs {before}"
+    );
+    let model_cd = store.data.accounts[0]["modelStates"]["gemini-neon"]["cooldownUntil"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        model_cd > before + 3_500_000 && model_cd <= before + 3_700_000,
+        "expected bounded model refillAt cooldown, got {model_cd} vs {before}"
+    );
+    assert!(
+        store.data.accounts[0]["modelStates"]
+            .get("gemini-helium")
+            .is_none()
+    );
+
+    let before = now_ms();
+    accts
+        .record_account_failure(
+            &mut store,
+            "acct_capped",
+            &GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429),
+        )
+        .unwrap();
+    let capped_cd = store.data.accounts[1]["cooldownUntil"].as_u64().unwrap();
+    assert!(
+        capped_cd >= before + 299_000 && capped_cd <= now_ms() + 300_000,
+        "expected 300000ms quota cap, got {capped_cd} vs {before}"
+    );
+}
+
+#[test]
+fn retry_after_remains_minimum_when_a_short_refill_is_also_present() {
+    let dir = TempDir::new("quota-retry-after");
+    let state_dir = dir.path().join("state");
+    let mut store = StateStore::open(&state_dir, None, OpenMode::CreateIfMissing).unwrap();
+    store.ensure_initialized().unwrap();
+    let now = now_ms();
+    store.data.accounts = vec![json!({
+        "id": "acct_retry",
+        "enabled": true,
+        "refreshToken": "rt1",
+        "quota": {
+            "refillsUpdatedAt": format_unix_secs_iso(now / 1_000),
+            "refills": [{"featureMode": 3, "refillAt": format_unix_secs_iso(now / 1_000 + 30)}]
+        }
+    })];
+    store.save().unwrap();
+    let accts = AccountManager::default();
+    let before = now_ms();
+    accts
+        .record_account_failure_for_model(
+            &mut store,
+            "acct_retry",
+            Some("gemini-neon"),
+            &GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429).with_retry_after_secs(120),
+        )
+        .unwrap();
+    let account_cd = store.data.accounts[0]["cooldownUntil"].as_u64().unwrap();
+    assert!(
+        account_cd >= before + 119_000 && account_cd <= now_ms() + 121_000,
+        "Retry-After 120s must not be shortened by a 1s refill: {account_cd} vs {before}"
+    );
+    let model_cd = store.data.accounts[0]["modelStates"]["gemini-neon"]["cooldownUntil"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        model_cd >= before + 119_000,
+        "model extension must also respect Retry-After: {model_cd} vs {before}"
+    );
+}
+
+#[test]
+fn missing_refill_observation_falls_back_to_bounded_24h_wait() {
+    let dir = TempDir::new("quota-missing-obs");
+    let state_dir = dir.path().join("state");
+    let mut store = StateStore::open(&state_dir, None, OpenMode::CreateIfMissing).unwrap();
+    store.ensure_initialized().unwrap();
+    let now = now_ms();
+    store.data.accounts = vec![json!({
+        "id": "acct_no_obs",
+        "enabled": true,
+        "refreshToken": "rt1",
+        "quota": {
+            "refills": [{"featureMode": 3, "refillAt": format_unix_secs_iso(now / 1_000 + 48 * 3_600)}]
+        }
+    })];
+    store.save().unwrap();
+    let accts = AccountManager::default();
+    let before = now_ms();
+    accts
+        .record_account_failure_for_model(
+            &mut store,
+            "acct_no_obs",
+            Some("gemini-neon"),
+            &GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429),
+        )
+        .unwrap();
+    let model_cd = store.data.accounts[0]["modelStates"]["gemini-neon"]["cooldownUntil"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        model_cd >= before + 24 * 3_600 * 1_000 - 60_000
+            && model_cd <= now_ms() + 24 * 3_600 * 1_000 + 5_000,
+        "missing refill observation must fall back to a bounded 24h deadline: {model_cd} vs {before}"
+    );
+    let account_cd = store.data.accounts[0]["cooldownUntil"].as_u64().unwrap();
+    assert!(
+        account_cd <= now_ms() + 16_000,
+        "account-wide backoff must stay small: {account_cd}"
+    );
+}
+
+#[tokio::test]
+async fn clear_cooldown_clears_model_deadlines_and_reports_remaining_quota() {
+    let dir = TempDir::new("clear-cooldown");
+    let lo = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let count = Arc::new(AtomicUsize::new(0));
+    let h2_addr = spawn_h2_ok(Arc::clone(&count)).await;
+    let now = now_ms();
+    let refill_iso = format_unix_secs_iso(now / 1_000 + 3_600);
+    let (gw, _key) = make_gw(
+        dir.path(),
+        h2_addr,
+        PoolPolicy::default(),
+        &json!({}),
+        vec![json!({
+            "id": "acct_1",
+            "enabled": true,
+            "refreshToken": "rt1",
+            "accessToken": "tok_1",
+            "cooldownUntil": now + 300_000,
+            "modelStates": {
+                "gemini-helium": {"lastErrorCode": "MODEL_DOWNGRADE_REJECTED", "cooldownUntil": now + 300_000}
+            },
+            "quota": {
+                "budgets": [{"available": 90.0, "max": 100.0, "remainingPercent": 90.0}],
+                "refillsUpdatedAt": format_unix_secs_iso(now / 1_000),
+                "refills": [{"featureMode": 3, "refillAt": refill_iso}]
+            }
+        })],
+        EnvSnapshot::default(),
+    );
+    let sess = gw
+        .handle_with_remote(
+            Request::builder()
+                .method("GET")
+                .uri("/admin/api/session")
+                .header("Host", "127.0.0.1:47821")
+                .body(Body::empty())
+                .unwrap(),
+            lo,
+        )
+        .await;
+    let cookie = sess
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let sess_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(sess.into_body(), 16_384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let csrf = sess_json["csrf"].as_str().unwrap();
+    let explain = |model: &'static str| {
+        let gw = Arc::clone(&gw);
+        let cookie = cookie.clone();
+        async move {
+            let resp = gw
+                .handle_with_remote(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/admin/api/diagnostics/explain?model={model}"))
+                        .header("Host", "127.0.0.1:47821")
+                        .header("Cookie", &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                    lo,
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            serde_json::from_slice::<Value>(
+                &axum::body::to_bytes(resp.into_body(), 65_536)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap()
+        }
+    };
+    let helium_before = explain("gemini-helium").await;
+    assert_eq!(
+        helium_before["candidates"][0]["tier"], "fallback",
+        "{helium_before}"
+    );
+    let neon_before = explain("gemini-neon").await;
+    assert_eq!(
+        neon_before["candidates"][0]["tier"], "fallback",
+        "{neon_before}"
+    );
+
+    let clear = gw
+        .handle_with_remote(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/api/accounts/acct_1/cooldown/clear")
+                .header("Host", "127.0.0.1:47821")
+                .header("Origin", "http://127.0.0.1:47821")
+                .header("Cookie", &cookie)
+                .header("X-CSRF-Token", csrf)
+                .header("Content-Type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+            lo,
+        )
+        .await;
+    assert_eq!(clear.status(), StatusCode::OK);
+    let clear_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(clear.into_body(), 65_536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(clear_json["remainingCooling"], json!(true));
+    let signals = clear_json["remainingSignals"].as_array().unwrap();
+    assert!(
+        signals
+            .iter()
+            .any(|s| s["model"] == "gemini-neon" && s["reason"] == "quota_refill"),
+        "{clear_json}"
+    );
+    let helium_after = explain("gemini-helium").await;
+    assert_eq!(
+        helium_after["candidates"][0]["tier"], "healthy",
+        "{helium_after}"
+    );
+    let neon_after = explain("gemini-neon").await;
+    assert_eq!(
+        neon_after["candidates"][0]["tier"], "fallback",
+        "{neon_after}"
+    );
+}
+
+#[test]
+fn model_downgrade_persists_bounded_per_model_cooldown_across_reload() {
+    let dir = TempDir::new("model-downgrade");
+    let state_dir = dir.path().join("state");
+    let mut store = StateStore::open(&state_dir, None, OpenMode::CreateIfMissing).unwrap();
+    store.ensure_initialized().unwrap();
+    store.data.accounts = vec![json!({
+        "id": "acct_1",
+        "enabled": true,
+        "refreshToken": "rt1"
+    })];
+    store.save().unwrap();
+    let accts = AccountManager::default();
+    let before = now_ms();
+    accts
+        .record_model_downgrade(&mut store, "acct_1", "gemini-neon")
+        .unwrap();
+    let reloaded = StateStore::open(&state_dir, None, OpenMode::OpenExisting).unwrap();
+    let entry = &reloaded.data.accounts[0]["modelStates"]["gemini-neon"];
+    assert_eq!(entry["lastErrorCode"], "MODEL_DOWNGRADE_REJECTED");
+    let cd = entry["cooldownUntil"].as_u64().unwrap();
+    assert!(
+        cd >= before + 299_000 && cd <= now_ms() + 300_000,
+        "expected bounded per-model cooldown, got {cd} vs {before}"
+    );
 }

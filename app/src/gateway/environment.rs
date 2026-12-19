@@ -406,6 +406,21 @@ pub fn parse_queue_max_pending_env(raw: Option<&str>) -> Result<Option<u64>, Gat
     Ok(Some(n))
 }
 
+/// Parses `GATEWAY_MAX_CONCURRENT_PER_SESSION` (`0` = off, `1..=64` active slots per session).
+pub fn parse_max_concurrent_per_session_env(
+    raw: Option<&str>,
+) -> Result<Option<u64>, GatewayFault> {
+    let Some(n) = parse_strict_int(raw, "INVALID_MAX_CONCURRENT_PER_SESSION")? else {
+        return Ok(None);
+    };
+    if n > 64 {
+        return Err(GatewayFault::bad_request(
+            "INVALID_MAX_CONCURRENT_PER_SESSION",
+        ));
+    }
+    Ok(Some(n))
+}
+
 pub fn parse_downgrade_backoff_retries_env(raw: Option<&str>) -> Result<Option<u64>, GatewayFault> {
     let Some(n) = parse_strict_int(raw, "INVALID_DOWNGRADE_BACKOFF_RETRIES")? else {
         return Ok(None);
@@ -472,6 +487,9 @@ pub fn apply_settings_env_defaults(
         parse_queue_wait_ms_env(env.get("GATEWAY_QUEUE_WAIT_MS").as_deref())?;
     store.queue_max_pending_default =
         parse_queue_max_pending_env(env.get("GATEWAY_QUEUE_MAX_PENDING").as_deref())?;
+    store.max_concurrent_per_session_default = parse_max_concurrent_per_session_env(
+        env.get("GATEWAY_MAX_CONCURRENT_PER_SESSION").as_deref(),
+    )?;
     store.downgrade_backoff_retries_default = parse_downgrade_backoff_retries_env(
         env.get("GATEWAY_DOWNGRADE_BACKOFF_RETRIES").as_deref(),
     )?;

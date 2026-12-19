@@ -9,12 +9,14 @@ mod support;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use gemini_gateway::gateway::environment::EnvSnapshot;
 use gemini_gateway::gateway::pool::PoolPolicy;
+use gemini_gateway::wire::protobuf::{length_delimited, varint_field};
+use gemini_gateway::wire::robin::encode_grpc_frame;
 use resilience_support::{
     HOST, LO, ScriptFn, ScriptReply, Step, accounts, admin_overview, chat_req, chat_tool_req,
     extract_nonce, heartbeat_frame, msg_req, read_file_tool, send_post, spawn_upstream,
@@ -784,4 +786,190 @@ async fn error_telemetry_parity_strict_trailers_anthropic_types_and_sse_send_tim
     );
     assert!(reqs.iter().any(|r| r["path"] == json!("/v1/messages")));
     assert!(reqs.iter().any(|r| r["path"] == json!("/mcp")));
+}
+
+fn rejected_quota_frame(text: &str) -> Vec<u8> {
+    let display = length_delimited(1, text.as_bytes()).unwrap();
+    let mut model = length_delimited(1, b"rc_rejected_quota").unwrap();
+    model.extend_from_slice(&length_delimited(2, &display).unwrap());
+    let mut client = length_delimited(1, &model).unwrap();
+    client.extend_from_slice(&varint_field(31, 6).unwrap());
+    let mut budget_item = Vec::new();
+    budget_item.push((7 << 3) | 5);
+    budget_item.extend_from_slice(&0.0_f32.to_le_bytes());
+    budget_item.push((8 << 3) | 5);
+    budget_item.extend_from_slice(&2400.0_f32.to_le_bytes());
+    let f20 = length_delimited(1, &budget_item).unwrap();
+    client.extend_from_slice(&length_delimited(20, &f20).unwrap());
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3_600;
+    let ts = varint_field(1, secs).unwrap();
+    let mut f33_4 = varint_field(1, 1).unwrap();
+    f33_4.extend_from_slice(&length_delimited(2, &ts).unwrap());
+    let f33 = length_delimited(4, &f33_4).unwrap();
+    client.extend_from_slice(&length_delimited(33, &f33).unwrap());
+    let outer = length_delimited(1003, &length_delimited(1, &client).unwrap()).unwrap();
+    encode_grpc_frame(&outer).unwrap()
+}
+
+#[tokio::test]
+async fn rejected_quota_unary_persists_passive_quota_and_skips_head_ewma() {
+    let script: ScriptFn = Arc::new(|_| {
+        ScriptReply::ok(vec![
+            Step::Frame(rejected_quota_frame("rejected downgrade")),
+            Step::Frame(done_frame()),
+        ])
+    });
+    let (addr, _) = spawn_upstream(script).await;
+    let tmp = TempDir::new("quota-unary-persist");
+    let (gw, key) = make_gw(
+        tmp.path(),
+        addr,
+        PoolPolicy::default(),
+        &json!({}),
+        accounts(1),
+        EnvSnapshot::default(),
+    );
+    let (st, body) = send_post(
+        &gw,
+        "/v1/chat/completions",
+        &key,
+        &chat_req("gemini-neon", "quota rejection", false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    let ov = admin_overview(&gw).await;
+    let req = &ov["requests"][0];
+    assert_eq!(req["errorCode"], "NATIVE_QUOTA_EXHAUSTED");
+    assert_eq!(req["status"], 429);
+    assert!(
+        req["timings"]["totalMs"].is_number(),
+        "early error must attach timings: {req}"
+    );
+    assert!(req["timings"]["attempts"][0]["outcome"].is_string());
+    assert_eq!(ov["accounts"][0]["quota"]["refills"][0]["featureMode"], 1);
+    assert!(ov["accounts"][0]["ewmaHeadMs"].is_null());
+    gw.shutdown();
+    let disk: Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("state/state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(disk["accounts"][0]["quota"]["refills"][0]["featureMode"], 1);
+}
+
+#[tokio::test]
+async fn rejected_quota_streaming_persists_passive_quota() {
+    let script: ScriptFn = Arc::new(|_| {
+        ScriptReply::ok(vec![
+            Step::Frame(rejected_quota_frame("rejected downgrade")),
+            Step::Frame(done_frame()),
+        ])
+    });
+    let (addr, _) = spawn_upstream(script).await;
+    let tmp = TempDir::new("quota-stream-persist");
+    let (gw, key) = make_gw(
+        tmp.path(),
+        addr,
+        PoolPolicy::default(),
+        &json!({}),
+        accounts(1),
+        EnvSnapshot::default(),
+    );
+    let (st, body) = send_post(
+        &gw,
+        "/v1/chat/completions",
+        &key,
+        &chat_req("gemini-neon", "stream quota rejection", true),
+    )
+    .await;
+    assert!(
+        st == StatusCode::OK || st == StatusCode::TOO_MANY_REQUESTS,
+        "unexpected streaming rejection status {st}: {body}"
+    );
+    let ov = admin_overview(&gw).await;
+    assert_eq!(ov["accounts"][0]["quota"]["refills"][0]["featureMode"], 1);
+    assert!(ov["accounts"][0]["ewmaHeadMs"].is_null());
+}
+
+#[tokio::test]
+async fn failover_timings_mark_failed_attempt_and_keep_winner_ttft() {
+    let script: ScriptFn = Arc::new(|req| {
+        if req.token == "tok_1" {
+            let mut reply = ScriptReply::ok(vec![
+                Step::Wait(80),
+                Step::Frame(text_frame("downgraded", Some(6), Some(6))),
+                Step::Frame(done_frame()),
+            ]);
+            reply.trailer_status = "0".into();
+            reply
+        } else {
+            let mut reply = ScriptReply::ok(vec![
+                Step::Wait(20),
+                Step::Frame(text_frame("winner", Some(3), None)),
+                Step::Frame(done_frame()),
+            ]);
+            reply.trailer_status = "0".into();
+            reply
+        }
+    });
+    let (addr, _) = spawn_upstream(script).await;
+    let tmp = TempDir::new("failover-timings");
+    let (gw, key) = make_gw(
+        tmp.path(),
+        addr,
+        PoolPolicy {
+            allow_failover: true,
+            allow_quota_failover: true,
+            ..Default::default()
+        },
+        &json!({ "timeoutMs": 15000 }),
+        accounts(2),
+        EnvSnapshot::default(),
+    );
+    let (st, body) = send_post(
+        &gw,
+        "/v1/chat/completions",
+        &key,
+        &chat_req("gemini-neon", "failover timings", false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body.contains("winner"), "{body}");
+    let ov = admin_overview(&gw).await;
+    let timings = &ov["requests"][0]["timings"];
+    let attempts = timings["attempts"].as_array().unwrap();
+    assert!(attempts.len() >= 2, "{timings}");
+    assert_eq!(attempts[0]["outcome"], "failover");
+    assert_eq!(attempts[1]["outcome"], "ok");
+    let winner_text_ms = attempts[1]["startedAtMs"].as_u64().unwrap()
+        + attempts[1]["firstVerifiedTextMs"].as_u64().unwrap();
+    assert_eq!(timings["firstVerifiedTextMs"], json!(winner_text_ms));
+    assert!(winner_text_ms > attempts[1]["firstVerifiedTextMs"].as_u64().unwrap());
+    assert_ne!(
+        attempts[0]["firstVerifiedTextMs"],
+        attempts[1]["firstVerifiedTextMs"]
+    );
+    let a1 = ov["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "acct_1")
+        .unwrap();
+    let a2 = ov["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "acct_2")
+        .unwrap();
+    assert!(
+        a1["ewmaHeadMs"].is_null(),
+        "rejected acct_1 recorded EWMA: {a1}"
+    );
+    assert!(
+        a2["ewmaHeadMs"].is_number(),
+        "accepted acct_2 EWMA missing: {a2}"
+    );
 }

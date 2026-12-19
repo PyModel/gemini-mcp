@@ -77,6 +77,8 @@ The live end-to-end test runs the CLI and the HTTP gateway on loopback with mock
 - `app/tests/gateway_hardening_regressions.rs`, `app/tests/media_regressions.rs`, `app/tests/protocol_regressions.rs`, `app/tests/transport_regressions.rs`, and `app/tests/wire_and_filter_regressions.rs`: HTTP hardening, native media generation, multimodal and MCP `2025-11-25` contracts, proxy/Terms RPC diagnostics, and pinned ROBIN wire payload vectors.
 - `app/tests/thinking_regressions.rs`: the `@think=` model suffix, `defaultThinkingLevel` and `extendedThinkingEnabled`, asserted on the encoded native thinking level across Chat, Responses, Anthropic, Vertex and MCP.
 - `app/tests/path_alias_regressions.rs`: `/openai/v1`, `/claude/v1` and `/gemini/v1beta` prefix aliases, `GET /v1/models/{id}` and the Anthropic-format `/claude/v1/models`.
+- `app/tests/session_concurrency_regressions.rs`: the `maxConcurrentPerSession` cap. Subagents share their parent's group, over-cap requests queue or get `429 SESSION_CONCURRENCY_LIMIT`, and other sessions keep a slot.
+- `app/tests/tool_json_repair_regressions.rs`: nonce tool-call JSON recovery. Invalid string escapes keep their backslash, several calls in one tag are released, and unrepairable payloads name the problem in the error and the corrective retry.
 - `app/tests/key_limit_regressions.rs` and `app/tests/key_scope_regressions.rs`: per-key limits. The first covers derived states, counting, activation, persistence and the key Admin API. The second covers allowed models, filtered model lists, bound accounts and MCP task ownership. Both use the recording upstream and admin harness in `app/tests/key_support/mod.rs`.
 - `app/tests/key_usage_regressions.rs`: per-key token usage on every text protocol (streamed and whole), `GATEWAY_TOKEN_PRICES` costs, null cost for unpriced models, persistence and `reset-usage`. Uses `key_support`.
 - `app/tests/model_mapping_regressions.rs`: model aliases on every protocol, asserted on the native mode and thinking level the upstream receives; alias validation, per-key alias visibility and persistence. Uses `key_support`.
@@ -98,7 +100,7 @@ The integration files are close to the 1,000-line cap. When one would go over, s
 - For wire changes, assert the encoded bytes and framing, not only the decoded output.
 - When you add or change a parser of untrusted input, add it to the no-panic properties in `property_regressions.rs`. Add a round-trip property for each encoder and decoder pair.
 - For OpenAI changes, cover Chat Completions and Responses, with streaming when the change affects it.
-- **Node parity**: the parity tests compare against `../src/gateway/state.mjs` and `../native-wire/consumer-tool-codec.mjs`. Without those files they print `skipped:` and pass, so they compare nothing (the state test still checks a pinned Node vector). Set `GEMINI_REQUIRE_NODE_PARITY=1` to make a missing file fail them. Check that the files exist before you report parity.
+- **Node parity**: the parity tests compare against checked-in JSON golden fixtures (`app/tests/fixtures/node_state_scrypt_parity.json` and `app/tests/fixtures/node_wire_parity.json`). Missing fixtures fail the tests, and `scripts/check.sh` requires both before running the gate.
 
 ## Code Architecture
 

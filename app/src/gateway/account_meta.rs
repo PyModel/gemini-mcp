@@ -24,6 +24,12 @@ use crate::wire::robin::{
     decode_grpc_frames, decode_usage_info, decode_user_status,
 };
 
+mod cooldown;
+pub(crate) use cooldown::{
+    credential_generation_is_live, record_account_turn_failure,
+    record_account_turn_failure_for_model,
+};
+
 #[derive(Debug, Clone)]
 pub struct QuotaRefreshJob {
     pub id: String,
@@ -127,6 +133,7 @@ pub async fn probe_account_subscription(
         NATIVE_USER_STATUS_PATH
     ))
     .map_err(|_| GatewayFault::new("SUBSCRIPTION_FETCH_FAILED", 502))?;
+    let request_id = format!("req_{}", crate::gateway::state::random_hex(12));
     let resp = send_h2_with_token_retry(
         accounts_mu,
         profile.as_ref(),
@@ -135,6 +142,8 @@ pub async fn probe_account_subscription(
         &rpc_url,
         &wire,
         Duration::from_secs(15),
+        &request_id,
+        "account-subscription",
         env,
     )
     .await?;
@@ -195,6 +204,7 @@ pub async fn probe_account_quota(
         NATIVE_USAGE_INFO_PATH
     ))
     .map_err(|_| GatewayFault::new("QUOTA_FETCH_FAILED", 502))?;
+    let request_id = format!("req_{}", crate::gateway::state::random_hex(12));
     let resp = send_h2_with_token_retry(
         accounts_mu,
         profile.as_ref(),
@@ -203,6 +213,8 @@ pub async fn probe_account_quota(
         &rpc_url,
         &wire,
         Duration::from_secs(15),
+        &request_id,
+        "account-quota",
         env,
     )
     .await?;
@@ -554,83 +566,6 @@ fn load_account_candidate(
 }
 
 impl AccountManager {
-    /// Persists bounded cooldown / failure metadata on transient quota, upstream, or auth faults (`G-05`).
-    pub fn record_account_failure(
-        &self,
-        store: &mut StateStore,
-        id: &str,
-        fault: &GatewayFault,
-    ) -> Result<(), GatewayFault> {
-        let is_quota = matches!(
-            fault.code.as_str(),
-            "NATIVE_QUOTA_EXHAUSTED" | "NATIVE_QUOTA_INSUFFICIENT"
-        );
-        let is_auth = fault.code == "NATIVE_PERMISSION_OR_AUTH";
-        let is_terms = fault.code == "NATIVE_TERMS_REQUIRED";
-        let is_transient = fault.code == "NATIVE_UPSTREAM_UNAVAILABLE";
-        if !is_quota && !is_auth && !is_terms && !is_transient {
-            return Ok(());
-        }
-        let now = now_ms();
-        persist_account_edit(store, id, |acc| {
-            let prev_fails = acc.get("failCount").and_then(Value::as_u64).unwrap_or(0);
-            let next_fails = prev_fails.saturating_add(1);
-            acc.insert("failCount".into(), Value::from(next_fails));
-            let err_msg = fault.to_string();
-            let mut last_err = json!({
-                "code": fault.code,
-                "status": fault.http_status(),
-                "at": now_iso(),
-            });
-            if is_terms {
-                let evidence = json!({
-                    "operation": "accept",
-                    "upstreamHttpStatus": 200,
-                    "grpcStatus": 9,
-                    "upstreamMessage": err_msg,
-                });
-                if let Some(obj) = last_err.as_object_mut() {
-                    obj.insert("nativeEvidence".into(), evidence.clone());
-                }
-                acc.insert(
-                    "terms".into(),
-                    json!({
-                        "status": "error",
-                        "accepted": false,
-                        "message": err_msg,
-                        "evidence": evidence,
-                        "updatedAt": now_iso(),
-                    }),
-                );
-            }
-            acc.insert("lastError".into(), last_err);
-            if is_auth {
-                acc.insert("status".into(), Value::String("auth_error".into()));
-                acc.remove("cooldownUntil");
-            } else if is_terms {
-                acc.insert(
-                    "cooldownUntil".into(),
-                    Value::from(now.saturating_add(300_000)),
-                );
-            } else {
-                let shift = u32::try_from(prev_fails.min(4)).unwrap_or(4);
-                let base_ms: u64 = if is_quota { 15_000 } else { 10_000 };
-                let cap_ms: u64 = if is_quota { 300_000 } else { 60_000 };
-                let wait_ms = if let Some(ra_secs) = fault.retry_after_secs() {
-                    ra_secs.saturating_mul(1_000).clamp(base_ms, cap_ms)
-                } else {
-                    base_ms.saturating_mul(1u64 << shift).min(cap_ms)
-                };
-                acc.insert(
-                    "cooldownUntil".into(),
-                    Value::from(now.saturating_add(wait_ms)),
-                );
-            }
-            acc.insert("updatedAt".into(), Value::from(now));
-        })?;
-        Ok(())
-    }
-
     /// Clears cooldown and failure counters after a successful upstream turn (no-op write if clean, `G-05`).
     pub fn record_account_success(
         &self,
@@ -694,42 +629,6 @@ impl AccountManager {
                 }
             })?;
         }
-        Ok(())
-    }
-
-    /// Explicitly clears cooldown state for an operator-selected account (`G-05`).
-    pub fn clear_account_cooldown(
-        &self,
-        store: &mut StateStore,
-        id: &str,
-    ) -> Result<(), GatewayFault> {
-        require_account(persist_account_edit(store, id, clear_failure_state)?)
-    }
-
-    pub fn record_model_downgrade(
-        &self,
-        store: &mut StateStore,
-        account_id: &str,
-        model: &str,
-    ) -> Result<(), GatewayFault> {
-        let now = now_ms();
-        persist_account_edit(store, account_id, |acc| {
-            let states = acc
-                .entry("modelStates")
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Some(ms) = states.as_object_mut() {
-                let entry = ms
-                    .entry(model.to_string())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert(
-                        "lastErrorCode".into(),
-                        Value::String("MODEL_DOWNGRADE_REJECTED".into()),
-                    );
-                    obj.insert("lastErrorAt".into(), Value::from(now));
-                }
-            }
-        })?;
         Ok(())
     }
 
@@ -926,70 +825,4 @@ impl AccountManager {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gateway::state::{OpenMode, random_hex};
-
-    #[tokio::test]
-    async fn poisoned_store_reports_failed_refresh_without_reading_accounts() {
-        let directory = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(random_hex(16));
-        let store = Arc::new(Mutex::new(
-            StateStore::open(&directory, None, OpenMode::OpenExisting).unwrap(),
-        ));
-        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = store.lock().unwrap();
-            panic!("simulate an interrupted state update");
-        }));
-        assert!(poisoned.is_err() && store.is_poisoned());
-
-        let (updated, failed, results) = refresh_all_accounts_metadata(
-            &store,
-            &Arc::new(Mutex::new(AccountManager::default())),
-            &UpstreamEndpoints::default(),
-            &EnvSnapshot::default(),
-        )
-        .await;
-
-        assert_eq!((updated, failed), (0, 1));
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0]["status"], "failed");
-        assert_eq!(results[0]["code"], "INTERNAL_ERROR");
-        assert!(store.is_poisoned());
-    }
-
-    #[test]
-    fn stale_turn_success_does_not_promote_reconnected_credentials() {
-        let dir = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("gm-token-bind-{}", random_hex(8)));
-        let mut store = StateStore::open(&dir, None, OpenMode::CreateIfMissing).unwrap();
-        store.ensure_initialized().unwrap();
-        store.data.accounts.push(json!({
-            "id": "acct_reconn",
-            "enabled": true,
-            "refreshToken": "rt_new",
-            "terms": { "status": "unknown" }
-        }));
-        store.save().unwrap();
-        let accts = AccountManager::default();
-        // Stale turn using old refresh token must NOT mark new credentials accepted.
-        accts
-            .record_account_success_for_token(&mut store, "acct_reconn", Some("rt_old"))
-            .unwrap();
-        assert_eq!(store.data.accounts[0]["terms"]["status"], json!("unknown"));
-        // Matching refresh token promotes cleanly.
-        accts
-            .record_account_success_for_token(&mut store, "acct_reconn", Some("rt_new"))
-            .unwrap();
-        assert_eq!(store.data.accounts[0]["terms"]["status"], json!("accepted"));
-        assert_eq!(
-            store.data.accounts[0]["terms"]["source"],
-            json!("upstream_verified")
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

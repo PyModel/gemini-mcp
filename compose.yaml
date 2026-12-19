@@ -28,6 +28,7 @@ services:
       - GATEWAY_PREFIX_CACHE
       - GATEWAY_QUEUE_WAIT_MS
       - GATEWAY_QUEUE_MAX_PENDING
+      - GATEWAY_MAX_CONCURRENT_PER_SESSION
       - GATEWAY_DOWNGRADE_BACKOFF_RETRIES
     volumes:
       - gateway-state:/data

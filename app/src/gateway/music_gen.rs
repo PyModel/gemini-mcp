@@ -22,7 +22,7 @@ use crate::gateway::media_turn::{
 };
 use crate::gateway::pool::AccountPool;
 use crate::gateway::provider::{
-    UpstreamEndpoints, extract_grpc_message, extract_grpc_status_strict,
+    UpstreamEndpoints, UpstreamLogCtx, extract_grpc_message, extract_grpc_status_strict,
     map_grpc_status_with_message, open_h2_with_token_retry, record_account_turn_failure,
     record_account_turn_success, remaining_budget, should_failover_fault,
 };
@@ -210,6 +210,10 @@ pub(crate) fn music_native_model(model: &str) -> &'static str {
 /// Executes Lyria 3.5 music generation via streaming `ProcessQuery`, verifying requested
 /// `mp3`/`mp4` readiness, enforcing strict `contribution.usercontent.google.com/download`
 /// allowlists + container checks, and optionally fetching best-effort cover art.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "media pipeline threads the HTTP request id into structured upstream logs"
+)]
 pub async fn execute_music_generation(
     store_mu: &Mutex<StateStore>,
     accounts_mu: &Mutex<AccountManager>,
@@ -218,6 +222,7 @@ pub async fn execute_music_generation(
     endpoints: &UpstreamEndpoints,
     env: &EnvSnapshot,
     req: &NormalizedMusicGenRequest,
+    request_id: &str,
 ) -> Result<GeneratedMusic, GatewayFault> {
     execute_music_generation_with_limit(
         store_mu,
@@ -228,6 +233,7 @@ pub async fn execute_music_generation(
         env,
         req,
         None,
+        request_id,
     )
     .await
 }
@@ -244,9 +250,11 @@ pub async fn execute_music_generation_with_limit(
     env: &EnvSnapshot,
     req: &NormalizedMusicGenRequest,
     max_download_bytes: Option<usize>,
+    request_id: &str,
 ) -> Result<GeneratedMusic, GatewayFault> {
     let (routing_model, mode_category, thinking_level, smart_model_selection) =
         music_model_spec(&req.model);
+    let log_model = routing_model.unwrap_or("gemini-auto");
     let (candidates, profile, timeout_ms) = {
         let store = store_mu.lock()?;
         let list = crate::gateway::provider_pool::eligible_candidates_with_opts(
@@ -344,6 +352,8 @@ pub async fn execute_music_generation_with_limit(
                     &rpc_url,
                     &wire_bytes,
                     open_budget,
+                    request_id,
+                    log_model,
                     env,
                 )
                 .await
@@ -439,7 +449,15 @@ pub async fn execute_music_generation_with_limit(
                     };
                     if grpc_code != 0 {
                         let msg = extract_grpc_message(&resp_headers, consumed.trailers.as_ref());
-                        let mapped = map_grpc_status_with_message(grpc_code, msg.as_deref());
+                        let mapped = map_grpc_status_with_message(
+                            grpc_code,
+                            msg.as_deref(),
+                            UpstreamLogCtx {
+                                request_id,
+                                account_id: &candidate.id,
+                                model: log_model,
+                            },
+                        );
                         return Err(if committed {
                             mapped.with_generation_committed(true)
                         } else {
