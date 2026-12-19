@@ -146,6 +146,60 @@ pub fn contains_builtin_code_exec_from(text: &str, from_byte: usize) -> bool {
     find_builtin_code_exec_from(text, from_byte).is_some()
 }
 
+/// Incremental per-attempt marker watcher for streaming tool turns.
+///
+/// Tracks already-scanned byte offsets for built-in code-exec fences and `[Caller tool result]`
+/// markers, retaining `caller_result_marker_seen` across subsequent chunks until early-stop
+/// validation succeeds or a snapshot replacement resets uncommitted state.
+#[derive(Debug, Default)]
+pub struct StreamToolMarkerWatch {
+    code_exec_checked_len: usize,
+    caller_result_checked_len: usize,
+    caller_result_marker_seen: bool,
+}
+
+impl StreamToolMarkerWatch {
+    /// Resets all tracked offsets and marker state after `SnapshotUpdate::ResetUncommitted`.
+    pub fn reset(&mut self) {
+        self.code_exec_checked_len = 0;
+        self.caller_result_checked_len = 0;
+        self.caller_result_marker_seen = false;
+    }
+
+    /// Incrementally checks `text` for a built-in code-exec fence.
+    #[must_use]
+    pub fn observe_code_exec(&mut self, text: &str) -> bool {
+        let scan_from = if text.len() >= self.code_exec_checked_len {
+            self.code_exec_checked_len
+                .saturating_sub(MAX_CODE_EXEC_MARKER_BYTES)
+        } else {
+            0
+        };
+        let found = contains_builtin_code_exec_from(text, scan_from);
+        self.code_exec_checked_len = text.len();
+        found
+    }
+
+    /// Incrementally checks `text` for `[Caller tool result]`, retaining `true` on later chunks
+    /// when the marker arrived with an incomplete JSON prefix that completes later.
+    #[must_use]
+    pub fn observe_caller_result_marker(&mut self, text: &str) -> bool {
+        if !self.caller_result_marker_seen {
+            let scan_from = if text.len() >= self.caller_result_checked_len {
+                self.caller_result_checked_len
+                    .saturating_sub(crate::openai::caller_result::CALLER_RESULT_MARKER_BYTES)
+            } else {
+                0
+            };
+            if crate::openai::caller_result::contains_caller_result_marker_from(text, scan_from) {
+                self.caller_result_marker_seen = true;
+            }
+            self.caller_result_checked_len = text.len();
+        }
+        self.caller_result_marker_seen
+    }
+}
+
 /// Strips leaked built-in code execution fences (```` ```python?code_reference ```` /
 /// ```` ```bash?code_reference ````) emitted by upstream Gemini web/sandbox models (`G-02`).
 #[must_use]

@@ -5,6 +5,20 @@
 const MARKER: &str = "[Caller tool result]";
 const JSON_KEY: &str = "{\"tool_call_id\"";
 
+/// Byte length of the `[Caller tool result]` marker.
+pub const CALLER_RESULT_MARKER_BYTES: usize = MARKER.len();
+
+/// Returns `true` if `text` contains `[Caller tool result]` at or after `from_byte`,
+/// walking back to a UTF-8 character boundary when needed.
+#[must_use]
+pub fn contains_caller_result_marker_from(text: &str, from_byte: usize) -> bool {
+    let mut i = from_byte.min(text.len());
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    text.get(i..).is_some_and(|s| s.contains(MARKER))
+}
+
 /// Classification of a line/fragment against the `[Caller tool result] {"tool_call_id": ...}` pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallerResultClass {

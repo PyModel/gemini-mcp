@@ -483,15 +483,24 @@ impl GatewayApp {
             .abort_all_listeners();
     }
 
-    /// Writes pending key usage, then releases the exclusive `StateStore` POSIX lock and
-    /// removes `runtime.lock` cleanly. A poisoned store is released without writing.
+    /// Writes pending key usage, fences out deferred writers, then releases the exclusive
+    /// `StateStore` POSIX lock and removes `runtime.lock` cleanly. A poisoned store is fenced and
+    /// released without writing.
     pub fn shutdown(&self) {
         self.begin_shutdown();
-        self.flush_key_usage();
-        self.store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unlock();
+        match self.store.lock() {
+            Ok(mut store) => {
+                if let Err(err) = store.flush_and_unlock() {
+                    eprintln!(
+                        "{}",
+                        json!({ "event": "key_usage.flush_failed", "code": err.code })
+                    );
+                }
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().unlock();
+            }
+        }
     }
 
     /// Subscribes to the graceful-shutdown watch channel (flipped to `true` in `begin_shutdown`).

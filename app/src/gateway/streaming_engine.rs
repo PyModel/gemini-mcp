@@ -51,9 +51,7 @@ use crate::gateway::turn_finalize::{
 };
 use crate::openai::stop_filter::StopSequenceFilter;
 use crate::openai::text_filter::StreamingTextFilter;
-use crate::openai::tool_nonce::{
-    MAX_CODE_EXEC_MARKER_BYTES, contains_builtin_code_exec_from, tool_nonce_tags,
-};
+use crate::openai::tool_nonce::{StreamToolMarkerWatch, tool_nonce_tags};
 use crate::openai::tool_repair::has_unclosed_tool_envelope;
 use crate::wire::protobuf::MAX_MESSAGE_BYTES;
 use crate::wire::robin::{decode_grpc_frames_bytes, decode_process_query_frame};
@@ -197,8 +195,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             }
             let mut stop_matched = false;
             let mut prefix_broken = false;
-            let mut code_exec_checked_len = 0usize;
-            let mut caller_result_checked_len = 0usize;
+            let mut tool_watch = StreamToolMarkerWatch::default();
             completed = false;
             let mut candidate_finished = false;
             let mut candidate_finished_at: Option<std::time::Instant> = None;
@@ -360,7 +357,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                                 {
                                                     if upd == SnapshotUpdate::ResetUncommitted {
                                                         cr_scanner.reset();
-                                                        caller_result_checked_len = 0;
+                                                        tool_watch.reset();
                                                     }
                                                     candidate_finished = false;
                                                     candidate_finished_at = None;
@@ -406,13 +403,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                         timings.record_first_verified_text();
                                         // G-02: abort built-in sandbox code_reference immediately when tools are active.
                                         if tool_nonce.is_some() {
-                                            let scan_from = if t.len() >= code_exec_checked_len {
-                                                code_exec_checked_len
-                                                    .saturating_sub(MAX_CODE_EXEC_MARKER_BYTES)
-                                            } else {
-                                                0
-                                            };
-                                            if contains_builtin_code_exec_from(&t, scan_from) {
+                                            if tool_watch.observe_code_exec(&t) {
                                                 saw_code_exec = true;
                                                 final_text = t;
                                                 if let Some(rem) = frames.get(frame_idx + 1..)
@@ -424,19 +415,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                                 }
                                                 break;
                                             }
-                                            code_exec_checked_len = t.len();
-                                            let cr_scan_from =
-                                                if t.len() >= caller_result_checked_len {
-                                                    caller_result_checked_len.saturating_sub(20)
-                                                } else {
-                                                    0
-                                                };
-                                            let saw_cr_marker =
-                                                t.get(cr_scan_from..).is_some_and(|s| {
-                                                    s.contains("[Caller tool result]")
-                                                });
-                                            caller_result_checked_len = t.len();
-                                            if saw_cr_marker
+                                            if tool_watch.observe_caller_result_marker(&t)
                                                 && let (Some(n), Some((ot, ct))) =
                                                     (tool_nonce.as_deref(), nonce_tags_ref)
                                                 && should_early_stop_caller_result_with_tags(

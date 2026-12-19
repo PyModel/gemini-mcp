@@ -369,10 +369,7 @@ impl StateStore {
     ///
     /// The save fault; the usage stays marked for the next flush.
     pub fn flush_key_usage(&mut self) -> Result<(), GatewayFault> {
-        if self
-            .key_usage_dirty
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if self.has_unpersisted_changes() {
             self.save()?;
         }
         Ok(())

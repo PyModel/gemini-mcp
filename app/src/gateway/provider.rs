@@ -502,6 +502,7 @@ pub async fn execute_chat_turn(
                                                         if upd == SnapshotUpdate::ResetUncommitted {
                                                             idle_tracker.reset_on_revision();
                                                             thought_acc.reset();
+                                                            final_text.clear();
                                                             candidate_finished = false;
                                                             candidate_finished_at = None;
                                                         } else if t.len() > final_text.len()

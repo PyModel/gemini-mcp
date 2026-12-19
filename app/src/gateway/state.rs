@@ -359,9 +359,14 @@ pub struct StateStore {
     closed: bool,
     /// Admitted key usage and deferred hot-path metadata not yet written; see [`StateStore::flush_key_usage`].
     key_usage_dirty: AtomicBool,
-    save_io_lock: Arc<Mutex<()>>,
+    save_io: Arc<Mutex<SaveIoState>>,
     state_gen: AtomicU64,
-    last_persisted_gen: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+struct SaveIoState {
+    closed: bool,
+    last_persisted_gen: u64,
 }
 
 /// Serialized state snapshot flushed to disk outside the `StateStore` mutex.
@@ -370,22 +375,23 @@ pub(crate) struct DeferredFlushSnapshot {
     file: PathBuf,
     serialized: String,
     gen_id: u64,
-    save_io_lock: Arc<Mutex<()>>,
-    last_persisted_gen: Arc<AtomicU64>,
+    save_io: Arc<Mutex<SaveIoState>>,
 }
 
 impl DeferredFlushSnapshot {
     pub(crate) fn write(self) -> Result<(), GatewayFault> {
-        let _io = self
-            .save_io_lock
+        let mut io = self
+            .save_io
             .lock()
             .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
-        if self.last_persisted_gen.load(Ordering::Acquire) >= self.gen_id {
+        if io.last_persisted_gen >= self.gen_id {
             return Ok(());
         }
+        if io.closed {
+            return Err(GatewayFault::new("STATE_CLOSED", 503));
+        }
         fs_guard::write_state_file_atomic(&self.directory, &self.file, &self.serialized)?;
-        self.last_persisted_gen
-            .fetch_max(self.gen_id, Ordering::AcqRel);
+        io.last_persisted_gen = io.last_persisted_gen.max(self.gen_id);
         Ok(())
     }
 }
@@ -490,9 +496,8 @@ impl StateStore {
             pid_identity: None,
             closed: false,
             key_usage_dirty: AtomicBool::new(false),
-            save_io_lock: Arc::new(Mutex::new(())),
+            save_io: Arc::new(Mutex::new(SaveIoState::default())),
             state_gen: AtomicU64::new(0),
-            last_persisted_gen: Arc::new(AtomicU64::new(0)),
         };
         store.data.admin = store.runtime_admin.clone();
         match fs::symlink_metadata(&store.file) {
@@ -708,30 +713,49 @@ impl StateStore {
             file: self.file.clone(),
             serialized,
             gen_id,
-            save_io_lock: Arc::clone(&self.save_io_lock),
-            last_persisted_gen: Arc::clone(&self.last_persisted_gen),
+            save_io: Arc::clone(&self.save_io),
         }))
     }
 
+    pub(crate) fn has_unpersisted_changes(&self) -> bool {
+        if self.key_usage_dirty.load(Ordering::Acquire) {
+            return true;
+        }
+        let io = self
+            .save_io
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.state_gen.load(Ordering::Acquire) > io.last_persisted_gen
+    }
+
     pub(crate) fn mark_deferred_flush_failed(&mut self) {
-        self.key_usage_dirty.store(true, Ordering::Release);
+        if !self.closed {
+            self.key_usage_dirty.store(true, Ordering::Release);
+        }
+    }
+
+    fn write_under_io_lock(&self, io: &mut SaveIoState) -> Result<(), GatewayFault> {
+        let serialized = serde_json::to_string_pretty(&self.data)
+            .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
+        fs_guard::write_state_file_atomic(&self.directory, &self.file, &serialized)?;
+        let gen_id = self.state_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        io.last_persisted_gen = io.last_persisted_gen.max(gen_id);
+        self.key_usage_dirty.store(false, Ordering::Release);
+        Ok(())
     }
 
     pub fn save(&self) -> Result<(), GatewayFault> {
         if self.closed {
             return Err(GatewayFault::new("STATE_CLOSED", 503));
         }
-        let serialized = serde_json::to_string_pretty(&self.data)
-            .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
-        let gen_id = self.state_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        let _io = self
-            .save_io_lock
+        let mut io = self
+            .save_io
             .lock()
             .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
-        fs_guard::write_state_file_atomic(&self.directory, &self.file, &serialized)?;
-        self.last_persisted_gen.fetch_max(gen_id, Ordering::AcqRel);
-        self.key_usage_dirty.store(false, Ordering::Release);
-        Ok(())
+        if io.closed {
+            return Err(GatewayFault::new("STATE_CLOSED", 503));
+        }
+        self.write_under_io_lock(&mut io)
     }
 
     pub(crate) fn runtime_locked(directory: &Path) -> Result<bool, GatewayFault> {
@@ -794,10 +818,14 @@ impl StateStore {
         }
         self.lock_file = Some(dir_file);
         self.closed = false;
+        self.save_io
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed = false;
         Ok(())
     }
 
-    pub fn unlock(&mut self) {
+    fn release_lock_file(&mut self) {
         if let Some(f) = self.lock_file.take() {
             let pid_path = self.directory.join("runtime.lock");
             #[cfg(unix)]
@@ -813,7 +841,39 @@ impl StateStore {
             }
             drop(f);
         }
+    }
+
+    /// Flushes any dirty state or unpublished deferred snapshot, fences out deferred writers,
+    /// and releases the exclusive directory lock.
+    pub(crate) fn flush_and_unlock(&mut self) -> Result<(), GatewayFault> {
+        let mut write_err = None;
+        if !self.closed {
+            let mut io = self
+                .save_io
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let needs_write = self.key_usage_dirty.load(Ordering::Acquire)
+                || self.state_gen.load(Ordering::Acquire) > io.last_persisted_gen;
+            if needs_write && !io.closed {
+                write_err = self.write_under_io_lock(&mut io).err();
+            }
+            io.closed = true;
+        }
         self.closed = true;
+        self.release_lock_file();
+        write_err.map_or(Ok(()), Err)
+    }
+
+    pub fn unlock(&mut self) {
+        self.closed = true;
+        {
+            let mut io = self
+                .save_io
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            io.closed = true;
+        }
+        self.release_lock_file();
     }
 }
 

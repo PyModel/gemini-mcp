@@ -461,3 +461,293 @@ async fn perf_benchmark_hot_paths() {
         peak = peak_b.load(Ordering::Acquire),
     );
 }
+
+fn text_frame_with_response_id(resp_id: &str, text: &str, mode_cat: u64) -> Vec<u8> {
+    let display = length_delimited(1, text.as_bytes()).unwrap();
+    let mut model = length_delimited(1, resp_id.as_bytes()).unwrap();
+    model.extend_from_slice(&length_delimited(2, &display).unwrap());
+    let mut client = length_delimited(1, &model).unwrap();
+    client.extend_from_slice(&varint_field(41, mode_cat).unwrap());
+    let outer = length_delimited(1003, &length_delimited(1, &client).unwrap()).unwrap();
+    encode_grpc_frame(&outer).unwrap()
+}
+
+fn extract_nonce(req_bytes: &[u8]) -> Option<String> {
+    let lossy = String::from_utf8_lossy(req_bytes);
+    let (_, rest) = lossy.split_once("<gmc_call_")?;
+    let (nonce, _) = rest.split_once('>')?;
+    Some(nonce.to_string())
+}
+
+#[tokio::test]
+async fn reload_env_invalid_max_in_flight_returns_422_without_mutating_state() {
+    let dir = TempDir::new("reload-422");
+    let (h2_addr, _) = spawn_mock_h2(0, false).await;
+    let (gw, _api_key) = make_gw(
+        dir.path(),
+        h2_addr,
+        PoolPolicy::default(),
+        &json!({ "maxConcurrent": 8 }),
+        vec![ready_account("acc_r")],
+        EnvSnapshot::from_pairs(BTreeMap::<String, String>::new()),
+    );
+
+    let bad_env = EnvSnapshot::from_pairs([
+        ("GATEWAY_MAX_IN_FLIGHT_PER_ACCOUNT", "0"),
+        ("GATEWAY_NATIVE_YOUTUBE", "1"),
+    ]);
+    let err = gw.reload_env_snapshot(&bad_env).await.unwrap_err();
+    assert_eq!(err.http_status(), 422);
+    assert_eq!(err.code, "INVALID_MAX_IN_FLIGHT_PER_ACCOUNT");
+}
+
+#[test]
+fn stream_tool_marker_watch_handles_utf8_boundaries_and_reset() {
+    use gemini_gateway::openai::tool_nonce::StreamToolMarkerWatch;
+
+    let mut watch = StreamToolMarkerWatch::default();
+    // Multi-byte UTF-8 prefix + split `[Caller tool result]` across chunks.
+    let c1 = format!("{}[Caller tool", "你好世界".repeat(12));
+    assert!(!watch.observe_caller_result_marker(&c1));
+    let c2 = format!("{c1} result]\n{{\"tool_");
+    assert!(watch.observe_caller_result_marker(&c2));
+    // Subsequent chunk retains marker_seen=true even when marker is past the tail window.
+    let c3 = format!(
+        "{c2}call_id\":\"x\",\"output\":\"ok\"}}\n{}",
+        "z".repeat(80)
+    );
+    assert!(watch.observe_caller_result_marker(&c3));
+
+    // ResetUncommitted clears both marker state and code_exec offset.
+    let long_prose = "x".repeat(200);
+    assert!(!watch.observe_code_exec(&long_prose));
+    watch.reset();
+    assert!(!watch.observe_caller_result_marker("clean replacement"));
+    let replaced_exec = format!(
+        "```python?code_reference\nprint(1)\n```\n{}",
+        "y".repeat(220)
+    );
+    assert!(watch.observe_code_exec(&replaced_exec));
+}
+
+#[tokio::test]
+async fn provider_reset_uncommitted_rescans_code_exec_marker_from_byte_zero() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h2_addr = listener.local_addr().unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let attempts_srv = Arc::clone(&attempts_srv);
+            tokio::spawn(async move {
+                let Ok(mut conn) = h2::server::handshake(stream).await else {
+                    return;
+                };
+                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                    let attempts_srv = Arc::clone(&attempts_srv);
+                    tokio::spawn(async move {
+                        let mut body = req.into_body();
+                        let mut req_bytes = Vec::new();
+                        while let Some(Ok(chunk)) = body.data().await {
+                            req_bytes.extend_from_slice(&chunk);
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                        }
+                        let nonce = extract_nonce(&req_bytes).unwrap();
+                        let attempt = attempts_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                        let resp = Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .unwrap();
+                        let Ok(mut send) = respond.send_response(resp, false) else {
+                            return;
+                        };
+                        if attempt == 1 {
+                            // Frame 1: 200 bytes of harmless prose on response_id "r1".
+                            let prose = "A".repeat(200);
+                            let f1 = text_frame_with_response_id("r1", &prose, 1);
+                            let _ = send.send_data(Bytes::from(f1), false);
+                            // Frame 2: same-ID ResetUncommitted replacement placing code_reference
+                            // at byte 0 (before previous offset 200 - 24 = 176), then stalling.
+                            let replaced = format!(
+                                "```python?code_reference\nprint(1)\n```\n{}",
+                                "B".repeat(220)
+                            );
+                            let f2 = text_frame_with_response_id("r1", &replaced, 1);
+                            let _ = send.send_data(Bytes::from(f2), false);
+                            // Hold stream open until client aborts on saw_code_exec.
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                        } else {
+                            let call = format!(
+                                "<gmc_call_{nonce}>{{\"name\":\"lookup\",\"arguments\":{{\"q\":\"ok\"}}}}</gmc_call_{nonce}>"
+                            );
+                            let f = text_frame_with_response_id("r2", &call, 1);
+                            let _ = send.send_data(Bytes::from(f), false);
+                            let _ = send.send_data(Bytes::from(done_frame()), false);
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", "0".parse().unwrap());
+                            let _ = send.send_trailers(trailers);
+                        }
+                    });
+                }
+            });
+        }
+    });
+
+    let dir = TempDir::new("reset-code-exec");
+    let lo = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let (gw, api_key) = make_gw(
+        dir.path(),
+        h2_addr,
+        PoolPolicy::default(),
+        &json!({ "timeoutMs": 2000 }),
+        vec![ready_account("acc_u")],
+        EnvSnapshot::from_pairs(BTreeMap::<String, String>::new()),
+    );
+    let payload = json!({
+        "model": "gemini-helium",
+        "messages": [{ "role": "user", "content": "Look up ok" }],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "q": { "type": "string" } },
+                    "required": ["q"]
+                }
+            }
+        }],
+        "stream": false
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("Host", "127.0.0.1:47821")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {api_key}"))
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+
+    let resp = tokio::time::timeout(Duration::from_secs(3), gw.handle_with_remote(req, lo))
+        .await
+        .expect("provider must early-abort ResetUncommitted code_exec and retry");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(attempts.load(Ordering::Acquire), 2);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "lookup"
+    );
+}
+
+#[tokio::test]
+async fn streaming_caller_result_early_stops_when_json_completes_in_later_chunk() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h2_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(mut conn) = h2::server::handshake(stream).await else {
+                    return;
+                };
+                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                    tokio::spawn(async move {
+                        let mut body = req.into_body();
+                        let mut req_bytes = Vec::new();
+                        while let Some(Ok(chunk)) = body.data().await {
+                            req_bytes.extend_from_slice(&chunk);
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                        }
+                        let nonce = extract_nonce(&req_bytes).unwrap();
+                        let resp = Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .unwrap();
+                        let Ok(mut send) = respond.send_response(resp, false) else {
+                            return;
+                        };
+                        let call = format!(
+                            "<gmc_call_{nonce}>{{\"name\":\"lookup\",\"arguments\":{{\"q\":\"hi\"}}}}</gmc_call_{nonce}>\n"
+                        );
+                        // Frame 1: marker arrives with incomplete JSON prefix.
+                        let f1_text = format!("{call}[Caller tool result]\n{{\"tool_");
+                        let _ = send.send_data(
+                            Bytes::from(text_frame_with_response_id("rs1", &f1_text, 1)),
+                            false,
+                        );
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        // Frame 2: appended JSON completes the hallucinated caller-result section.
+                        let f2_text = format!(
+                            "{f1_text}call_id\":\"fake_1\",\"output\":\"hallucinated\"}}\nmore hallucinated text"
+                        );
+                        let _ = send.send_data(
+                            Bytes::from(text_frame_with_response_id("rs1", &f2_text, 1)),
+                            false,
+                        );
+                        // Hold stream open so only early-stop can finish promptly.
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    });
+                }
+            });
+        }
+    });
+
+    let dir = TempDir::new("stream-cr-split");
+    let lo = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let (gw, api_key) = make_gw(
+        dir.path(),
+        h2_addr,
+        PoolPolicy::default(),
+        &json!({ "timeoutMs": 6000 }),
+        vec![ready_account("acc_s")],
+        EnvSnapshot::from_pairs(BTreeMap::<String, String>::new()),
+    );
+    let payload = json!({
+        "model": "gemini-helium",
+        "messages": [{ "role": "user", "content": "Look up hi" }],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "q": { "type": "string" } },
+                    "required": ["q"]
+                }
+            }
+        }],
+        "stream": true
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("Host", "127.0.0.1:47821")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {api_key}"))
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+
+    let resp = gw.handle_with_remote(req, lo).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = tokio::time::timeout(
+        Duration::from_secs(2),
+        axum::body::to_bytes(resp.into_body(), 1024 * 1024),
+    )
+    .await
+    .expect("streaming detector must early-stop once appended JSON completes")
+    .unwrap();
+    let sse = String::from_utf8_lossy(&raw);
+    assert!(sse.contains("\"name\":\"lookup\""), "sse={sse}");
+    assert!(
+        sse.contains("\"finish_reason\":\"tool_calls\""),
+        "sse={sse}"
+    );
+    assert!(!sse.contains("hallucinated"), "sse={sse}");
+}

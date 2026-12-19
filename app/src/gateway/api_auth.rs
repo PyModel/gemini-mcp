@@ -243,7 +243,8 @@ impl GatewayApp {
         let result = match prepared {
             Ok(Some(snap)) => {
                 let res = snap.write();
-                if res.is_err()
+                if let Err(ref err) = res
+                    && err.code != "STATE_CLOSED"
                     && let Ok(mut store) = self.store.lock()
                 {
                     store.mark_deferred_flush_failed();
@@ -253,7 +254,9 @@ impl GatewayApp {
             Ok(None) => Ok(()),
             Err(err) => Err(err),
         };
-        if let Err(err) = result {
+        if let Err(err) = result
+            && !(err.code == "STATE_CLOSED" && self.closing.load(Ordering::Acquire))
+        {
             eprintln!(
                 "{}",
                 json!({ "event": "key_usage.flush_failed", "code": err.code })
