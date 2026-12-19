@@ -208,6 +208,11 @@ pub(crate) async fn run_prepared_mcp_tool(
                     if let Err(e) = record_failovers(&out.failover_events, &out.request_id) {
                         return McpToolOutcome::InternalFault(e);
                     }
+                    let tokens = TokenTally::turn(&out.turn);
+                    let est_cost = store
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.runtime_token_prices.estimate_one(norm.model.id, tokens));
                     match telemetry.lock() {
                         Ok(mut telem) => telem.record_request_with_metrics(
                             RequestSample {
@@ -219,6 +224,9 @@ pub(crate) async fn run_prepared_mcp_tool(
                                 status: 200,
                                 duration_ms: elapsed_ms,
                                 error_code: None,
+                                input_tokens: Some(tokens.input),
+                                output_tokens: Some(tokens.output),
+                                estimated_cost_usd: est_cost,
                                 key_id: credit.key_id().map(Box::from),
                                 ..Default::default()
                             },
@@ -227,7 +235,6 @@ pub(crate) async fn run_prepared_mcp_tool(
                         ),
                         Err(err) => return McpToolOutcome::InternalFault(err.into()),
                     }
-                    let tokens = TokenTally::turn(&out.turn);
                     credit.record(&store, norm.model.id, tokens);
                     let base_text = if out.turn.content.is_empty() {
                         "(empty response)".to_string()

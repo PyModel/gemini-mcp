@@ -212,6 +212,21 @@ td .subline { display: block; margin-top: .25rem; color: var(--muted); font-size
 .filterbar input, .filterbar select { min-height: 44px; font-size: 1rem; }
 .filter-chips { display: flex; flex-wrap: wrap; gap: .5rem; padding: .875rem 1.5rem; border-bottom: 1px solid var(--border); }
 .filter-chips button { min-height: 44px; padding: .5rem .875rem; border-radius: 999px; font-size: .875rem; white-space: normal; }
+.quota-summary { display: grid; gap: .875rem; padding: 1rem 1.5rem; border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--inset) 42%, var(--surface)); }
+.quota-summary-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .625rem 1rem; }
+.quota-summary-stats { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem .625rem; font-size: .875rem; }
+.quota-breakdown-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: .75rem; }
+.quota-group { display: grid; align-content: start; gap: .5rem; min-width: 0; padding: .875rem 1rem; border: 1px solid var(--border); border-radius: 1rem; background: var(--surface); }
+.quota-group h3 { font-size: .8125rem; font-weight: 620; color: var(--muted); }
+.quota-bar-btn { display: grid; gap: .375rem; width: 100%; min-height: 44px; padding: .5rem .625rem; border: 1px solid transparent; border-radius: .75rem; background: transparent; text-align: start; font-weight: 500; }
+.quota-bar-btn:hover { background: var(--hover); }
+.quota-bar-btn.is-active { background: var(--surface-active); border-color: color-mix(in srgb, var(--primary) 32%, transparent); }
+.quota-bar-meta { display: flex; align-items: center; justify-content: space-between; gap: .5rem; min-width: 0; font-size: .8125rem; }
+.quota-bar-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-weight: 550; }
+.quota-bar-nums { display: inline-flex; align-items: center; gap: .375rem; flex-shrink: 0; color: var(--muted); font-size: .75rem; white-space: nowrap; }
+.quota-bar-track { width: 100%; height: 4px; border-radius: 999px; background: var(--inset); overflow: hidden; }
+.quota-bar-fill { display: block; height: 100%; border-radius: inherit; background: var(--primary); }
+.quota-bar-fill.is-warn { background: var(--amber); }
 .empty { display: grid; justify-items: center; gap: .75rem; padding: 3rem 1.5rem; text-align: center; color: var(--muted); }
 .empty svg { width: 2.75rem; height: 2.75rem; padding: .625rem; border-radius: .875rem; background: var(--inset); color: var(--muted); }
 .empty strong { color: var(--text); font-size: 1.0625rem; font-weight: 600; letter-spacing: -.015em; }

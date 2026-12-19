@@ -751,3 +751,100 @@ async fn streaming_caller_result_early_stops_when_json_completes_in_later_chunk(
     );
     assert!(!sse.contains("hallucinated"), "sse={sse}");
 }
+
+#[tokio::test]
+async fn admin_ui_banner_layout_and_request_quota_attribution() {
+    let dir = TempDir::new("ui-banner-quota");
+    let (h2_addr, _) = spawn_mock_h2(0, false).await;
+    let lo = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let (gw, api_key) = make_gw(
+        dir.path(),
+        h2_addr,
+        PoolPolicy::default(),
+        &json!({ "maxConcurrent": 8 }),
+        vec![ready_account("acc_q")],
+        EnvSnapshot::from_pairs(BTreeMap::<String, String>::new()),
+    );
+
+    // Send a chat completion with the API key so overview records keyId + token estimates.
+    let resp = gw.handle_with_remote(chat_request(&api_key), lo).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let ov = admin_overview(&gw, lo).await;
+    let key_labels = ov["keyLabels"].as_object().unwrap();
+    assert!(
+        !key_labels.is_empty(),
+        "overview must expose keyLabels map for caller attribution"
+    );
+    // Ensure keyLabels never leaks raw API key secrets.
+    let key_labels_str = serde_json::to_string(key_labels).unwrap();
+    assert!(!key_labels_str.contains(&api_key));
+
+    let req_sample = &ov["requests"][0];
+    let key_id = req_sample["keyId"].as_str().unwrap();
+    assert!(
+        key_labels.contains_key(key_id),
+        "request sample keyId must resolve via overview.keyLabels"
+    );
+    assert!(req_sample["inputTokens"].as_u64().unwrap_or(0) > 0);
+    assert!(req_sample["outputTokens"].as_u64().unwrap_or(0) > 0);
+
+    // Verify embedded Admin UI CSS fixes banner position/spacing and JS exposes quota filters.
+    let css_resp = gw
+        .handle_with_remote(
+            Request::builder()
+                .method("GET")
+                .uri("/admin/styles.css")
+                .header("Host", "127.0.0.1:47821")
+                .body(Body::empty())
+                .unwrap(),
+            lo,
+        )
+        .await;
+    assert_eq!(css_resp.status(), StatusCode::OK);
+    let css = String::from_utf8(
+        axum::body::to_bytes(css_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(css.contains("margin: 14px 20px;"));
+    assert!(css.contains("grid-template-columns: minmax(0, 1fr) auto;"));
+    assert!(css.contains("minmax(min(100%, 340px), 1fr)"));
+    assert!(css.contains("align-items: stretch;"));
+    assert!(css.contains("white-space: pre;"));
+    assert!(css.contains(".account-test-btn"));
+    assert!(css.contains(".quota-summary"));
+
+    let js_resp = gw
+        .handle_with_remote(
+            Request::builder()
+                .method("GET")
+                .uri("/admin/app.js")
+                .header("Host", "127.0.0.1:47821")
+                .body(Body::empty())
+                .unwrap(),
+            lo,
+        )
+        .await;
+    assert_eq!(js_resp.status(), StatusCode::OK);
+    let js = String::from_utf8(
+        axum::body::to_bytes(js_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    for needle in [
+        "keyDisplayName",
+        "isQuotaRequest",
+        "quotaConsumptionSummary",
+        "request-key",
+        "request-path",
+        "request-sort",
+        "keyLabels",
+    ] {
+        assert!(js.contains(needle), "admin app.js missing {needle}");
+    }
+}
