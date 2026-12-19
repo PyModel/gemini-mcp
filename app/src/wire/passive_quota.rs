@@ -536,7 +536,7 @@ impl PassiveQuotaCollector {
             && let (Ok(mut st), Ok(accts)) = (store_mu.lock(), accounts_mu.lock())
             && accts.credential_generation(account_id) == expected_cred_gen
         {
-            let _ = accts.record_quota(&mut st, account_id, obs);
+            accts.record_quota_deferred(&mut st, account_id, &obs);
         }
     }
 }

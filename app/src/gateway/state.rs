@@ -5,6 +5,8 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -355,8 +357,43 @@ pub struct StateStore {
     #[cfg(unix)]
     pid_identity: Option<FileIdentity>,
     closed: bool,
-    /// Admitted key usage not yet written; see [`StateStore::flush_key_usage`].
-    key_usage_dirty: bool,
+    /// Admitted key usage and deferred hot-path metadata not yet written; see [`StateStore::flush_key_usage`].
+    key_usage_dirty: AtomicBool,
+    save_io: Arc<Mutex<SaveIoState>>,
+    state_gen: AtomicU64,
+}
+
+#[derive(Default)]
+struct SaveIoState {
+    closed: bool,
+    last_persisted_gen: u64,
+}
+
+/// Serialized state snapshot flushed to disk outside the `StateStore` mutex.
+pub(crate) struct DeferredFlushSnapshot {
+    directory: PathBuf,
+    file: PathBuf,
+    serialized: String,
+    gen_id: u64,
+    save_io: Arc<Mutex<SaveIoState>>,
+}
+
+impl DeferredFlushSnapshot {
+    pub(crate) fn write(self) -> Result<(), GatewayFault> {
+        let mut io = self
+            .save_io
+            .lock()
+            .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
+        if io.last_persisted_gen >= self.gen_id {
+            return Ok(());
+        }
+        if io.closed {
+            return Err(GatewayFault::new("STATE_CLOSED", 503));
+        }
+        fs_guard::write_state_file_atomic(&self.directory, &self.file, &self.serialized)?;
+        io.last_persisted_gen = io.last_persisted_gen.max(self.gen_id);
+        Ok(())
+    }
 }
 
 impl fmt::Debug for StateStore {
@@ -458,7 +495,9 @@ impl StateStore {
             #[cfg(unix)]
             pid_identity: None,
             closed: false,
-            key_usage_dirty: false,
+            key_usage_dirty: AtomicBool::new(false),
+            save_io: Arc::new(Mutex::new(SaveIoState::default())),
+            state_gen: AtomicU64::new(0),
         };
         store.data.admin = store.runtime_admin.clone();
         match fs::symlink_metadata(&store.file) {
@@ -549,7 +588,7 @@ impl StateStore {
     #[must_use]
     pub fn settings(&self) -> GatewaySettings {
         let mut parsed: GatewaySettings =
-            serde_json::from_value(self.data.settings.clone()).unwrap_or_default();
+            GatewaySettings::deserialize(&self.data.settings).unwrap_or_default();
         if let Some(obj) = self.data.settings.as_object() {
             if !obj.contains_key("nativeYoutubeEnabled")
                 && let Some(d) = self.native_youtube_default
@@ -652,48 +691,71 @@ impl StateStore {
         scrypt_hex(value, &rt.salt).is_ok_and(|h| ct_eq(&h, &rt.hash))
     }
 
+    pub(crate) fn mark_deferred_dirty(&mut self) {
+        self.key_usage_dirty.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn prepare_deferred_flush(
+        &mut self,
+    ) -> Result<Option<DeferredFlushSnapshot>, GatewayFault> {
+        if !self.key_usage_dirty.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if self.closed {
+            return Err(GatewayFault::new("STATE_CLOSED", 503));
+        }
+        let serialized = serde_json::to_string_pretty(&self.data)
+            .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
+        let gen_id = self.state_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.key_usage_dirty.store(false, Ordering::Release);
+        Ok(Some(DeferredFlushSnapshot {
+            directory: self.directory.clone(),
+            file: self.file.clone(),
+            serialized,
+            gen_id,
+            save_io: Arc::clone(&self.save_io),
+        }))
+    }
+
+    pub(crate) fn has_unpersisted_changes(&self) -> bool {
+        if self.key_usage_dirty.load(Ordering::Acquire) {
+            return true;
+        }
+        let io = self
+            .save_io
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.state_gen.load(Ordering::Acquire) > io.last_persisted_gen
+    }
+
+    pub(crate) fn mark_deferred_flush_failed(&mut self) {
+        if !self.closed {
+            self.key_usage_dirty.store(true, Ordering::Release);
+        }
+    }
+
+    fn write_under_io_lock(&self, io: &mut SaveIoState) -> Result<(), GatewayFault> {
+        let serialized = serde_json::to_string_pretty(&self.data)
+            .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
+        fs_guard::write_state_file_atomic(&self.directory, &self.file, &serialized)?;
+        let gen_id = self.state_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        io.last_persisted_gen = io.last_persisted_gen.max(gen_id);
+        self.key_usage_dirty.store(false, Ordering::Release);
+        Ok(())
+    }
+
     pub fn save(&self) -> Result<(), GatewayFault> {
         if self.closed {
             return Err(GatewayFault::new("STATE_CLOSED", 503));
         }
-        ensure_private_dir(&self.directory)?;
-        match fs::symlink_metadata(&self.file) {
-            Ok(_) => check_private_path(&self.file, false)?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(GatewayFault::new("UNSAFE_STATE_PATH", 503)),
-        }
-        let tmp = self
-            .directory
-            .join(format!(".state-{}.tmp", random_hex(12)));
-        let serialized = serde_json::to_string_pretty(&self.data)
+        let mut io = self
+            .save_io
+            .lock()
             .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+        if io.closed {
+            return Err(GatewayFault::new("STATE_CLOSED", 503));
         }
-        let mut f = opts
-            .open(&tmp)
-            .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
-        f.write_all(serialized.as_bytes())
-            .and_then(|()| f.sync_all())
-            .map_err(|_| {
-                let _ = fs::remove_file(&tmp);
-                GatewayFault::new("INTERNAL_ERROR", 500)
-            })?;
-        drop(f);
-        fs::rename(&tmp, &self.file).map_err(|_| {
-            let _ = fs::remove_file(&tmp);
-            GatewayFault::new("INTERNAL_ERROR", 500)
-        })?;
-        // Rename committed the new state. Returning an error here would roll back only memory.
-        #[cfg(unix)]
-        if let Err(err) = File::open(&self.directory).and_then(|dir| dir.sync_all()) {
-            eprintln!("state.directory_sync_failed {}", err.kind());
-        }
-        Ok(())
+        self.write_under_io_lock(&mut io)
     }
 
     pub(crate) fn runtime_locked(directory: &Path) -> Result<bool, GatewayFault> {
@@ -756,10 +818,14 @@ impl StateStore {
         }
         self.lock_file = Some(dir_file);
         self.closed = false;
+        self.save_io
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed = false;
         Ok(())
     }
 
-    pub fn unlock(&mut self) {
+    fn release_lock_file(&mut self) {
         if let Some(f) = self.lock_file.take() {
             let pid_path = self.directory.join("runtime.lock");
             #[cfg(unix)]
@@ -775,7 +841,39 @@ impl StateStore {
             }
             drop(f);
         }
+    }
+
+    /// Flushes any dirty state or unpublished deferred snapshot, fences out deferred writers,
+    /// and releases the exclusive directory lock.
+    pub(crate) fn flush_and_unlock(&mut self) -> Result<(), GatewayFault> {
+        let mut write_err = None;
+        if !self.closed {
+            let mut io = self
+                .save_io
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let needs_write = self.key_usage_dirty.load(Ordering::Acquire)
+                || self.state_gen.load(Ordering::Acquire) > io.last_persisted_gen;
+            if needs_write && !io.closed {
+                write_err = self.write_under_io_lock(&mut io).err();
+            }
+            io.closed = true;
+        }
         self.closed = true;
+        self.release_lock_file();
+        write_err.map_or(Ok(()), Err)
+    }
+
+    pub fn unlock(&mut self) {
+        self.closed = true;
+        {
+            let mut io = self
+                .save_io
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            io.closed = true;
+        }
+        self.release_lock_file();
     }
 }
 

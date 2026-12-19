@@ -330,6 +330,16 @@ pub fn parse_bounded_usize_env(
     Ok(val)
 }
 
+pub fn parse_max_in_flight_per_account_env(env: &EnvSnapshot) -> Result<usize, GatewayFault> {
+    parse_bounded_usize_env(
+        env.get("GATEWAY_MAX_IN_FLIGHT_PER_ACCOUNT").as_deref(),
+        crate::gateway::pool::DEFAULT_MAX_IN_FLIGHT_PER_ACCOUNT,
+        1,
+        64,
+        "INVALID_MAX_IN_FLIGHT_PER_ACCOUNT",
+    )
+}
+
 pub fn parse_max_tools_env(env: &EnvSnapshot) -> Result<usize, GatewayFault> {
     parse_bounded_usize_env(
         env.get("GATEWAY_MAX_TOOLS").as_deref(),
@@ -563,6 +573,40 @@ mod tests {
                 .unwrap_err()
                 .code,
             "INVALID_DEFAULT_THINKING_LEVEL"
+        );
+        assert_eq!(
+            parse_max_in_flight_per_account_env(&EnvSnapshot::from_pairs(std::iter::empty::<(
+                &str,
+                &str
+            )>()))
+            .unwrap(),
+            6
+        );
+        assert_eq!(
+            parse_max_in_flight_per_account_env(&EnvSnapshot::from_pairs([(
+                "GATEWAY_MAX_IN_FLIGHT_PER_ACCOUNT",
+                "4"
+            )]))
+            .unwrap(),
+            4
+        );
+        assert_eq!(
+            parse_max_in_flight_per_account_env(&EnvSnapshot::from_pairs([(
+                "GATEWAY_MAX_IN_FLIGHT_PER_ACCOUNT",
+                "0"
+            )]))
+            .unwrap_err()
+            .code,
+            "INVALID_MAX_IN_FLIGHT_PER_ACCOUNT"
+        );
+        assert_eq!(
+            parse_max_in_flight_per_account_env(&EnvSnapshot::from_pairs([(
+                "GATEWAY_MAX_IN_FLIGHT_PER_ACCOUNT",
+                "65"
+            )]))
+            .unwrap_err()
+            .code,
+            "INVALID_MAX_IN_FLIGHT_PER_ACCOUNT"
         );
     }
 }

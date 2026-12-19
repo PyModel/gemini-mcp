@@ -29,7 +29,7 @@ use crate::openai::text_filter::{StreamingTextFilter, strip_grounding_span_marke
 use crate::openai::tool_nonce::{
     ToolDriftCheck, ToolDriftReason, build_midstream_tool_splice_prompt,
     build_tool_drift_retry_prompt, detect_tool_drift_reason, extract_nonce_tool_calls,
-    has_caller_result_after_closed_tool_calls, strip_builtin_code_exec_tail,
+    strip_builtin_code_exec_tail,
 };
 use crate::openai::tool_repair::{
     build_tool_malformed_retry_prompt, has_unclosed_tool_envelope, is_recoverable_tool_fault,
@@ -134,18 +134,24 @@ pub(crate) fn has_completed_streaming_tool_calls(
 }
 
 /// Returns `true` when `text` has valid closed tool calls followed by a hallucinated
-/// `[Caller tool result]` section that can be stopped early.
+/// `[Caller tool result]` section that can be stopped early (zero-allocation precomputed tags).
 #[must_use]
-pub(crate) fn should_early_stop_caller_result(
+pub(crate) fn should_early_stop_caller_result_with_tags(
     text: &str,
-    tool_nonce: Option<&str>,
+    nonce: &str,
+    open_tag: &str,
+    close_tag: &str,
     declared_schemas: &BTreeMap<String, Value>,
     parallel_tool_calls: bool,
 ) -> bool {
-    let Some(nonce) = tool_nonce else {
-        return false;
-    };
-    has_caller_result_after_closed_tool_calls(text, nonce, declared_schemas, parallel_tool_calls)
+    crate::openai::tool_nonce::has_caller_result_after_closed_tool_calls_with_tags(
+        text,
+        nonce,
+        open_tag,
+        close_tag,
+        declared_schemas,
+        parallel_tool_calls,
+    )
 }
 
 /// Evaluates streaming tool-drift and malformed tool-call recovery, returning `Ok(Some((prompt,

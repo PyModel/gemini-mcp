@@ -226,3 +226,79 @@ fn startup_env_defaults_load_token_prices() {
     );
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn shutdown_flush_persists_unpublished_deferred_snapshot() {
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join(format!("gemini-gateway-shutdown-flush-{}", random_hex(8)));
+    let mut store = StateStore::open(&dir, None, OpenMode::CreateIfMissing).unwrap();
+    store.lock().unwrap();
+    let created = store.create_key("ci").unwrap();
+    let secret = created["key"].as_str().unwrap().to_string();
+    let hash = sha256_hex(&secret);
+    store.authenticate_at(&secret, 1_700_000_000_000).unwrap();
+
+    // Simulate the background timer taking a snapshot (clearing key_usage_dirty)
+    // and being preempted before calling snap.write().
+    let snap = store.prepare_deferred_flush().unwrap().unwrap();
+    assert!(!store.key_usage_dirty.load(Ordering::Acquire));
+
+    // A shutdown flush must still persist the unpublished key usage before unlocking.
+    store.flush_and_unlock().unwrap();
+
+    let raw: Value = serde_json::from_str(&fs::read_to_string(&store.file).unwrap()).unwrap();
+    let count = raw["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["hash"] == hash)
+        .map(|k| k["requestCount"].clone())
+        .unwrap();
+    assert_eq!(
+        count,
+        json!(1),
+        "shutdown flush must persist unpublished deferred snapshot"
+    );
+    // Late writer must succeed as a no-op without overwriting disk.
+    snap.write().unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn unlock_fences_unpublished_deferred_snapshot_from_overwriting_replacement() {
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join(format!("gemini-gateway-fence-{}", random_hex(8)));
+    let mut s1 = StateStore::open(&dir, None, OpenMode::CreateIfMissing).unwrap();
+    s1.lock().unwrap();
+    let id = s1.create_key("ci").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Outgoing process prepares a deferred snapshot while key is active, then unlocks.
+    s1.mark_deferred_dirty();
+    let stale_snap = s1.prepare_deferred_flush().unwrap().unwrap();
+    s1.unlock();
+
+    // Replacement process acquires the lock and revokes the key.
+    let mut s2 = StateStore::open(&dir, None, OpenMode::OpenExisting).unwrap();
+    s2.lock().unwrap();
+    s2.revoke_key(&id).unwrap();
+
+    // The outgoing process's stale writer must be fenced off and must not resurrect the key.
+    let err = stale_snap.write().unwrap_err();
+    assert_eq!(err.code, "STATE_CLOSED");
+
+    let reloaded = StateStore::open(&dir, None, OpenMode::OpenExisting).unwrap();
+    let rec = reloaded.data.keys.iter().find(|k| k.id == id).unwrap();
+    assert!(
+        rec.revoked_at.is_some(),
+        "stale snapshot must not overwrite replacement process revocation"
+    );
+    s2.unlock();
+    fs::remove_dir_all(&dir).unwrap();
+}

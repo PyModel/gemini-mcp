@@ -121,7 +121,12 @@ pub(crate) fn holds_async_deep_think_prefix(emitted: &str, text: &str) -> bool {
         return false;
     }
     let trimmed = text.trim_start();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || !trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.eq_ignore_ascii_case(&b'i'))
+    {
         return false;
     }
     let ends_ws = trimmed.chars().last().is_some_and(char::is_whitespace);
@@ -182,7 +187,13 @@ pub(crate) fn holds_async_deep_think_prefix(emitted: &str, text: &str) -> bool {
 #[must_use]
 pub(crate) fn is_async_deep_think_placeholder(text: &str) -> bool {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.len() > 512 {
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || !trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.eq_ignore_ascii_case(&b'i'))
+    {
         return false;
     }
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();

@@ -146,6 +146,60 @@ pub fn contains_builtin_code_exec_from(text: &str, from_byte: usize) -> bool {
     find_builtin_code_exec_from(text, from_byte).is_some()
 }
 
+/// Incremental per-attempt marker watcher for streaming tool turns.
+///
+/// Tracks already-scanned byte offsets for built-in code-exec fences and `[Caller tool result]`
+/// markers, retaining `caller_result_marker_seen` across subsequent chunks until early-stop
+/// validation succeeds or a snapshot replacement resets uncommitted state.
+#[derive(Debug, Default)]
+pub struct StreamToolMarkerWatch {
+    code_exec_checked_len: usize,
+    caller_result_checked_len: usize,
+    caller_result_marker_seen: bool,
+}
+
+impl StreamToolMarkerWatch {
+    /// Resets all tracked offsets and marker state after `SnapshotUpdate::ResetUncommitted`.
+    pub fn reset(&mut self) {
+        self.code_exec_checked_len = 0;
+        self.caller_result_checked_len = 0;
+        self.caller_result_marker_seen = false;
+    }
+
+    /// Incrementally checks `text` for a built-in code-exec fence.
+    #[must_use]
+    pub fn observe_code_exec(&mut self, text: &str) -> bool {
+        let scan_from = if text.len() >= self.code_exec_checked_len {
+            self.code_exec_checked_len
+                .saturating_sub(MAX_CODE_EXEC_MARKER_BYTES)
+        } else {
+            0
+        };
+        let found = contains_builtin_code_exec_from(text, scan_from);
+        self.code_exec_checked_len = text.len();
+        found
+    }
+
+    /// Incrementally checks `text` for `[Caller tool result]`, retaining `true` on later chunks
+    /// when the marker arrived with an incomplete JSON prefix that completes later.
+    #[must_use]
+    pub fn observe_caller_result_marker(&mut self, text: &str) -> bool {
+        if !self.caller_result_marker_seen {
+            let scan_from = if text.len() >= self.caller_result_checked_len {
+                self.caller_result_checked_len
+                    .saturating_sub(crate::openai::caller_result::CALLER_RESULT_MARKER_BYTES)
+            } else {
+                0
+            };
+            if crate::openai::caller_result::contains_caller_result_marker_from(text, scan_from) {
+                self.caller_result_marker_seen = true;
+            }
+            self.caller_result_checked_len = text.len();
+        }
+        self.caller_result_marker_seen
+    }
+}
+
 /// Strips leaked built-in code execution fences (```` ```python?code_reference ```` /
 /// ```` ```bash?code_reference ````) emitted by upstream Gemini web/sandbox models (`G-02`).
 #[must_use]
@@ -378,12 +432,54 @@ pub fn has_caller_result_after_closed_tool_calls(
     declared_schemas: &BTreeMap<String, Value>,
     parallel_tool_calls: bool,
 ) -> bool {
+    if declared_schemas.is_empty() || !raw_text.contains(CALLER_RESULT_MARKER) {
+        return false;
+    }
+    let (open_tag, close_tag) = tool_nonce_tags(nonce);
+    has_caller_result_after_closed_tool_calls_with_tags(
+        raw_text,
+        nonce,
+        &open_tag,
+        &close_tag,
+        declared_schemas,
+        parallel_tool_calls,
+    )
+}
+
+/// Zero-allocation fast-reject variant of [`has_caller_result_after_closed_tool_calls`] accepting
+/// precomputed `(open_tag, close_tag)` for streaming loops.
+#[must_use]
+pub fn has_caller_result_after_closed_tool_calls_with_tags(
+    raw_text: &str,
+    nonce: &str,
+    open_tag: &str,
+    close_tag: &str,
+    declared_schemas: &BTreeMap<String, Value>,
+    parallel_tool_calls: bool,
+) -> bool {
     if declared_schemas.is_empty()
-        || crate::openai::tool_repair::has_unclosed_tool_envelope(raw_text, Some(nonce))
+        || !raw_text.contains(CALLER_RESULT_MARKER)
+        || !raw_text.contains(close_tag)
     {
         return false;
     }
-    if !extract_nonce_tool_calls(
+    if crate::openai::tool_repair::has_unclosed_tool_envelope_with_tags(
+        raw_text,
+        Some((open_tag, close_tag)),
+    ) {
+        return false;
+    }
+    let (cleaned_raw, _) = strip_builtin_code_exec_tail(raw_text);
+    let Some(first_close) = cleaned_raw.find(close_tag) else {
+        return false;
+    };
+    let Some(after_close) = cleaned_raw.get(first_close.saturating_add(close_tag.len())..) else {
+        return false;
+    };
+    if crate::openai::caller_result::find_caller_result_match_offset(after_close).is_none() {
+        return false;
+    }
+    extract_nonce_tool_calls(
         raw_text,
         nonce,
         declared_schemas,
@@ -391,18 +487,6 @@ pub fn has_caller_result_after_closed_tool_calls(
         parallel_tool_calls,
     )
     .is_ok_and(|o| !o.tool_calls.is_empty())
-    {
-        return false;
-    }
-    let (cleaned_raw, _) = strip_builtin_code_exec_tail(raw_text);
-    let (_, close_tag) = tool_nonce_tags(nonce);
-    let Some(first_close) = cleaned_raw.find(close_tag.as_str()) else {
-        return false;
-    };
-    let Some(after_close) = cleaned_raw.get(first_close.saturating_add(close_tag.len())..) else {
-        return false;
-    };
-    crate::openai::caller_result::find_caller_result_match_offset(after_close).is_some()
 }
 
 /// Returns the raw byte offset (`>= already_emitted`) safe to feed into
@@ -425,6 +509,27 @@ pub fn safe_tool_raw_prefix_end_with_open_tag(
     text: &str,
     already_emitted: usize,
     open_tag: &str,
+) -> usize {
+    safe_tool_raw_prefix_end_with_open_tag_inner(text, already_emitted, open_tag, None)
+}
+
+/// Incremental `O(Δ)` variant using a caller-owned
+/// [`crate::openai::caller_result::CallerResultPreviewScanner`].
+#[must_use]
+pub fn safe_tool_raw_prefix_end_with_open_tag_cached(
+    text: &str,
+    already_emitted: usize,
+    open_tag: &str,
+    cr_scanner: &mut crate::openai::caller_result::CallerResultPreviewScanner,
+) -> usize {
+    safe_tool_raw_prefix_end_with_open_tag_inner(text, already_emitted, open_tag, Some(cr_scanner))
+}
+
+fn safe_tool_raw_prefix_end_with_open_tag_inner(
+    text: &str,
+    already_emitted: usize,
+    open_tag: &str,
+    cr_scanner: Option<&mut crate::openai::caller_result::CallerResultPreviewScanner>,
 ) -> usize {
     let Some(tail) = text.get(already_emitted..) else {
         return already_emitted;
@@ -463,8 +568,10 @@ pub fn safe_tool_raw_prefix_end_with_open_tag(
         strip_trailing_open_fence(head).0.len()
     };
 
-    let cr_cut =
-        crate::openai::caller_result::caller_result_preview_cut_from(text, already_emitted);
+    let cr_cut = match cr_scanner {
+        Some(scanner) => scanner.preview_cut(text, already_emitted),
+        None => crate::openai::caller_result::caller_result_preview_cut_from(text, already_emitted),
+    };
     let end = (already_emitted + hold_from).min(cr_cut);
     if text.is_char_boundary(end) {
         end

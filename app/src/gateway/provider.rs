@@ -35,7 +35,7 @@ pub(crate) use crate::gateway::provider_pool::{
     record_account_turn_failure, record_account_turn_failure_for_model,
     record_account_turn_success, remaining_budget, resolve_access_token,
     resolve_post_text_idle_timeout, send_h2_with_token_retry, should_failover_fault,
-    upload_turn_media_for_candidate_detailed, verify_native_output,
+    upload_turn_media_for_candidate_detailed, verify_native_output, wait_acquire_account_slot,
 };
 use crate::gateway::request_timings::RequestTimings;
 use crate::gateway::snapshot_identity::{SnapshotTracker, SnapshotUpdate};
@@ -54,9 +54,9 @@ pub(crate) use crate::gateway::turn_finalize::{
 };
 use crate::openai::contract::{NormalizedChatRequest, ToolChoice};
 use crate::openai::tool_nonce::{
-    ToolDriftCheck, ToolDriftReason, build_tool_drift_retry_prompt, detect_tool_drift_reason,
-    extract_nonce_tool_calls, has_caller_result_after_closed_tool_calls,
-    strip_builtin_code_exec_tail,
+    MAX_CODE_EXEC_MARKER_BYTES, ToolDriftCheck, ToolDriftReason, build_tool_drift_retry_prompt,
+    contains_builtin_code_exec_from, detect_tool_drift_reason, extract_nonce_tool_calls,
+    has_caller_result_after_closed_tool_calls, strip_builtin_code_exec_tail,
 };
 use crate::openai::tool_repair::{
     build_tool_malformed_retry_prompt, has_unclosed_tool_envelope, is_recoverable_tool_fault,
@@ -132,7 +132,7 @@ pub async fn execute_chat_turn(
             if tried_failed.contains(&candidate.id) {
                 continue;
             }
-            let Some(_acct_slot) = pool.acquire_account_slot(&candidate.id) else {
+            let Some(slot) = pool.acquire_account_slot(&candidate.id) else {
                 if forced_account_id.is_some() {
                     return Err(turn_err(
                         GatewayFault::new("ACCOUNT_BUSY", 409),
@@ -145,6 +145,7 @@ pub async fn execute_chat_turn(
                 saw_busy_ever = true;
                 continue;
             };
+            let mut acct_slot = Some(slot);
             let mut backoff_round = 0usize;
             let mut transport_retries = 0usize;
             let mut retained_partial: Option<String> = None;
@@ -501,6 +502,7 @@ pub async fn execute_chat_turn(
                                                         if upd == SnapshotUpdate::ResetUncommitted {
                                                             idle_tracker.reset_on_revision();
                                                             thought_acc.reset();
+                                                            final_text.clear();
                                                             candidate_finished = false;
                                                             candidate_finished_at = None;
                                                         } else if t.len() > final_text.len()
@@ -528,9 +530,13 @@ pub async fn execute_chat_turn(
                                             if let Some(t) = decoded_text {
                                                 timings.record_first_verified_text();
                                                 idle_tracker.on_text_progress(Instant::now());
-                                                // G-02: abort drifted internal sandbox code-exec immediately when tools are active.
                                                 if prep.tool_nonce.is_some()
-                                                    && strip_builtin_code_exec_tail(&t).1
+                                                    && contains_builtin_code_exec_from(
+                                                        &t,
+                                                        final_text.len().saturating_sub(
+                                                            MAX_CODE_EXEC_MARKER_BYTES,
+                                                        ),
+                                                    )
                                                 {
                                                     saw_code_exec = true;
                                                 }
@@ -707,8 +713,7 @@ pub async fn execute_chat_turn(
                     let has_free_alt = selected.iter().enumerate().any(|(j, c)| {
                         j != idx
                             && !tried_failed.contains(&c.id)
-                            && pool.in_flight_count(&c.id)
-                                < crate::gateway::pool::MAX_IN_FLIGHT_PER_ACCOUNT
+                            && pool.in_flight_count(&c.id) < pool.max_in_flight_per_account()
                     });
                     let no_alt_account = !has_free_alt || !retryable;
                     match handle_unary_transport_fault(
@@ -782,16 +787,20 @@ pub async fn execute_chat_turn(
                                 normalized.model.id,
                                 Instant::now() + wait,
                             );
+                            let _ = acct_slot.take();
                             tokio::time::sleep(wait).await;
                             backoff_round += 1;
-                            if remaining_budget(deadline).is_err() {
+                            let Ok(slot) =
+                                wait_acquire_account_slot(pool, &candidate.id, deadline).await
+                            else {
                                 return Err(turn_err(
                                     e,
                                     Some(candidate.id.clone()),
                                     attempts,
                                     failover_events,
                                 ));
-                            }
+                            };
+                            acct_slot = Some(slot);
                             continue;
                         }
                         pool.stats().record_provider_failure(
@@ -933,6 +942,7 @@ pub async fn execute_chat_turn(
                             Some(json!({ "reason": "upstream_stream_closed_early" }));
                     }
                 }
+                drop(acct_slot);
                 record_completed_turn_account(
                     store_mu,
                     accounts_mu,

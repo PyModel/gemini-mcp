@@ -69,9 +69,18 @@ pub fn build_tool_tail_anchor(
 pub fn has_unclosed_tool_envelope(text: &str, tool_nonce: Option<&str>) -> bool {
     if let Some(nonce) = tool_nonce.filter(|s| !s.is_empty()) {
         let (open_tag, close_tag) = tool_nonce_tags(nonce);
-        if let Some(last_open) = text.rfind(open_tag.as_str())
+        return has_unclosed_tool_envelope_with_tags(text, Some((&open_tag, &close_tag)));
+    }
+    has_unclosed_tool_envelope_with_tags(text, None)
+}
+
+/// Zero-allocation variant of [`has_unclosed_tool_envelope`] accepting precomputed nonce tags.
+#[must_use]
+pub fn has_unclosed_tool_envelope_with_tags(text: &str, nonce_tags: Option<(&str, &str)>) -> bool {
+    if let Some((open_tag, close_tag)) = nonce_tags {
+        if let Some(last_open) = text.rfind(open_tag)
             && let Some(after) = text.get(last_open + open_tag.len()..)
-            && !after.contains(close_tag.as_str())
+            && !after.contains(close_tag)
         {
             return true;
         }

@@ -260,8 +260,8 @@ pub(crate) fn eligible_candidates_with_opts(
         let tier_rank = opts.prefer_tier_order.map_or(0, |o| o.rank(acc));
         let terms_blocked = acc.pointer("/terms/status").and_then(Value::as_str) == Some("error");
         let mid = model_id.unwrap_or("");
-        let at_cap = forced_id.is_none()
-            && pool.in_flight_count(id) >= crate::gateway::pool::MAX_IN_FLIGHT_PER_ACCOUNT;
+        let at_cap =
+            forced_id.is_none() && pool.in_flight_count(id) >= pool.max_in_flight_per_account();
         let is_paced = forced_id.is_none() && !mid.is_empty() && pool.stats().is_paced(id, mid);
         let is_downgrade_cool =
             forced_id.is_none() && !mid.is_empty() && pool.stats().is_downgrade_cooling(id, mid);

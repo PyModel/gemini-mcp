@@ -405,8 +405,7 @@ impl GatewayApp {
                 let parsed = read_json_object(headers, body, 4096, false).await?;
                 only_keys(&parsed, &["model"])?;
                 self.require_account_exists(id)?;
-                if self.pool.in_flight_count(id) >= crate::gateway::pool::MAX_IN_FLIGHT_PER_ACCOUNT
-                {
+                if self.pool.in_flight_count(id) >= self.pool.max_in_flight_per_account() {
                     return Err(GatewayFault::new("ACCOUNT_BUSY", 409));
                 }
                 let raw_model = parsed.get("model").and_then(Value::as_str).unwrap_or("");

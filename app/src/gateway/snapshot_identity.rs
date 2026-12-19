@@ -46,8 +46,9 @@ impl SnapshotTracker {
         }
 
         if self.raw_text.is_empty() || text.starts_with(&self.raw_text) {
-            self.raw_text.clear();
-            self.raw_text.push_str(text);
+            if let Some(delta) = text.get(self.raw_text.len()..) {
+                self.raw_text.push_str(delta);
+            }
             if self.snapshot_id.is_none()
                 && let Some(rid) = incoming_id
             {

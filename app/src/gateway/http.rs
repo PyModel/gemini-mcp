@@ -2,7 +2,6 @@
 //! Host/Origin/CSRF security headers, peer-IP loopback & rate-limit enforcement,
 //! concurrency cap, live `ProcessQuery` execution, Admin API, `/v1/*`, and `/mcp`.
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,7 +15,6 @@ use axum::http::Method;
 use axum::http::header;
 use axum::response::Response;
 use serde_json::{Value, json};
-use url::Url;
 
 use crate::gateway::account_meta::refresh_all_accounts_metadata;
 use crate::gateway::accounts::AccountManager;
@@ -100,6 +98,7 @@ pub struct GatewayApp {
     pub(crate) reload_lock: tokio::sync::Mutex<()>,
     pub(crate) sessions: crate::gateway::session_affinity::SessionAffinityTable,
     pub(crate) quota_jobs: crate::gateway::quota_jobs::QuotaJobManager,
+    pub(super) cached_origin: Option<helpers::CachedOriginPolicy>,
 }
 
 impl fmt::Debug for GatewayApp {
@@ -173,6 +172,15 @@ impl GatewayApp {
                 .unwrap_or(0)
                 .saturating_mul(2),
         );
+        let origin_str = public_origin.clone().unwrap_or_else(|| {
+            let host = if bind_host.contains(':') && !bind_host.starts_with('[') {
+                format!("[{bind_host}]")
+            } else {
+                bind_host.clone()
+            };
+            format!("http://{host}:{listen_port}")
+        });
+        let cached_origin = helpers::CachedOriginPolicy::from_origin_str(origin_str);
         let store_arc = Arc::new(Mutex::new(store));
         let metrics = GatewayMetrics::default();
         wire_admission_pool(&store_arc, &pool, &metrics);
@@ -206,6 +214,7 @@ impl GatewayApp {
             reload_lock: tokio::sync::Mutex::new(()),
             sessions: crate::gateway::session_affinity::SessionAffinityTable::new(),
             quota_jobs: crate::gateway::quota_jobs::QuotaJobManager::new(),
+            cached_origin,
         }
     }
 
@@ -316,12 +325,15 @@ impl GatewayApp {
             CookieSecurity::PlainHttp
         };
         let security = Security::new(auth_mode, cookie_sec);
+        let max_in_flight_per_account =
+            crate::gateway::environment::parse_max_in_flight_per_account_env(&env)?;
         let pool = AccountPool::new(PoolPolicy {
             allow_failover,
             allow_quota_failover,
             allow_empty_response_failover: allow_empty_failover,
             allow_automatic_recovery: allow_auto_recovery,
             routing_account_ids: routing_ids,
+            max_in_flight_per_account,
         });
         let endpoints = UpstreamEndpoints::default();
         let accounts = AccountManager::new(
@@ -344,6 +356,15 @@ impl GatewayApp {
                 .saturating_mul(2),
         );
         let telemetry_cap = TelemetryStore::capacity_from_env(&env);
+        let origin_str = public_origin.clone().unwrap_or_else(|| {
+            let host = if listener.host.contains(':') && !listener.host.starts_with('[') {
+                format!("[{}]", listener.host)
+            } else {
+                listener.host.clone()
+            };
+            format!("http://{host}:{}", listener.port)
+        });
+        let cached_origin = helpers::CachedOriginPolicy::from_origin_str(origin_str);
         let app = Self {
             store: Arc::new(Mutex::new(store)),
             security: Mutex::new(security),
@@ -374,6 +395,7 @@ impl GatewayApp {
             reload_lock: tokio::sync::Mutex::new(()),
             sessions: crate::gateway::session_affinity::SessionAffinityTable::new(),
             quota_jobs: crate::gateway::quota_jobs::QuotaJobManager::new(),
+            cached_origin,
         };
         wire_admission_pool(&app.store, &app.pool, &app.metrics);
         Ok(app)
@@ -461,15 +483,24 @@ impl GatewayApp {
             .abort_all_listeners();
     }
 
-    /// Writes pending key usage, then releases the exclusive `StateStore` POSIX lock and
-    /// removes `runtime.lock` cleanly. A poisoned store is released without writing.
+    /// Writes pending key usage, fences out deferred writers, then releases the exclusive
+    /// `StateStore` POSIX lock and removes `runtime.lock` cleanly. A poisoned store is fenced and
+    /// released without writing.
     pub fn shutdown(&self) {
         self.begin_shutdown();
-        self.flush_key_usage();
-        self.store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unlock();
+        match self.store.lock() {
+            Ok(mut store) => {
+                if let Err(err) = store.flush_and_unlock() {
+                    eprintln!(
+                        "{}",
+                        json!({ "event": "key_usage.flush_failed", "code": err.code })
+                    );
+                }
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().unlock();
+            }
+        }
     }
 
     /// Subscribes to the graceful-shutdown watch channel (flipped to `true` in `begin_shutdown`).
@@ -580,6 +611,17 @@ impl GatewayApp {
         target: crate::gateway::admission::DispatchTarget,
     ) -> Result<OwnedActiveGuard, GatewayFault> {
         let s = self.store.lock()?.settings();
+        self.acquire_concurrency_slot_with_settings(owner, raw_bytes, target, &s)
+            .await
+    }
+
+    pub(crate) async fn acquire_concurrency_slot_with_settings(
+        &self,
+        owner: &str,
+        raw_bytes: usize,
+        target: crate::gateway::admission::DispatchTarget,
+        s: &crate::gateway::state::GatewaySettings,
+    ) -> Result<OwnedActiveGuard, GatewayFault> {
         let eff_wait = s.queue_wait_ms.min(s.timeout_ms);
         let guard = self
             .metrics
@@ -681,55 +723,24 @@ impl GatewayApp {
         }
 
         let origin_str = self.expected_origin();
-        let expected =
-            Url::parse(&origin_str).map_err(|_| GatewayFault::new("ENDPOINT_NOT_FOUND", 404))?;
-        let full_url = expected
+        let fallback_policy;
+        let origin_policy = match self.cached_origin.as_ref() {
+            Some(cached) if cached.origin_str == origin_str => cached,
+            _ => {
+                fallback_policy = helpers::CachedOriginPolicy::from_origin_str(origin_str)
+                    .ok_or_else(|| GatewayFault::new("ENDPOINT_NOT_FOUND", 404))?;
+                &fallback_policy
+            }
+        };
+        let full_url = origin_policy
+            .expected_url
             .join(raw_uri)
             .map_err(|_| GatewayFault::new("ENDPOINT_NOT_FOUND", 404))?;
-        if full_url.origin() != expected.origin() {
+        if full_url.origin() != origin_policy.expected_url.origin() {
             return Err(GatewayFault::new("ENDPOINT_NOT_FOUND", 404));
         }
-
-        let default_port = if expected.scheme() == "https" {
-            "443"
-        } else {
-            "80"
-        };
-        let expected_port = expected
-            .port()
-            .map_or_else(|| default_port.to_string(), |p| p.to_string());
-        let expected_host = expected
-            .host_str()
-            .unwrap_or("127.0.0.1")
-            .to_ascii_lowercase();
-        let loopback_hosts = ["127.0.0.1", "localhost", "[::1]"];
-        let is_loopback_http =
-            expected.scheme() == "http" && loopback_hosts.contains(&expected_host.as_str());
-        let admin_host_ok = if is_loopback_http {
-            loopback_hosts.contains(&parsed_host.hostname.as_str())
-        } else {
-            parsed_host.hostname == expected_host
-        };
-        let req_port = if parsed_host.port.is_empty() {
-            default_port
-        } else {
-            parsed_host.port.as_str()
-        };
-        let is_admin_host = admin_host_ok && req_port == expected_port;
-
-        let port_suffix = if expected_port == default_port {
-            String::new()
-        } else {
-            format!(":{expected_port}")
-        };
-        let mut allowed_origins = BTreeSet::new();
-        if is_loopback_http {
-            for h in loopback_hosts {
-                allowed_origins.insert(format!("http://{h}{port_suffix}"));
-            }
-        } else {
-            allowed_origins.insert(expected.origin().ascii_serialization());
-        }
+        let is_admin_host = origin_policy.is_admin_host(&parsed_host);
+        let allowed_origins = &origin_policy.allowed_origins;
 
         let (path, alias) = resolve_api_alias(full_url.path());
         if path != "/health" && path != "/ready" {
@@ -824,7 +835,7 @@ impl GatewayApp {
                 full_url.query(),
                 headers,
                 body,
-                &allowed_origins,
+                allowed_origins,
                 is_admin_host,
                 peer_ip,
             ))
@@ -875,7 +886,7 @@ impl GatewayApp {
                 full_url.query(),
                 headers,
                 body,
-                &allowed_origins,
+                allowed_origins,
                 peer_ip,
             ))
             .await;
@@ -888,7 +899,7 @@ impl GatewayApp {
                 full_url.query(),
                 headers,
                 body,
-                &allowed_origins,
+                allowed_origins,
                 peer_ip,
             ))
             .await;

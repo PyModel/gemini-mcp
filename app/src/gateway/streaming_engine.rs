@@ -37,8 +37,9 @@ use crate::gateway::streaming_recovery::{
     StructuredRetryOutcome, ToolRetryOutcome, apply_streaming_snapshot,
     check_and_retry_structured_output, compute_streaming_idle, finish_streaming_turn,
     handle_post_commit_stream_transport_error, handle_stream_idle_timeout,
-    has_completed_streaming_tool_calls, record_stream_ttfb, should_early_stop_caller_result,
-    try_pre_output_same_account_retry, try_stream_account_failover, try_streaming_tool_retry,
+    has_completed_streaming_tool_calls, record_stream_ttfb,
+    should_early_stop_caller_result_with_tags, try_pre_output_same_account_retry,
+    try_stream_account_failover, try_streaming_tool_retry,
 };
 use crate::gateway::telemetry::ModelInFlightGuard;
 use crate::gateway::transport_recovery::{
@@ -50,9 +51,7 @@ use crate::gateway::turn_finalize::{
 };
 use crate::openai::stop_filter::StopSequenceFilter;
 use crate::openai::text_filter::StreamingTextFilter;
-use crate::openai::tool_nonce::{
-    MAX_CODE_EXEC_MARKER_BYTES, contains_builtin_code_exec_from, tool_nonce_tags,
-};
+use crate::openai::tool_nonce::{StreamToolMarkerWatch, tool_nonce_tags};
 use crate::openai::tool_repair::has_unclosed_tool_envelope;
 use crate::wire::protobuf::MAX_MESSAGE_BYTES;
 use crate::wire::robin::{decode_grpc_frames_bytes, decode_process_query_frame};
@@ -160,7 +159,9 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
 
         let can_stream_deltas = normalized.response_format.is_none();
         let hold_for_tools = !declared_schemas.is_empty();
-        let nonce_open_tag = tool_nonce.as_deref().map(|n| tool_nonce_tags(n).0);
+        let nonce_tags = tool_nonce.as_deref().map(tool_nonce_tags);
+        let nonce_tags_ref = nonce_tags.as_ref().map(|(o, c)| (o.as_str(), c.as_str()));
+        let nonce_open_tag = nonce_tags.as_ref().map(|(o, _)| o.as_str());
         let mut emitted_text = String::new();
         let mut any_thought_emitted = false;
         let mut thought_acc = ThoughtAccumulator::new();
@@ -186,13 +187,15 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             }
             let mut raw_emitted = String::new();
             let mut text_filter = StreamingTextFilter::new(can_stream_deltas);
+            let mut cr_scanner =
+                crate::openai::caller_result::CallerResultPreviewScanner::default();
             let mut stop_filter = StopSequenceFilter::new(&normalized.stop_sequences);
             if let Some(ref prefix) = continuation_prefix {
                 stop_filter.seed_boundary_tail(prefix);
             }
             let mut stop_matched = false;
             let mut prefix_broken = false;
-            let mut code_exec_checked_len = 0usize;
+            let mut tool_watch = StreamToolMarkerWatch::default();
             completed = false;
             let mut candidate_finished = false;
             let mut candidate_finished_at: Option<std::time::Instant> = None;
@@ -223,7 +226,10 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
 
             loop {
                 let tool_open = hold_for_tools
-                    && has_unclosed_tool_envelope(&final_text, tool_nonce.as_deref());
+                    && crate::openai::tool_repair::has_unclosed_tool_envelope_with_tags(
+                        &final_text,
+                        nonce_tags_ref,
+                    );
                 let idle = compute_streaming_idle(
                     tool_open,
                     candidate_finished,
@@ -349,6 +355,10 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                                     || (t.len() > final_text.len()
                                                         && !decoded.candidate_finished)
                                                 {
+                                                    if upd == SnapshotUpdate::ResetUncommitted {
+                                                        cr_scanner.reset();
+                                                        tool_watch.reset();
+                                                    }
                                                     candidate_finished = false;
                                                     candidate_finished_at = None;
                                                 }
@@ -393,13 +403,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                         timings.record_first_verified_text();
                                         // G-02: abort built-in sandbox code_reference immediately when tools are active.
                                         if tool_nonce.is_some() {
-                                            let scan_from = if t.len() >= code_exec_checked_len {
-                                                code_exec_checked_len
-                                                    .saturating_sub(MAX_CODE_EXEC_MARKER_BYTES)
-                                            } else {
-                                                0
-                                            };
-                                            if contains_builtin_code_exec_from(&t, scan_from) {
+                                            if tool_watch.observe_code_exec(&t) {
                                                 saw_code_exec = true;
                                                 final_text = t;
                                                 if let Some(rem) = frames.get(frame_idx + 1..)
@@ -411,13 +415,18 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                                 }
                                                 break;
                                             }
-                                            code_exec_checked_len = t.len();
-                                            if should_early_stop_caller_result(
-                                                &t,
-                                                tool_nonce.as_deref(),
-                                                &declared_schemas,
-                                                normalized.parallel_tool_calls,
-                                            ) {
+                                            if tool_watch.observe_caller_result_marker(&t)
+                                                && let (Some(n), Some((ot, ct))) =
+                                                    (tool_nonce.as_deref(), nonce_tags_ref)
+                                                && should_early_stop_caller_result_with_tags(
+                                                    &t,
+                                                    n,
+                                                    ot,
+                                                    ct,
+                                                    &declared_schemas,
+                                                    normalized.parallel_tool_calls,
+                                                )
+                                            {
                                                 completed = true;
                                                 final_text = t;
                                                 if let Some(rem) = frames.get(frame_idx + 1..)
@@ -442,8 +451,9 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                                                 stream_view,
                                                 &mut raw_emitted,
                                                 &mut text_filter,
+                                                &mut cr_scanner,
                                                 &emitted_text,
-                                                nonce_open_tag.as_deref(),
+                                                nonce_open_tag,
                                                 hold_for_tools,
                                                 protocol.hold_legacy_tool_fences(),
                                                 tool_nonce.is_some(),

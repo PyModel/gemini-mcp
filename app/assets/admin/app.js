@@ -186,8 +186,10 @@ function accountTermsUnconfirmed(a) {
 function accountHasVerifiedModel(a) {
   return Object.values(a?.modelStates || {}).some(s => s?.state === 'verified');
 }
-const accountAtCapacity = a => Boolean(a?.enabled) && a.routingAllowed !== false && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && !accountTermsRequired(a) && finite(a.inFlight) && a.inFlight >= 2;
-const accountRoutingEligible = a => a?.routingEligible === true ? !accountCoolingDown(a) && !accountTermsRequired(a) : (a?.routingEligible === undefined && a.routingAllowed !== false && Boolean(a?.enabled) && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && !accountTermsRequired(a) && (!finite(a.inFlight) || a.inFlight < 2));
+const accountMaxInFlight = a => finite(a?.maxInFlight) && a.maxInFlight > 0 ? a.maxInFlight : 6;
+const accountAtCapacity = a => Boolean(a?.enabled) && a.routingAllowed !== false && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && !accountTermsRequired(a) && (a.routingExclusionReason === 'account_busy' || (finite(a.inFlight) && a.inFlight >= accountMaxInFlight(a)));
+const accountRoutingEligible = a => a?.routingEligible === true ? !accountCoolingDown(a) && !accountTermsRequired(a) : (a?.routingEligible === undefined && a.routingAllowed !== false && Boolean(a?.enabled) && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && !accountTermsRequired(a) && (!finite(a.inFlight) || a.inFlight < accountMaxInFlight(a)));
+const accountHealthyRoutable = a => accountRoutingEligible(a) || accountAtCapacity(a);
 function accountRoutingLabel(a) {
   if (!a) return t('unknown');
   if (a.routingAllowed === false) return 'Excluded by routing policy (not used for requests)';
@@ -196,7 +198,7 @@ function accountRoutingLabel(a) {
   if (accountTermsRequired(a)) return 'Deprioritized (Gemini terms required; fallback only if no healthy account)';
   if (accountCoolingDown(a)) return 'Paused (cooldown)';
   if (accountRoutingEligible(a)) return 'Eligible for requests';
-  if (accountAtCapacity(a)) return 'Busy (at per-account in-flight limit)';
+  if (accountAtCapacity(a)) return `Busy (${num(a.inFlight)}/${num(accountMaxInFlight(a))} active slots)`;
   if (a.routingEligible === false) return 'Not currently eligible for new requests';
   return t('unknown');
 }

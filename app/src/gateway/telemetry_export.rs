@@ -390,7 +390,6 @@ impl GatewayApp {
     /// Atomically reloads `.env` and validates runtime configuration tables without dropping live
     /// traffic; rejects invalid config with `422` leaving existing state untouched (`Wave 2`).
     pub async fn reload_env(&self) -> Result<Value, GatewayFault> {
-        let _reload_guard = self.reload_lock.lock().await;
         let to_422 = |e: GatewayFault| {
             let mut f = GatewayFault::new(e.code, 422);
             if let Some(m) = e.extra.as_deref().and_then(|x| x.public_message.clone()) {
@@ -399,10 +398,27 @@ impl GatewayApp {
             f
         };
         let next_env = crate::gateway::environment::load_local_environment().map_err(to_422)?;
+        self.reload_env_snapshot(&next_env).await
+    }
+
+    /// Validates and applies a preloaded [`crate::gateway::environment::EnvSnapshot`], rejecting
+    /// invalid configuration with HTTP `422` before mutating live state.
+    pub async fn reload_env_snapshot(
+        &self,
+        next_env: &crate::gateway::environment::EnvSnapshot,
+    ) -> Result<Value, GatewayFault> {
+        let _reload_guard = self.reload_lock.lock().await;
+        let to_422 = |e: GatewayFault| {
+            let mut f = GatewayFault::new(e.code, 422);
+            if let Some(m) = e.extra.as_deref().and_then(|x| x.public_message.clone()) {
+                f = f.with_public_message(m);
+            }
+            f
+        };
         let oauth_profile =
-            crate::wire::oauth::parse_oauth_profile_from_env(&next_env).map_err(to_422)?;
+            crate::wire::oauth::parse_oauth_profile_from_env(next_env).map_err(to_422)?;
         let next_keepalive =
-            crate::wire::transport::H2Keepalive::from_env(&next_env).map_err(to_422)?;
+            crate::wire::transport::H2Keepalive::from_env(next_env).map_err(to_422)?;
         let next_probes = match next_env.get("GATEWAY_ALLOWED_PROBE_HOSTS") {
             Some(raw) if !raw.trim().is_empty() => {
                 let mut list = Vec::new();
@@ -476,6 +492,9 @@ impl GatewayApp {
             "INVALID_EXTENDED_THINKING",
         )
         .map_err(to_422)?;
+        let next_max_in_flight =
+            crate::gateway::environment::parse_max_in_flight_per_account_env(next_env)
+                .map_err(to_422)?;
         let prices_raw = next_env.get("GATEWAY_TOKEN_PRICES").unwrap_or_default();
         let (next_prices, ignored_prices) = crate::gateway::state::TokenPrices::parse(&prices_raw);
         if !ignored_prices.is_empty() {
@@ -489,9 +508,8 @@ impl GatewayApp {
         if !ignored_timeouts.is_empty() {
             return Err(GatewayFault::new("INVALID_GENERATE_TIMEOUTS", 422));
         }
-        let next_replies = crate::gateway::generic_replies::GenericReplies::from_env(&next_env);
-        let next_telem_cap =
-            crate::gateway::telemetry::TelemetryStore::capacity_from_env(&next_env);
+        let next_replies = crate::gateway::generic_replies::GenericReplies::from_env(next_env);
+        let next_telem_cap = crate::gateway::telemetry::TelemetryStore::capacity_from_env(next_env);
 
         let (next_admin_update, credentials_changed) = if let Some(pw) = next_pw_raw {
             if pw.trim().is_empty() || !(12..=256).contains(&pw.len()) {
@@ -551,6 +569,9 @@ impl GatewayApp {
         }
         if next_keepalive != self.startup_h2_keepalive {
             restart_required.push("http2PingIntervalMs");
+        }
+        if next_max_in_flight != self.pool.max_in_flight_per_account() {
+            restart_required.push("maxInFlightPerAccount");
         }
 
         let (eff_max_concurrent, eff_queue_wait_ms) = {

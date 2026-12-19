@@ -292,7 +292,7 @@ function overviewPage() {
     termsActionBanner(accounts),
     panel('Gateway', null, body(el('div', { class: 'overview-status', id: 'overview-status' },
       badge(routing.label, routing.ready ? 'teal' : 'amber', true),
-      el('span', {}, `${tally(accounts.filter(accountRoutingEligible).length, 'account')} ready`),
+      el('span', {}, `${tally(accounts.filter(accountHealthyRoutable).length, 'account')} ready${accounts.some(accountAtCapacity) ? ` (${num(accounts.filter(accountAtCapacity).length)} busy)` : ''}`),
       el('span', { class: 'overview-status-sep', 'aria-hidden': true }, '·'),
       el('span', {}, `${tally(m.requests, 'request')} · ${tally(m.errors, 'error')} since restart`))),
       el('div', { class: 'actions' },
@@ -403,7 +403,7 @@ function clearAccountCategory() {
   $('account-search')?.focus({ preventScroll: true });
 }
 function filteredAccounts(all = S.accounts || []) {
-  return all.filter(a => `${a.id} ${a.label || ''}`.toLowerCase().includes(S.accountQuery.toLowerCase()) && (!S.accountStatus || (S.accountStatus === 'disabled' ? !a.enabled : S.accountStatus === 'ready' ? a.enabled : S.accountStatus === 'login_required' ? accountNeedsSignIn(a) : S.accountStatus === 'terms_required' ? accountTermsRequired(a) : a.enabled && a.status === S.accountStatus)) && (!S.accountQuickFilter || (S.accountQuickFilter === 'ready' ? accountRoutingEligible(a) : accountHasAttention(a))) && (!S.accountCategory || accountAttentionReasons(a).some(r => r.category === S.accountCategory)));
+  return all.filter(a => `${a.id} ${a.label || ''}`.toLowerCase().includes(S.accountQuery.toLowerCase()) && (!S.accountStatus || (S.accountStatus === 'disabled' ? !a.enabled : S.accountStatus === 'ready' ? a.enabled : S.accountStatus === 'login_required' ? accountNeedsSignIn(a) : S.accountStatus === 'terms_required' ? accountTermsRequired(a) : a.enabled && a.status === S.accountStatus)) && (!S.accountQuickFilter || (S.accountQuickFilter === 'ready' ? accountHealthyRoutable(a) : accountHasAttention(a))) && (!S.accountCategory || accountAttentionReasons(a).some(r => r.category === S.accountCategory)));
 }
 // Label identity, never row position, group number or sourcePath, determines the slots.
 function quotaRowIdentity(row) {
@@ -475,7 +475,8 @@ function poolCurrentWindowSummary(all = S.accounts || []) {
 }
 function poolPulseGrid() {
   const all = S.accounts || [];
-  const routable = all.filter(accountRoutingEligible).length;
+  const routable = all.filter(accountHealthyRoutable).length;
+  const busy = all.filter(accountAtCapacity).length;
   const attention = all.filter(accountHasAttention).length;
   const { usages, avgUsed, nextRefresh } = poolCurrentWindowSummary(all);
   const m = S.overview?.metrics || {};
@@ -483,9 +484,15 @@ function poolPulseGrid() {
     el('dt', {}, icon(symbol), label),
     el('dd', { class: 'number' }, value),
     el('dd', { class: 'pulse-note' }, note));
+  const readyNote = busy && attention
+    ? el('span', { class: 'amber' }, `${num(busy)} busy · ${num(attention)} ${attention === 1 ? 'needs' : 'need'} attention`)
+    : busy
+      ? el('span', { class: 'amber' }, `${num(busy)} at slot cap`)
+      : attention
+        ? el('span', { class: 'amber' }, `${num(attention)} ${attention === 1 ? 'needs' : 'need'} attention`)
+        : 'No alerts';
   return el('dl', { class: 'pulse-grid', id: 'pool-pulse', 'aria-label': 'Account and request summary' },
-    metric('accounts', 'Ready accounts', [num(routable), el('small', {}, ` / ${num(all.length)}`)],
-      attention ? el('span', { class: 'amber' }, `${num(attention)} ${attention === 1 ? 'needs' : 'need'} attention`) : 'No alerts'),
+    metric('accounts', 'Ready accounts', [num(routable), el('small', {}, ` / ${num(all.length)}`)], readyNote),
     metric('clock', 'Average usage', avgUsed === null ? '—' : `${num(avgUsed)}%`,
       nextRefresh && usages.length ? 'Updates ' + date(nextRefresh, true) : usages.length ? 'Current window' : 'No usage data'),
     metric('requests', 'Requests', num(m.requests ?? 0),
@@ -777,7 +784,7 @@ function renderAccountDrawer() {
         ['Authentication', t(a.authenticationStatus || 'unknown')],
         [t('status'), accountStatus(a)],
         ['Request routing', routingLabel],
-        ['Requests / failures / in flight', `${a.requests ?? '—'} / ${a.failures ?? '—'} / ${a.inFlight ?? '—'}`],
+        ['Requests / failures / in flight', `${a.requests ?? '—'} / ${a.failures ?? '—'} / ${a.inFlight ?? 0}/${accountMaxInFlight(a)}`],
         ['Last used', date(a.lastUsedAt)],
       ]),
       el('div', { id: `drawer-raw-paths-${a.id}` }, accountRawRowIdentities(a))),
@@ -791,7 +798,7 @@ function renderAccountDrawer() {
     el('div', { class: 'drawer-head' },
       el('div', {},
         el('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, el('h2', { id: 'drawer-title', style: 'margin:0;font-size:15.5px' }, accountDisplayName(a)), plan && el('span', { class: 'plan-pill' }, plan), accountStatus(a)),
-        el('div', { class: 'mono muted', style: 'font-size:11px;margin-top:4px' }, `${a.id} · ${a.requests ?? '—'} reqs · ${a.failures ?? '—'} errors · ${a.inFlight ?? '—'} in flight`)),
+        el('div', { class: 'mono muted', style: 'font-size:11px;margin-top:4px' }, `${a.id} · ${a.requests ?? '—'} reqs · ${a.failures ?? '—'} errors · ${a.inFlight ?? 0}/${accountMaxInFlight(a)} in flight`)),
       btn([icon('close'), t('close')], () => closeAccountDrawer(true), { id: 'drawer-close', class: 'compact' })),
     drawerBody,
     el('div', { class: 'drawer-foot' },
@@ -804,7 +811,7 @@ function renderAccountDrawer() {
 }
 function quickFilterPills() {
   const all = S.accounts || [];
-  const readyCount = all.filter(accountRoutingEligible).length;
+  const readyCount = all.filter(accountHealthyRoutable).length;
   const attnCount = all.filter(accountHasAttention).length;
   const setQuickFilter = mode => {
     S.accountQuickFilter = mode === 'all' ? '' : mode;
@@ -856,7 +863,7 @@ function accountResults() {
                   class: 'identity-title-btn', 'data-action': 'open-drawer-title', 'data-id': a.id, 'aria-haspopup': 'dialog',
                 })),
                 el('div', { class: 'daily-identity-meta' },
-                  accountTermsRequired(a) ? accountStatus(a) : accountRoutingEligible(a) ? badge('Ready', 'teal', true) : accountAtCapacity(a) ? badge('Busy', 'amber', true) : accountStatus(a),
+                  accountTermsRequired(a) ? accountStatus(a) : accountAtCapacity(a) ? badge(`Busy · ${num(a.inFlight)}/${num(accountMaxInFlight(a))}`, 'amber', true) : accountRoutingEligible(a) ? badge(a.inFlight > 0 ? `Ready · ${num(a.inFlight)}/${num(accountMaxInFlight(a))}` : 'Ready', 'teal', true) : accountStatus(a),
                   plan && el('span', { class: 'plan-pill' }, plan),
                   a.routingAllowed === false && el('small', { class: 'identity-flag muted', 'data-routing-excluded': '' }, 'Excluded from routing'),
                   accountModelChips(a))))),
