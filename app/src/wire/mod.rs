@@ -6,6 +6,7 @@ pub mod h2_dial;
 pub(crate) mod h2_pool;
 pub mod http1_stream;
 pub mod oauth;
+pub mod passive_quota;
 pub mod protobuf;
 pub mod proxy;
 pub mod robin;

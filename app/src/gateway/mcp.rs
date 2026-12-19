@@ -480,7 +480,12 @@ impl crate::gateway::http::GatewayApp {
                     let store = self.store.lock()?;
                     let avail = pool.availability(&store);
                     let ready = pool.ready(&store, self.shutdown_phase());
-                    let accounts_list = pool.snapshot_accounts(&store);
+                    let mut accounts_list = pool.snapshot_accounts(&store);
+                    accounts_list.retain(|acc| {
+                        acc.get("routingAllowed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true)
+                    });
                     (
                         format_gateway_pool_quota_summary(
                             PACKAGE_VERSION,
@@ -607,15 +612,21 @@ impl crate::gateway::http::GatewayApp {
                     }
                 };
                 grant.check_model(prepared.native_model())?;
+                let target = crate::gateway::admission::DispatchTarget {
+                    model: Some(prepared.native_model().to_string()),
+                    bound_accounts: grant.bound_account_ids().cloned(),
+                    forced_account: None,
+                };
                 let slot_res = if let Some((_, cancel_rx)) = &mut in_flight {
-                    let acquire_fut = self.acquire_concurrency_slot(grant.owner());
+                    let acquire_fut = self.acquire_concurrency_slot_for(grant.owner(), 0, target);
                     tokio::select! {
                         biased;
                         _ = cancel_rx => Err(GatewayFault::new("REQUEST_CANCELLED", 499)),
                         res = acquire_fut => res,
                     }
                 } else {
-                    self.acquire_concurrency_slot(grant.owner()).await
+                    self.acquire_concurrency_slot_for(grant.owner(), 0, target)
+                        .await
                 };
                 let slot = match slot_res {
                     Ok(slot) => slot,

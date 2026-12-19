@@ -19,9 +19,6 @@ use crate::gateway::provider::execute_chat_turn;
 use crate::gateway::state::TokenTally;
 use crate::gateway::streaming::start_streaming_chat_or_responses;
 use crate::gateway::telemetry::{ModelInFlightGuard, RequestSample, now_iso};
-use crate::openai::contract::{
-    normalize_chat_request_with_policy, normalize_responses_request_with_policy,
-};
 use crate::openai::response::{build_chat_completion_json, build_responses_json};
 
 impl GatewayApp {
@@ -36,9 +33,20 @@ impl GatewayApp {
     ) -> Result<Response, GatewayFault> {
         self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let is_responses =
+            telemetry_path == "/v1/responses" || telemetry_path.ends_with("/responses");
+        let term_enabled =
+            crate::gateway::environment::parse_terminal_generation_failed_env(&self.env)
+                .unwrap_or(false);
+        let mapped_fault = crate::gateway::output_recovery::maybe_map_terminal_generation_failed(
+            err.fault.clone(),
+            is_responses,
+            term_enabled,
+            !err.fault.is_generation_committed() && err.fault.http_status() >= 500,
+        );
         {
             let mut telem = self.telemetry.lock()?;
-            for (from_id, to_id, reason) in &err.failover_events {
+            for (from_id, to_id, reason) in err.failover_events() {
                 telem.record_failover(from_id, to_id, reason, &err.request_id);
             }
             telem.record_request_with_metrics(
@@ -50,10 +58,13 @@ impl GatewayApp {
                     account_id: err
                         .account_id_owned()
                         .or_else(|| forced_account_id.map(str::to_string)),
-                    status: err.fault.http_status(),
+                    status: mapped_fault.http_status(),
                     duration_ms: elapsed_ms,
-                    error_code: Some(err.fault.code.clone()),
+                    error_code: Some(mapped_fault.code.clone()),
                     key_id: key_id.map(Box::from),
+                    native_response_revisions: (err.native_response_revisions() > 0)
+                        .then_some(err.native_response_revisions()),
+                    timings: err.timings().cloned(),
                     ..Default::default()
                 },
                 0,
@@ -61,13 +72,13 @@ impl GatewayApp {
             );
         }
         let hdrs = fault_response_headers(
-            &err.fault,
+            &mapped_fault,
             None,
             Some((err.request_id.as_str(), err.failovers, err.attempts)),
         );
         Ok(json_response_owned(
-            err.fault.http_status(),
-            &err.fault.to_error_payload(),
+            mapped_fault.http_status(),
+            &mapped_fault.to_error_payload(),
             &hdrs,
         ))
     }
@@ -80,6 +91,29 @@ impl GatewayApp {
         grant: &ApiGrant,
         forced_account_id: Option<&str>,
     ) -> Result<Response, GatewayFault> {
+        Box::pin(self.render_chat_or_responses_with_headers(
+            route,
+            telemetry_path,
+            None,
+            raw_body,
+            0,
+            grant,
+            forced_account_id,
+        ))
+        .await
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal route renderer")]
+    pub(in crate::gateway) async fn render_chat_or_responses_with_headers(
+        &self,
+        route: &str,
+        telemetry_path: &str,
+        req_headers: Option<&HeaderMap>,
+        raw_body: &Value,
+        raw_body_bytes: usize,
+        grant: &ApiGrant,
+        forced_account_id: Option<&str>,
+    ) -> Result<Response, GatewayFault> {
         let settings = self.store.lock()?.settings();
         if raw_body.get("native_youtube") == Some(&Value::Bool(true))
             && !settings.native_youtube_enabled
@@ -87,12 +121,21 @@ impl GatewayApp {
             return Err(GatewayFault::new("NATIVE_YOUTUBE_DISABLED", 403));
         }
         let policy = settings.thinking_policy();
+        let tool_limits = crate::gateway::environment::prompt_tool_limits_from_env(&self.env)?;
         let mapped = self.map_body_model(raw_body, MappedTarget::WithThinking)?;
         let raw_body = mapped.as_ref().map_or(raw_body, |(body, _)| body);
         let mut normalized = if route == "responses" {
-            normalize_responses_request_with_policy(raw_body, policy)?
+            crate::openai::contract::normalize_responses_request_with_limits(
+                raw_body,
+                policy,
+                tool_limits,
+            )?
         } else {
-            normalize_chat_request_with_policy(raw_body, policy)?
+            crate::openai::contract::normalize_chat_request_with_limits(
+                raw_body,
+                policy,
+                tool_limits,
+            )?
         };
         normalized.response_model = mapped.as_ref().map(|(_, echo)| echo.clone());
         grant.check_model(normalized.model.id)?;
@@ -112,12 +155,41 @@ impl GatewayApp {
             return Err(GatewayFault::new("IMAGE_COUNT_EXCEEDED", 413));
         }
 
-        let slot = self.acquire_concurrency_slot(grant.owner()).await?;
+        let session_lease = if forced_account_id.is_none()
+            && let Some(hdrs) = req_headers
+            && let Some(sid) =
+                crate::gateway::session_affinity::resolve_request_session_id(hdrs, raw_body)?
+        {
+            let max_sess = usize::try_from(settings.max_sessions).unwrap_or(256);
+            let (lease, hint) = self.sessions.begin(
+                grant.owner(),
+                &sid,
+                normalized.model.id,
+                max_sess,
+                settings.session_ttl_ms,
+            )?;
+            normalized.session_hint = Some(hint);
+            Some(lease)
+        } else {
+            None
+        };
+
+        let slot = self
+            .acquire_concurrency_slot_for(
+                grant.owner(),
+                raw_body_bytes,
+                crate::gateway::admission::DispatchTarget {
+                    model: Some(normalized.model.id.to_string()),
+                    bound_accounts: grant.bound_account_ids().cloned(),
+                    forced_account: forced_account_id.map(str::to_string),
+                },
+            )
+            .await?;
         let started = Instant::now();
         let canonical_model_id = normalized.model.id;
 
         if normalized.stream {
-            return match start_streaming_chat_or_responses(
+            return match Box::pin(start_streaming_chat_or_responses(
                 route.to_string(),
                 telemetry_path.to_string(),
                 Arc::clone(&self.store),
@@ -132,7 +204,8 @@ impl GatewayApp {
                 forced_account_id,
                 slot,
                 grant.usage_credit(),
-            )
+                session_lease,
+            ))
             .await
             {
                 Ok(resp) => Ok(resp),
@@ -174,10 +247,21 @@ impl GatewayApp {
         {
             Ok(out) => {
                 abort_guard.recorded = true;
+                if let Some(lease) = session_lease {
+                    lease.record_success(&out.account_id);
+                }
                 out
             }
             Err(err) => {
                 abort_guard.recorded = true;
+                if let Some(lease) = session_lease {
+                    let benign = matches!(
+                        err.fault.kind(),
+                        crate::gateway::error::FaultKind::Client
+                            | crate::gateway::error::FaultKind::Abandoned
+                    );
+                    lease.record_failure(err.account_id.as_deref(), normalized.model.id, benign);
+                }
                 return self.record_turn_error_response(
                     telemetry_path,
                     normalized.model.id,
@@ -215,6 +299,9 @@ impl GatewayApp {
                     output_tokens: Some(tokens.output),
                     estimated_cost_usd: est_cost,
                     key_id: credit.key_id().map(Box::from),
+                    native_response_revisions: (outcome.native_response_revisions > 0)
+                        .then_some(outcome.native_response_revisions),
+                    timings: outcome.timings.clone(),
                     ..Default::default()
                 },
                 outcome.turn.output_bytes(),
@@ -228,6 +315,7 @@ impl GatewayApp {
         let mode = normalized.model.mode_category.to_string();
         let fc = outcome.failovers.to_string();
         let att = outcome.attempts.to_string();
+        let revs = outcome.native_response_revisions.to_string();
         let disclosure = crate::openai::contract_compat::build_disclosure_headers(
             &normalized,
             outcome.turn.incomplete,
@@ -239,6 +327,9 @@ impl GatewayApp {
             ("X-Gemini-Failover-Count", fc.as_str()),
             ("X-Gemini-Provider-Attempts", att.as_str()),
         ];
+        if outcome.native_response_revisions > 0 {
+            extra.push(("X-Gemini-Response-Revisions", revs.as_str()));
+        }
         for (k, v) in &disclosure {
             extra.push((*k, v.as_str()));
         }
@@ -281,14 +372,24 @@ impl GatewayApp {
                 let s = self.store.lock()?.settings();
                 usize::try_from(s.max_body_bytes).unwrap_or(usize::MAX)
             };
-            let parsed = self.read_json_body(headers, body, limit, false).await?;
+            let (parsed, raw_len) = self
+                .read_json_body_with_len(headers, body, limit, false)
+                .await?;
             let route = if path == "/v1/responses" {
                 "responses"
             } else {
                 "chat"
             };
-            return Box::pin(self.render_chat_or_responses(route, path, &parsed, &grant, None))
-                .await;
+            return Box::pin(self.render_chat_or_responses_with_headers(
+                route,
+                path,
+                Some(headers),
+                &parsed,
+                raw_len,
+                &grant,
+                None,
+            ))
+            .await;
         }
 
         if method == Method::POST && path == "/v1/images/generations" {

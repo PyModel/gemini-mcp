@@ -164,7 +164,9 @@ mod tests {
         for (name, want) in [
             ("pro", "gemini-neon"),
             ("PRO", "gemini-neon"),
-            ("flash", "gemini-hydrogen"),
+            ("flash", "gemini-helium"),
+            ("helium", "gemini-helium"),
+            ("hydrogen", "gemini-helium"),
             ("gemini-flash-lite", "gemini-flash-lite"),
             ("argon", "gemini-neon"),
             ("carbon", "gemini-carbon"),

@@ -243,11 +243,62 @@ pub(crate) fn build_disclosure_headers(
     out
 }
 
+/// Requested image generation quality routing mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageQuality {
+    #[default]
+    Auto,
+    High,
+    Standard,
+}
+
+impl ImageQuality {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::High => "high",
+            Self::Standard => "standard",
+        }
+    }
+
+    #[must_use]
+    pub const fn routing_label(self) -> &'static str {
+        match self {
+            Self::Auto => "high_first",
+            Self::High => "confirmed_high_res",
+            Self::Standard => "standard_first",
+        }
+    }
+}
+
+/// Parses image generation `quality` (`auto`, `high`, `hd` -> `High`, `standard`).
+pub(crate) fn parse_image_quality(
+    raw: Option<&Value>,
+    allow_null: bool,
+) -> Result<ImageQuality, GatewayFault> {
+    match raw {
+        None => Ok(ImageQuality::Auto),
+        Some(Value::Null) if allow_null => Ok(ImageQuality::Auto),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(ImageQuality::Auto),
+            "high" | "hd" => Ok(ImageQuality::High),
+            "standard" => Ok(ImageQuality::Standard),
+            _ => Err(GatewayFault::bad_request("INVALID_IMAGE_QUALITY").with_param("quality")),
+        },
+        _ => Err(GatewayFault::bad_request("INVALID_IMAGE_QUALITY").with_param("quality")),
+    }
+}
+
 /// Parses Chat `{"type":"allowed_tools","allowed_tools":{"mode":"auto"|"required","tools":[...]}}`
 /// and Responses `{"type":"allowed_tools","mode":"auto"|"required","tools":[...]}` tool choices.
 pub(crate) fn parse_allowed_tools_choice(
     obj: &Map<String, Value>,
     tools: &[Value],
+    namespace_identities: &std::collections::BTreeMap<
+        String,
+        crate::openai::tool_namespaces::NamespaceIdentity,
+    >,
 ) -> Result<ToolChoice, GatewayFault> {
     let invalid = || GatewayFault::bad_request("INVALID_TOOL_CHOICE").with_param("tool_choice");
     let inner = obj
@@ -286,6 +337,9 @@ pub(crate) fn parse_allowed_tools_choice(
             .and_then(Value::as_str)
             .filter(|n| !n.is_empty())
             .ok_or_else(invalid)?;
+        if namespace_identities.contains_key(name) {
+            return Err(GatewayFault::bad_request("UNDECLARED_TOOL").with_param("tool_choice"));
+        }
         if !has_tool(name) {
             return Err(invalid());
         }

@@ -4,11 +4,14 @@
 
 <p align="center">
   <!-- x-release-please-start-version -->
-  <img src="https://img.shields.io/badge/Version-v0.6.0?style=flat-square"
-       alt="Version v0.6.0">
+  <a href="https://github.com/PyModel/gemini-mcp/releases/latest"><img src="https://img.shields.io/badge/Version-v0.6.0?style=flat-square"
+       alt="Version v0.6.0"></a>
   <!-- x-release-please-end -->
+  <a href="https://github.com/PyModel/gemini-mcp/releases"><img src="https://img.shields.io/github/downloads/PyModel/gemini-mcp/total?style=flat-square&label=Downloads&color=0ea5e9" alt="GitHub Downloads"></a>
+  <a href="https://github.com/PyModel/gemini-mcp/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/PyModel/gemini-mcp/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
   <a href="https://pymodel.github.io/gemini-mcp/"><img src="https://img.shields.io/badge/Docs-GitHub%20Pages-0068df?style=flat-square" alt="Documentation"></a>
   <img src="https://img.shields.io/badge/Rust-1.89%2B-f74c00?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.89+">
+  <img src="https://img.shields.io/badge/AGY-Antigravity-0f172a?style=flat-square" alt="AGY Antigravity">
   <img src="https://img.shields.io/badge/unsafe__code-forbid-10b981?style=flat-square" alt="unsafe_code = forbid">
   <img src="https://img.shields.io/badge/TLS-rustls%20%2B%20ring-6366f1?style=flat-square" alt="rustls + ring">
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License">
@@ -16,9 +19,9 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Gemini-Neon-2563eb?style=flat-square" alt="Gemini Neon">
-  <img src="https://img.shields.io/badge/Gemini-Argon-0284c7?style=flat-square" alt="Gemini Argon">
   <img src="https://img.shields.io/badge/Gemini-Carbon-7c3aed?style=flat-square" alt="Gemini Carbon">
-  <img src="https://img.shields.io/badge/Gemini-Hydrogen-059669?style=flat-square" alt="Gemini Hydrogen">
+  <img src="https://img.shields.io/badge/Gemini-Argon-0284c7?style=flat-square" alt="Gemini Argon">
+  <img src="https://img.shields.io/badge/Gemini-Helium-059669?style=flat-square" alt="Gemini Helium">
   <img src="https://img.shields.io/badge/Gemini-Flash%20Lite-0d9488?style=flat-square" alt="Gemini Flash Lite">
   <img src="https://img.shields.io/badge/Media-Nano%20Banana%20%7C%20Lyria%203.5%20%7C%20Veo-d97706?style=flat-square" alt="Nano Banana | Lyria 3.5 | Veo">
   <img src="https://img.shields.io/badge/APIs-OpenAI%20%7C%20Anthropic%20%7C%20Vertex%20%7C%20MCP%202025--11--25-4f46e5?style=flat-square" alt="OpenAI | Anthropic | Vertex | MCP 2025-11-25">
@@ -333,7 +336,7 @@ Other ways to configure the gateway are listed below.
    - **Persisted state JSON (after `init`, server stopped, no accounts):** Pipe a profile JSON (`context: 2`, `enableFst: true`, `clientId`, `clientSecret`, `scopes`) into `gemini-gateway import-profile < profile.json`.
 2. Open `http://127.0.0.1:47821/admin/` and click **+ Add account** to complete Google sign-in and MFA.
 3. Click **Test model** on the account card (or open **Details** to check live quota windows). If Google returns `403 NATIVE_TERMS_REQUIRED` (`grpc-status: 9`), accept Gemini Terms from the account card or on `https://gemini.google.com/` and test again.
-4. Add as many accounts as you want. Healthy accounts with the same priority split concurrent traffic automatically using live `inFlight` counts. Confirmed Free and Plus accounts stay out of `gemini-neon` and `gemini-carbon` routing while remaining available for `gemini-hydrogen` and `gemini-flash-lite`. Quota errors, auth errors, and transient upstream failures trigger automatic failover and persisted cooldowns.
+4. Add as many accounts as you want. Healthy accounts with the same priority split concurrent traffic automatically using live `inFlight` counts. Confirmed Free and Plus accounts stay out of `gemini-neon` and `gemini-carbon` routing while remaining available for `gemini-helium` and `gemini-flash-lite`. Quota errors, model downgrade rejections, and transient upstream failures trigger automatic failover, per-model pacing, and single-account backoff recovery; authentication failures (`NATIVE_PERMISSION_OR_AUTH` / `OAUTH_TOKEN_REVOKED`) fail over when another account is available and mark the failing account `auth_error` (excluded from routing until re-authenticated).
 5. Open **API keys → Create key** (or run `gemini-gateway create-key "My Client"` while stopped) to get your `gsk_...` bearer key.
 
 ---
@@ -481,7 +484,7 @@ curl http://127.0.0.1:47821/v1/chat/completions \
   }'
 
 # One-shot CLI for chat, PDFs, images, music, and video/GIF
-gemini-gateway chat "Summarize this file" --pdf report.pdf -m gemini-hydrogen
+gemini-gateway chat "Summarize this file" --pdf report.pdf -m gemini-helium
 gemini-gateway image "Minimal geometric lighthouse at dawn" -a 16:9 -o lighthouse.png
 gemini-gateway music "Ambient synthwave arpeggio" --format mp3 --cover cover.png -o track.mp3
 gemini-gateway video "Ocean waves at golden hour" --format gif -o waves.gif
@@ -497,7 +500,7 @@ gemini-gateway video "Ocean waves at golden hour" --format gif -o waves.gif
 |---|---:|---|
 | `gemini-neon` | 512K | Default flagship (`gemini-argon`, `gemini-4-neon`, `gemini-2.5-pro`, `gemini-auto`, `claude-sonnet*`, effort suffixes `-off`..`-max`); supports `native_search` (levels 0–2) and `native_youtube` (level 2) |
 | `gemini-carbon` | 512K | Coding and harder reasoning (`gemini-4-carbon`, `claude-opus*`; eligible Pro/Ultra accounts) |
-| `gemini-hydrogen` | 512K | Fast everyday model (`gemini-4-hydrogen`, `gemini-2.5-flash`, `claude-haiku*`); default for `gemini_search` and `native_youtube` (levels 0–2) |
+| `gemini-helium` | 512K | Fast everyday model (`gemini-4-helium`, `gemini-hydrogen`, `gemini-4-hydrogen`, `gemini-2.5-flash`, `claude-haiku*`); default for `gemini_search` and `native_youtube` (levels 0–2) |
 | `gemini-flash-lite` | 128K | Low-latency lightweight model (`gemini-2.5-flash-lite`) |
 
 Add `@think=<level>` to a chat model name (for example `gemini-neon@think=high` or `claude-sonnet-4-5@think=off`) to set the thinking level on the OpenAI, Anthropic, Vertex and MCP routes. `none`, `off` and `minimal` select level 0, `low` selects level 1, and `medium`, `high`, `xhigh` and `max` select level 2. The suffix overrides `reasoning_effort`, `reasoning.effort`, `thinking_level`, Anthropic `thinking`, Vertex `thinkingConfig` and effort suffixes such as `-low`. An unknown level returns HTTP 400 `INVALID_REASONING_EFFORT`.
@@ -527,7 +530,7 @@ Two Admin settings control thinking for all clients. `defaultThinkingLevel` (`au
 | `GET /v1/models`, `GET /v1/models/{id}` | Advertised model list plus visible model aliases, or one listed model or alias (`404 model_not_found` otherwise) |
 | `GET /claude/v1/models`, `GET /claude/v1/models/{id}` | The same models in Anthropic list format (`x-api-key` or Bearer) |
 | `/openai/v1/*`, `/claude/v1/*`, `/gemini/v1beta/*` | Prefix aliases for `/v1/*` and `/v1beta/*`, for clients that need a provider base URL. Same handlers, checks and query string |
-| `POST /mcp`, `GET /mcp`, `DELETE /mcp` | Streamable HTTP MCP (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`): `ask_gemini`, `gemini_search`, `gemini_youtube`, `gemini_generate_image`, `gemini_generate_music`, `gemini_generate_video`, `gemini_quota`, `gemini_task_start` / `status` / `cancel` |
+| `POST /mcp`, `GET /mcp`, `DELETE /mcp` | Streamable HTTP MCP (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`): `ask_gemini` (optional `native_search`), `gemini_search` (`gemini-helium`/`gemini-neon`, `thinking_level`, `mode: required\|auto`, `_meta.nativeSearch`), `gemini_youtube`, `gemini_generate_image`, `gemini_generate_music`, `gemini_generate_video`, `gemini_quota`, `gemini_task_start` / `status` / `cancel` |
 | `GET /sse`, `POST /messages` | Legacy MCP SSE transport |
 | `GET /health`, `GET /ready` | Liveness and pool readiness probes |
 
@@ -547,7 +550,7 @@ MCP async tasks (`gemini_task_start`) belong to the key or scoped token that sta
 
 Each key counts the input and output tokens of every successful text generation, per model: Chat Completions, Responses, Anthropic messages, the Vertex routes and MCP text tools, streamed or not. The counts are the gateway's own estimates (about 3.5 bytes per token), not Google's billing. Output includes reasoning and tool-call arguments. `GET /admin/api/keys` returns `tokenUsage` (per model), `inputTokens`, `outputTokens` and `estimatedCostUsd`. `reset-usage` clears tokens with the request count.
 
-The gateway ships no prices. Set `GATEWAY_TOKEN_PRICES` to USD per million input and output tokens, for example `GATEWAY_TOKEN_PRICES=gemini-neon=1.25/10,gemini-hydrogen=0.3/2.5`. Model names match after canonicalization. The gateway ignores malformed, unknown, negative and repeated entries and logs only their zero-based index at startup. `estimatedCostUsd` is `null` when any model with usage has no price. The cost is an estimate (shown as "≈" in **API keys**) and never affects admission.
+The gateway ships no prices. Set `GATEWAY_TOKEN_PRICES` to USD per million input and output tokens, for example `GATEWAY_TOKEN_PRICES=gemini-neon=1.25/10,gemini-helium=0.3/2.5`. Model names match after canonicalization. The gateway ignores malformed, unknown, negative and repeated entries and logs only their zero-based index at startup. `estimatedCostUsd` is `null` when any model with usage has no price. The cost is an estimate (shown as "≈" in **API keys**) and never affects admission.
 
 ### Model mapping
 
@@ -561,7 +564,7 @@ Map a model name that clients already send to a model this gateway serves, for e
 
 During outages the upstream can answer with a canned sentence, such as "I seem to be encountering an error. Can I try something else for you?" or a "language model" refusal. When a whole text answer is exactly one of these (case-sensitive, surrounding whitespace ignored), the gateway treats it as a failure. It tries the next account like an empty response, without a cooldown or auth mark. With no other account, it returns `502 UPSTREAM_GENERIC_FAILURE` in the protocol's error format, or as the in-stream error event for streams. The sentence is never returned. Streams hold text back while it could still become one of the sentences and send it as soon as it differs. `GET /admin/api/overview` counts them by class in `metrics.genericReplies` (`failure`, `refusal`), never the text. Add sentences with `GATEWAY_FAILURE_REPLIES` (`|`-separated, up to 32 entries of 512 bytes; empty entries are skipped and others ignored by index).
 
-`GATEWAY_GENERATE_TIMEOUTS` sets text turn budgets per model family in seconds (1 to 3600), for example `neon=300,hydrogen=120,flash-lite=60,carbon=300`. Family names match after canonicalization, so `pro` names Neon and `flash` names Hydrogen. An override replaces `timeoutMs` for that family: whole turns get it as a total budget, and streams get it for the first and each next new text or reasoning, so heartbeat frames do not extend a stream. Expiry returns `504 NATIVE_TURN_TIMEOUT`. Families without an override keep `timeoutMs` as a total budget. Bad entries are ignored and logged by index.
+`GATEWAY_GENERATE_TIMEOUTS` sets text turn budgets per model family in seconds (1 to 3600), for example `neon=300,helium=120,flash-lite=60,carbon=300`. Family names match after canonicalization, so `pro` names Neon and `flash` or `hydrogen` names Helium. An override replaces `timeoutMs` for that family: whole turns get it as a total budget, and streams get it for the first and each next new text or reasoning, so heartbeat frames do not extend a stream. Expiry returns `504 NATIVE_TURN_TIMEOUT`. Families without an override keep `timeoutMs` as a total budget. Bad entries are ignored and logged by index.
 
 ---
 

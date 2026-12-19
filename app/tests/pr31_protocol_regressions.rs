@@ -598,5 +598,7 @@ async fn pr31_history_generic_reply_opencode_migration_and_admin_ui() {
     )
     .into_owned();
     assert!(css.contains("dialog { padding: 0; }"));
-    assert!(css.contains("dialog > form { padding-left: max(20px, env(safe-area-inset-left));"));
+    assert!(css.contains(
+        "dialog .dialog-header, dialog .dialog-body, dialog .dialog-actions { padding-left: max(20px, env(safe-area-inset-left));"
+    ));
 }

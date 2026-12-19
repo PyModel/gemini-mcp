@@ -265,6 +265,22 @@ pub async fn probe_account_quota(
     }))
 }
 
+/// Persists a freshly probed `GetUsageInfo` snapshot into `state.json` after flushing any staged
+/// rotated refresh token.
+pub(crate) fn persist_account_quota(
+    store_mu: &Mutex<StateStore>,
+    accounts_mu: &Mutex<AccountManager>,
+    id: &str,
+    quota_val: Value,
+) -> Result<Value, GatewayFault> {
+    let mut store = store_mu.lock()?;
+    let mut accts = accounts_mu.lock()?;
+    flush_rotated_rt(&mut store, &mut accts, id)?;
+    // GetUsageInfo.user_tier is untrusted (reports TIER1 even for Free accounts);
+    // only GetUserStatus may populate official subscription tier.
+    accts.record_quota(&mut store, id, quota_val)
+}
+
 /// Calls live Google `GetUsageInfo` to retrieve current 5-hour & weekly usage percentages,
 /// refresh window timestamps, and unit budgets, persisting the snapshot into `state.json`.
 pub async fn fetch_account_quota(
@@ -275,12 +291,7 @@ pub async fn fetch_account_quota(
     id: &str,
 ) -> Result<Value, GatewayFault> {
     let quota_val = probe_account_quota(store_mu, accounts_mu, endpoints, env, id).await?;
-    let mut store = store_mu.lock()?;
-    let mut accts = accounts_mu.lock()?;
-    flush_rotated_rt(&mut store, &mut accts, id)?;
-    // GetUsageInfo.user_tier is untrusted (reports TIER1 even for Free accounts);
-    // only GetUserStatus may populate official subscription tier.
-    accts.record_quota(&mut store, id, quota_val)
+    persist_account_quota(store_mu, accounts_mu, id, quota_val)
 }
 
 /// Calls live Google `GetTermsOfServiceVersion` + `AcceptTermsOfService` for `id`,
@@ -695,6 +706,33 @@ impl AccountManager {
         require_account(persist_account_edit(store, id, clear_failure_state)?)
     }
 
+    pub fn record_model_downgrade(
+        &self,
+        store: &mut StateStore,
+        account_id: &str,
+        model: &str,
+    ) -> Result<(), GatewayFault> {
+        let now = now_ms();
+        persist_account_edit(store, account_id, |acc| {
+            let states = acc
+                .entry("modelStates")
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(ms) = states.as_object_mut() {
+                let entry = ms
+                    .entry(model.to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert(
+                        "lastErrorCode".into(),
+                        Value::String("MODEL_DOWNGRADE_REJECTED".into()),
+                    );
+                    obj.insert("lastErrorAt".into(), Value::from(now));
+                }
+            }
+        })?;
+        Ok(())
+    }
+
     pub fn mark_model_verified(
         &self,
         store: &mut StateStore,
@@ -712,6 +750,8 @@ impl AccountManager {
             .and_then(|ms| ms.get(model))
             .is_some_and(|entry| {
                 entry.get("state").and_then(Value::as_str) == Some("verified")
+                    && entry.get("lastErrorCode").is_none()
+                    && entry.get("lastErrorAt").is_none()
                     && entry
                         .get("checkedAt")
                         .and_then(Value::as_u64)
@@ -840,18 +880,23 @@ impl AccountManager {
         Ok(subscription)
     }
 
-    /// Persists a normalized Google `GetUsageInfo` quota snapshot in `state.json`.
+    /// Persists a normalized Google `GetUsageInfo` or passive quota snapshot in `state.json`,
+    /// merging non-empty `budgets`, `refills`, and `usageRows` without clobbering existing data.
     pub fn record_quota(
         &self,
         store: &mut StateStore,
         id: &str,
         quota: Value,
     ) -> Result<Value, GatewayFault> {
+        let mut merged_out: Option<Value> = None;
         require_account(persist_account_edit(store, id, |acc| {
-            acc.insert("quota".into(), quota.clone());
+            let merged =
+                crate::wire::passive_quota::merge_quota_observation(acc.get("quota"), &quota);
+            merged_out = Some(merged.clone());
+            acc.insert("quota".into(), merged);
             acc.insert("updatedAt".into(), Value::from(now_ms()));
         })?)?;
-        Ok(quota)
+        Ok(merged_out.unwrap_or(quota))
     }
 }
 

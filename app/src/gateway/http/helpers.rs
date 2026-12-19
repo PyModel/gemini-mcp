@@ -182,6 +182,26 @@ pub(in crate::gateway) async fn read_json_object_with_options(
     timeout: Duration,
     tracker: Option<&InFlightBodyTracker>,
 ) -> Result<Value, GatewayFault> {
+    read_json_object_with_len_and_options(
+        headers,
+        body,
+        limit,
+        distinguish_non_object,
+        timeout,
+        tracker,
+    )
+    .await
+    .map(|(val, _)| val)
+}
+
+pub(in crate::gateway) async fn read_json_object_with_len_and_options(
+    headers: &HeaderMap,
+    body: &mut Option<Body>,
+    limit: usize,
+    distinguish_non_object: bool,
+    timeout: Duration,
+    tracker: Option<&InFlightBodyTracker>,
+) -> Result<(Value, usize), GatewayFault> {
     let ct = single_header_str(headers, "content-type", "JSON_CONTENT_TYPE_REQUIRED", 415)?
         .unwrap_or("");
     let ct_lc = ct.trim().to_ascii_lowercase();
@@ -210,6 +230,7 @@ pub(in crate::gateway) async fn read_json_object_with_options(
         Ok(Err(e)) => return Err(e),
         Err(_) => return Err(GatewayFault::new("REQUEST_TIMEOUT", 408)),
     }
+    let raw_len = bytes.len();
     let text =
         std::str::from_utf8(&bytes).map_err(|_| GatewayFault::bad_request("INVALID_JSON"))?;
     let val: Value =
@@ -222,7 +243,7 @@ pub(in crate::gateway) async fn read_json_object_with_options(
         };
         return Err(GatewayFault::bad_request(code));
     }
-    Ok(val)
+    Ok((val, raw_len))
 }
 
 fn base_response_builder(status: u16, cache_control: &'static str) -> http::response::Builder {
@@ -249,7 +270,10 @@ pub(crate) fn fault_response_headers(
         hdrs.push(("X-Gemini-Failover-Count", failovers.to_string()));
         hdrs.push(("X-Gemini-Provider-Attempts", attempts.to_string()));
     }
-    if fault.http_status() == 413 || fault.is_generation_committed() {
+    if fault.http_status() == 413
+        || fault.is_generation_committed()
+        || fault.is_terminal_no_output()
+    {
         hdrs.push(("X-Should-Retry", "false".to_string()));
     }
     let retry_after = ban_secs

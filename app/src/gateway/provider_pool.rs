@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue};
-use serde_json::Value;
 use url::Url;
 
 use crate::gateway::accounts::AccountManager;
@@ -18,8 +17,8 @@ use crate::gateway::media_upload::{
     DEFAULT_SCOTTY_UPLOAD_ENDPOINT, ExtractedMediaItem, ResolvedAttachments,
     is_stale_blob_rejection, resolve_native_image_attachments,
 };
-use crate::gateway::pool::{AccountInFlightGuard, AccountPool, PoolPolicy, account_supports_model};
-use crate::gateway::state::{StateStore, now_ms};
+use crate::gateway::pool::{AccountInFlightGuard, AccountPool, PoolPolicy};
+use crate::gateway::state::StateStore;
 use crate::gateway::telemetry::TelemetryStore;
 use crate::wire::oauth::OAuthProfile;
 use crate::wire::robin::{NativeAttachment, TurnWireOptions, build_turn_wire};
@@ -101,7 +100,7 @@ pub(crate) fn mark_account_model_verified(
     account_id: &str,
     model_id: &str,
 ) {
-    let persist = || {
+    let persist = || -> Result<(), GatewayFault> {
         let mut store = store_mu.lock()?;
         let acct_mgr = accounts_mu.lock()?;
         acct_mgr.mark_model_verified(&mut store, account_id, model_id)
@@ -126,7 +125,27 @@ pub(crate) fn record_account_turn_failure(
     account_id: &str,
     fault: &GatewayFault,
 ) {
-    let persist = || {
+    record_account_turn_failure_opt_model(store_mu, accounts_mu, account_id, None, fault);
+}
+
+pub(crate) fn record_account_turn_failure_for_model(
+    store_mu: &Mutex<StateStore>,
+    accounts_mu: &Mutex<AccountManager>,
+    account_id: &str,
+    model_id: &str,
+    fault: &GatewayFault,
+) {
+    record_account_turn_failure_opt_model(store_mu, accounts_mu, account_id, Some(model_id), fault);
+}
+
+fn record_account_turn_failure_opt_model(
+    store_mu: &Mutex<StateStore>,
+    accounts_mu: &Mutex<AccountManager>,
+    account_id: &str,
+    model_id: Option<&str>,
+    fault: &GatewayFault,
+) {
+    let persist = || -> Result<(), GatewayFault> {
         let mut store = store_mu.lock()?;
         let mut acct_mgr = accounts_mu.lock()?;
         if let Err(err) = acct_mgr.flush_rotated_refresh_token(&mut store, account_id) {
@@ -136,7 +155,13 @@ pub(crate) fn record_account_turn_failure(
             acct_mgr.mark_account_auth_error(&mut store, account_id, "OAUTH_TOKEN_REVOKED");
             return Ok(());
         }
-        acct_mgr.record_account_failure(&mut store, account_id, fault)
+        acct_mgr.record_account_failure(&mut store, account_id, fault)?;
+        if fault.code == "MODEL_DOWNGRADE_REJECTED"
+            && let Some(mid) = model_id
+        {
+            acct_mgr.record_model_downgrade(&mut store, account_id, mid)?;
+        }
+        Ok(())
     };
     if let Err(err) = persist() {
         eprintln!("account.cooldown_persist_failed {}", err.code);
@@ -149,7 +174,7 @@ pub(crate) fn record_account_turn_success(
     account_id: &str,
     refresh_token: &str,
 ) {
-    let persist = || {
+    let persist = || -> Result<(), GatewayFault> {
         let mut store = store_mu.lock()?;
         let mut acct_mgr = accounts_mu.lock()?;
         let effective_rt = match acct_mgr.flush_rotated_refresh_token(&mut store, account_id) {
@@ -377,99 +402,7 @@ pub(crate) async fn send_h2_with_token_retry(
 /// Selects routable candidates with subscription-tier filtering, optional confirmed-free
 /// exclusion (for paid-only features such as Veo), healthy-before-cooling ordering,
 /// and ascending numeric `priority` tie-breaking (`A-025`, `G-05`).
-pub(crate) fn eligible_candidates_for_model(
-    store: &StateStore,
-    pool: &AccountPool,
-    model_id: Option<&str>,
-    forced_id: Option<&str>,
-) -> Vec<CandidateAccount> {
-    eligible_candidates_for_model_with_policy(store, pool, model_id, forced_id, false)
-}
-
-pub(crate) fn eligible_candidates_for_model_with_policy(
-    store: &StateStore,
-    pool: &AccountPool,
-    model_id: Option<&str>,
-    forced_id: Option<&str>,
-    exclude_confirmed_free: bool,
-) -> Vec<CandidateAccount> {
-    let now = now_ms();
-    let mut healthy = Vec::new();
-    let mut cooling = Vec::new();
-    for acc in &store.data.accounts {
-        let Some(id) = acc.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        if let Some(want) = forced_id
-            && id != want
-        {
-            continue;
-        }
-        if !pool.is_account_routable(acc, forced_id.is_some()) {
-            continue;
-        }
-        // G-05: skip accounts whose confirmed official plan tier excludes the requested model.
-        if forced_id.is_none()
-            && let Some(mid) = model_id
-            && !account_supports_model(acc, mid)
-        {
-            continue;
-        }
-        if forced_id.is_none()
-            && exclude_confirmed_free
-            && crate::gateway::pool::is_confirmed_free_subscription(acc)
-        {
-            continue;
-        }
-        let Some(rt) = acc
-            .get("refreshToken")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let direct = acc
-            .get("accessToken")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let priority = acc
-            .get("priority")
-            .and_then(Value::as_u64)
-            .unwrap_or(u64::MAX);
-        let cooldown_until = acc
-            .get("cooldownUntil")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let terms_blocked = acc.pointer("/terms/status").and_then(Value::as_str) == Some("error");
-        let cand = CandidateAccount {
-            id: id.to_string(),
-            refresh_token: rt.to_string(),
-            direct_access_token: direct,
-            priority,
-            cooldown_until,
-        };
-        if (cooldown_until > now || terms_blocked) && forced_id.is_none() {
-            cooling.push(cand);
-        } else {
-            healthy.push(cand);
-        }
-    }
-    healthy.sort_by_key(|c| {
-        let mid = model_id.unwrap_or("");
-        let soft_cool = !mid.is_empty() && pool.stats().is_soft_cooling(&c.id, mid);
-        let ewma = if mid.is_empty() {
-            0
-        } else {
-            pool.stats().ewma_bucket_ms(&c.id, mid)
-        };
-        (c.priority, soft_cool, pool.in_flight_count(&c.id), ewma)
-    });
-    cooling.sort_by_key(|c| (c.cooldown_until, c.priority, pool.in_flight_count(&c.id)));
-    // Route healthy accounts first; fall back to cooling accounts only if every eligible slot is cooling.
-    healthy.extend(cooling);
-    healthy
-}
+pub(crate) use crate::gateway::failover_select::eligible_candidates_with_opts;
 
 pub(crate) struct StreamOpenContext<'a> {
     pub store_mu: &'a Mutex<StateStore>,
@@ -510,6 +443,9 @@ pub(crate) struct OpenedCandidateStream {
     pub attempts: usize,
     pub failover_events: Vec<(String, String, String)>,
     pub retained: FailedAttemptRetention,
+    pub open_started: Instant,
+    pub headers_at: Instant,
+    pub credential_generation: u64,
 }
 
 /// Opens the first reachable streaming candidate starting at `start_idx`, uploading per-account
@@ -525,46 +461,212 @@ pub(crate) async fn open_streaming_candidate(
     let mut prev_failed = initial_prev_failed;
     let mut last_account_id: Option<String> = None;
     let mut retained = FailedAttemptRetention::new();
+    let mut tried_failed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut saw_busy_ever = false;
 
-    for (idx, candidate) in candidates.iter().enumerate().skip(start_idx) {
-        // Check deadline before recording a failover or attempt (`A-023`).
-        let budget = match remaining_budget(ctx.deadline) {
-            Ok(b) => b,
-            Err(e) => {
-                return Err(StreamOpenFailure {
-                    fault: e,
-                    attempts,
-                    account_id: last_account_id,
-                    opened: false,
-                    failover_events,
-                });
+    loop {
+        let mut slot_rx = ctx.pool.subscribe_slot_release();
+        let mut saw_busy = false;
+        let mut stop_all = false;
+
+        for (idx, candidate) in candidates.iter().enumerate().skip(start_idx) {
+            if tried_failed.contains(&candidate.id) {
+                continue;
             }
-        };
-        if let Some((from_id, reason)) = prev_failed.take()
-            && from_id != candidate.id
-        {
-            failover_events.push((from_id, candidate.id.clone(), reason));
-        }
-        attempts += 1;
-        last_account_id = Some(candidate.id.clone());
-        let account_slot = ctx.pool.acquire_account_slot(&candidate.id);
-        let mut uploaded_resolved = if ctx.media_items.is_empty() {
-            ResolvedAttachments::default()
-        } else {
-            match upload_turn_media_for_candidate_detailed(
-                ctx.accounts_mu,
-                ctx.profile,
-                candidate,
-                ctx.token_endpoint,
-                ctx.allow_insecure_test_downloads,
-                ctx.media_items,
-                false,
-                budget,
-                ctx.env,
-            )
-            .await
+            // Check deadline before recording a failover or attempt (`A-023`).
+            let budget = match remaining_budget(ctx.deadline) {
+                Ok(b) => b,
+                Err(e) => {
+                    return Err(StreamOpenFailure {
+                        fault: e,
+                        attempts,
+                        account_id: last_account_id,
+                        opened: false,
+                        failover_events,
+                    });
+                }
+            };
+            let Some(account_slot) = ctx.pool.acquire_account_slot(&candidate.id) else {
+                saw_busy = true;
+                saw_busy_ever = true;
+                continue;
+            };
+            if let Some((from_id, reason)) = prev_failed.take()
+                && from_id != candidate.id
             {
-                Ok(r) => r,
+                failover_events.push((from_id, candidate.id.clone(), reason));
+            }
+            attempts += 1;
+            last_account_id = Some(candidate.id.clone());
+            let cred_gen = ctx
+                .accounts_mu
+                .lock()
+                .map_or(0, |a| a.credential_generation(&candidate.id));
+            let mut uploaded_resolved = if ctx.media_items.is_empty() {
+                ResolvedAttachments::default()
+            } else {
+                match upload_turn_media_for_candidate_detailed(
+                    ctx.accounts_mu,
+                    ctx.profile,
+                    candidate,
+                    ctx.token_endpoint,
+                    ctx.allow_insecure_test_downloads,
+                    ctx.media_items,
+                    false,
+                    budget.min(crate::gateway::media_batch::MAX_UPLOAD_TIMEOUT_CAP),
+                    ctx.env,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        record_account_turn_failure(
+                            ctx.store_mu,
+                            ctx.accounts_mu,
+                            &candidate.id,
+                            &e,
+                        );
+                        ctx.pool
+                            .stats()
+                            .record_provider_failure(&candidate.id, ctx.model_id, &e);
+                        let retryable = should_failover_fault(&ctx.pool.policy, &e);
+                        prev_failed = Some((candidate.id.clone(), e.code.clone()));
+                        retained.record_open_failure(e, Some(candidate.id.clone()));
+                        drop(account_slot);
+                        tried_failed.insert(candidate.id.clone());
+                        if !retryable {
+                            stop_all = true;
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            };
+            let mut stale_blob_retried = false;
+            let mut open_transport_retries = 0usize;
+            let open_started = Instant::now();
+            let open_res = loop {
+                let wire_for_cand = if uploaded_resolved.attachments.is_empty() {
+                    ctx.wire_bytes.clone()
+                } else {
+                    match build_turn_wire(&TurnWireOptions {
+                        user_text: ctx.base_user_text.to_string(),
+                        system_text: None,
+                        images: uploaded_resolved.attachments.clone(),
+                        mode_category: ctx.mode_category,
+                        thinking_level: ctx.thinking_level,
+                        temporary_chat: ctx.temporary_chat,
+                        allow_native_tools: ctx.allow_native_tools,
+                        image_generation: false,
+                    }) {
+                        Ok(w) => Bytes::from(w),
+                        Err(_) => {
+                            return Err(StreamOpenFailure {
+                                fault: GatewayFault::new("PROMPT_TOO_LARGE", 413),
+                                attempts,
+                                account_id: last_account_id,
+                                opened: false,
+                                failover_events,
+                            });
+                        }
+                    }
+                };
+                let step_budget = match remaining_budget(ctx.deadline) {
+                    Ok(b) => b,
+                    Err(e) => break Err(e),
+                };
+                let grpc_timeout = ctx.grpc_timeout.unwrap_or(step_budget);
+                match open_h2_with_token_retry_stream(
+                    ctx.accounts_mu,
+                    ctx.profile,
+                    candidate,
+                    ctx.token_endpoint,
+                    ctx.rpc_url,
+                    wire_for_cand,
+                    step_budget,
+                    grpc_timeout,
+                    ctx.env,
+                )
+                .await
+                {
+                    Ok(stream) => {
+                        crate::gateway::transport_recovery::flush_account_rotated_token(
+                            ctx.store_mu,
+                            ctx.accounts_mu,
+                            &candidate.id,
+                        );
+                        break Ok(stream);
+                    }
+                    Err(e)
+                        if !stale_blob_retried
+                            && !uploaded_resolved.used_cached_keys.is_empty()
+                            && is_stale_blob_rejection(&e.code) =>
+                    {
+                        if let Ok(accts) = ctx.accounts_mu.lock() {
+                            accts
+                                .blob_cache()
+                                .evict_keys(&uploaded_resolved.used_cached_keys);
+                        }
+                        stale_blob_retried = true;
+                        let Ok(retry_budget) = remaining_budget(ctx.deadline) else {
+                            break Err(e);
+                        };
+                        match upload_turn_media_for_candidate_detailed(
+                            ctx.accounts_mu,
+                            ctx.profile,
+                            candidate,
+                            ctx.token_endpoint,
+                            ctx.allow_insecure_test_downloads,
+                            ctx.media_items,
+                            true,
+                            retry_budget,
+                            ctx.env,
+                        )
+                        .await
+                        {
+                            Ok(fresh) => uploaded_resolved = fresh,
+                            Err(up_err) => break Err(up_err),
+                        }
+                    }
+                    Err(e)
+                        if crate::gateway::transport_recovery::maybe_retry_open_transport(
+                            &e,
+                            ctx.rpc_url,
+                            &mut open_transport_retries,
+                            ctx.deadline.saturating_duration_since(Instant::now()),
+                            ctx.deadline,
+                        )
+                        .await => {}
+                    Err(e) => break Err(e),
+                }
+            };
+            match open_res {
+                Ok(stream) => {
+                    let headers_at = Instant::now();
+                    let head_ms = u64::try_from(
+                        headers_at
+                            .saturating_duration_since(open_started)
+                            .as_millis(),
+                    )
+                    .unwrap_or(u64::MAX);
+                    ctx.pool
+                        .stats()
+                        .record_head(&candidate.id, ctx.model_id, head_ms);
+                    return Ok(OpenedCandidateStream {
+                        candidate_idx: idx,
+                        candidate: candidate.clone(),
+                        stream,
+                        uploaded_media: uploaded_resolved.attachments,
+                        used_cached_keys: uploaded_resolved.used_cached_keys,
+                        account_slot,
+                        attempts,
+                        failover_events,
+                        retained,
+                        open_started,
+                        headers_at,
+                        credential_generation: cred_gen,
+                    });
+                }
                 Err(e) => {
                     record_account_turn_failure(ctx.store_mu, ctx.accounts_mu, &candidate.id, &e);
                     ctx.pool
@@ -574,143 +676,38 @@ pub(crate) async fn open_streaming_candidate(
                     prev_failed = Some((candidate.id.clone(), e.code.clone()));
                     retained.record_open_failure(e, Some(candidate.id.clone()));
                     drop(account_slot);
+                    tried_failed.insert(candidate.id.clone());
                     if !retryable {
+                        stop_all = true;
                         break;
                     }
-                    continue;
-                }
-            }
-        };
-        let mut stale_blob_retried = false;
-        let mut open_transport_retries = 0usize;
-        let open_started = Instant::now();
-        let open_res = loop {
-            let wire_for_cand = if uploaded_resolved.attachments.is_empty() {
-                ctx.wire_bytes.clone()
-            } else {
-                match build_turn_wire(&TurnWireOptions {
-                    user_text: ctx.base_user_text.to_string(),
-                    system_text: None,
-                    images: uploaded_resolved.attachments.clone(),
-                    mode_category: ctx.mode_category,
-                    thinking_level: ctx.thinking_level,
-                    temporary_chat: ctx.temporary_chat,
-                    allow_native_tools: ctx.allow_native_tools,
-                    image_generation: false,
-                }) {
-                    Ok(w) => Bytes::from(w),
-                    Err(_) => {
-                        return Err(StreamOpenFailure {
-                            fault: GatewayFault::new("PROMPT_TOO_LARGE", 413),
-                            attempts,
-                            account_id: last_account_id,
-                            opened: false,
-                            failover_events,
-                        });
-                    }
-                }
-            };
-            let step_budget = match remaining_budget(ctx.deadline) {
-                Ok(b) => b,
-                Err(e) => break Err(e),
-            };
-            let grpc_timeout = ctx.grpc_timeout.unwrap_or(step_budget);
-            match open_h2_with_token_retry_stream(
-                ctx.accounts_mu,
-                ctx.profile,
-                candidate,
-                ctx.token_endpoint,
-                ctx.rpc_url,
-                wire_for_cand,
-                step_budget,
-                grpc_timeout,
-                ctx.env,
-            )
-            .await
-            {
-                Ok(stream) => {
-                    crate::gateway::transport_recovery::flush_account_rotated_token(
-                        ctx.store_mu,
-                        ctx.accounts_mu,
-                        &candidate.id,
-                    );
-                    break Ok(stream);
-                }
-                Err(e)
-                    if !stale_blob_retried
-                        && !uploaded_resolved.used_cached_keys.is_empty()
-                        && is_stale_blob_rejection(&e.code) =>
-                {
-                    if let Ok(accts) = ctx.accounts_mu.lock() {
-                        accts
-                            .blob_cache()
-                            .evict_keys(&uploaded_resolved.used_cached_keys);
-                    }
-                    stale_blob_retried = true;
-                    let Ok(retry_budget) = remaining_budget(ctx.deadline) else {
-                        break Err(e);
-                    };
-                    match upload_turn_media_for_candidate_detailed(
-                        ctx.accounts_mu,
-                        ctx.profile,
-                        candidate,
-                        ctx.token_endpoint,
-                        ctx.allow_insecure_test_downloads,
-                        ctx.media_items,
-                        true,
-                        retry_budget,
-                        ctx.env,
-                    )
-                    .await
-                    {
-                        Ok(fresh) => uploaded_resolved = fresh,
-                        Err(up_err) => break Err(up_err),
-                    }
-                }
-                Err(e)
-                    if crate::gateway::transport_recovery::maybe_retry_open_transport(
-                        &e,
-                        ctx.rpc_url,
-                        &mut open_transport_retries,
-                        ctx.deadline.saturating_duration_since(Instant::now()),
-                        ctx.deadline,
-                    )
-                    .await => {}
-                Err(e) => break Err(e),
-            }
-        };
-        match open_res {
-            Ok(stream) => {
-                let head_ms = u64::try_from(open_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                ctx.pool
-                    .stats()
-                    .record_head(&candidate.id, ctx.model_id, head_ms);
-                return Ok(OpenedCandidateStream {
-                    candidate_idx: idx,
-                    candidate: candidate.clone(),
-                    stream,
-                    uploaded_media: uploaded_resolved.attachments,
-                    used_cached_keys: uploaded_resolved.used_cached_keys,
-                    account_slot,
-                    attempts,
-                    failover_events,
-                    retained,
-                });
-            }
-            Err(e) => {
-                record_account_turn_failure(ctx.store_mu, ctx.accounts_mu, &candidate.id, &e);
-                ctx.pool
-                    .stats()
-                    .record_provider_failure(&candidate.id, ctx.model_id, &e);
-                let retryable = should_failover_fault(&ctx.pool.policy, &e);
-                prev_failed = Some((candidate.id.clone(), e.code.clone()));
-                retained.record_open_failure(e, Some(candidate.id.clone()));
-                drop(account_slot);
-                if !retryable {
-                    break;
                 }
             }
         }
+        if stop_all {
+            break;
+        }
+        if saw_busy
+            && candidates
+                .iter()
+                .skip(start_idx)
+                .any(|c| !tried_failed.contains(&c.id))
+            && let Ok(rem) = remaining_budget(ctx.deadline)
+        {
+            let _ = tokio::time::timeout(rem, slot_rx.changed()).await;
+            continue;
+        }
+        break;
+    }
+
+    if attempts == 0 && saw_busy_ever {
+        return Err(StreamOpenFailure {
+            fault: GatewayFault::new("ACCOUNT_BUSY", 409),
+            attempts,
+            account_id: last_account_id,
+            opened: false,
+            failover_events,
+        });
     }
 
     let (fault, account_id, opened) = retained.into_parts(last_account_id);
@@ -909,7 +906,9 @@ fn check_upstream_http_status(
     {
         fault = fault.with_retry_after_secs(secs);
     }
-    Err(fault.with_upstream_response())
+    Err(fault
+        .with_upstream_response()
+        .with_upstream_status(status.as_u16()))
 }
 
 /// Centralized retry / failover eligibility across HTTP, streaming, and media paths (`A-011`, `A-023`).
@@ -943,7 +942,7 @@ pub(crate) fn should_failover_fault(policy: &PoolPolicy, fault: &GatewayFault) -
         | "RESPONSE_TOO_LARGE"
         | "TOOL_SIZE_LIMIT"
         | "INTERNAL_ERROR" => false,
-        "NATIVE_QUOTA_EXHAUSTED" | "NATIVE_QUOTA_INSUFFICIENT" => {
+        "NATIVE_QUOTA_EXHAUSTED" | "NATIVE_QUOTA_INSUFFICIENT" | "MODEL_DOWNGRADE_REJECTED" => {
             policy.allow_quota_failover || policy.allow_failover || policy.allow_automatic_recovery
         }
         "EMPTY_NATIVE_RESPONSE" | UPSTREAM_GENERIC_FAILURE => {

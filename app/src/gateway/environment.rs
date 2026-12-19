@@ -308,6 +308,74 @@ fn parse_strict_int(raw: Option<&str>, code: &str) -> Result<Option<u64>, Gatewa
         .map_err(|_| GatewayFault::bad_request(code))
 }
 
+pub fn parse_bounded_usize_env(
+    raw: Option<&str>,
+    default: usize,
+    min: usize,
+    max: usize,
+    code: &str,
+) -> Result<usize, GatewayFault> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(default);
+    };
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(GatewayFault::bad_request(code));
+    }
+    let val = s
+        .parse::<usize>()
+        .map_err(|_| GatewayFault::bad_request(code))?;
+    if !(min..=max).contains(&val) {
+        return Err(GatewayFault::bad_request(code));
+    }
+    Ok(val)
+}
+
+pub fn parse_max_tools_env(env: &EnvSnapshot) -> Result<usize, GatewayFault> {
+    parse_bounded_usize_env(
+        env.get("GATEWAY_MAX_TOOLS").as_deref(),
+        prompt_tool_schema_rs::port::LIMIT_TOOLS,
+        prompt_tool_schema_rs::limits::MIN_MAX_TOOLS,
+        prompt_tool_schema_rs::limits::MAX_MAX_TOOLS,
+        "INVALID_MAX_TOOLS",
+    )
+}
+
+pub fn parse_max_tool_declaration_bytes_env(env: &EnvSnapshot) -> Result<usize, GatewayFault> {
+    parse_bounded_usize_env(
+        env.get("GATEWAY_MAX_TOOL_DECLARATION_BYTES").as_deref(),
+        prompt_tool_schema_rs::port::LIMIT_DECLARATION_BYTES,
+        prompt_tool_schema_rs::limits::MIN_TOOL_DECLARATION_BYTES,
+        prompt_tool_schema_rs::limits::MAX_TOOL_DECLARATION_BYTES,
+        "INVALID_MAX_TOOL_DECLARATION_BYTES",
+    )
+}
+
+pub fn prompt_tool_limits_from_env(
+    env: &EnvSnapshot,
+) -> Result<prompt_tool_schema_rs::PromptToolLimits, GatewayFault> {
+    let max_tools = parse_max_tools_env(env)?;
+    let max_bytes = parse_max_tool_declaration_bytes_env(env)?;
+    prompt_tool_schema_rs::PromptToolLimits::new(max_tools, max_bytes)
+        .map_err(|e| GatewayFault::new(e.code, e.status))
+}
+
+pub fn parse_native_search_max_prompt_bytes_env(env: &EnvSnapshot) -> Result<usize, GatewayFault> {
+    parse_bounded_usize_env(
+        env.get("GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES").as_deref(),
+        16 * 1024,
+        16 * 1024,
+        4 * 1024 * 1024,
+        "INVALID_NATIVE_SEARCH_MAX_PROMPT_BYTES",
+    )
+}
+
+pub fn parse_terminal_generation_failed_env(env: &EnvSnapshot) -> Result<bool, GatewayFault> {
+    parse_strict_01_env(
+        env.get("GATEWAY_TERMINAL_GENERATION_FAILED").as_deref(),
+        "INVALID_TERMINAL_GENERATION_FAILED",
+    )
+}
+
 pub fn parse_queue_wait_ms_env(raw: Option<&str>) -> Result<Option<u64>, GatewayFault> {
     let Some(n) = parse_strict_int(raw, "INVALID_QUEUE_WAIT_MS")? else {
         return Ok(None);
@@ -403,6 +471,9 @@ pub fn apply_settings_env_defaults(
         env.get("GATEWAY_EXTENDED_THINKING").as_deref(),
         "INVALID_EXTENDED_THINKING",
     )?;
+    let _ = prompt_tool_limits_from_env(env)?;
+    let _ = parse_native_search_max_prompt_bytes_env(env)?;
+    let _ = parse_terminal_generation_failed_env(env)?;
     store.runtime_token_prices = TokenPrices::from_env(env);
     store.runtime_generate_timeouts = GenerateTimeouts::from_env(env);
     store.runtime_generic_replies = GenericReplies::from_env(env);

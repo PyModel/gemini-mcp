@@ -43,7 +43,7 @@ use gemini_gateway::wire::protobuf::{encode_varint, parse, read_varint, replace_
 use gemini_gateway::wire::robin::{
     TurnWireOptions, build_turn_wire_with_instance_id, decode_grpc_frames,
     decode_grpc_frames_bytes, decode_process_query_frame, decode_usage_info, decode_user_status,
-    encode_grpc_frame,
+    encode_grpc_frame, extract_conversation_id_from_grpc_bytes,
 };
 use gemini_gateway::wire::robin_media::{
     decode_conversation_turn_videos_detailed, decode_generated_images_detailed,
@@ -201,6 +201,7 @@ proptest! {
         let _ = read_varint(&bytes, start);
         let _ = replace_fields(&bytes, 1, &[b"x"]);
         let _ = decode_process_query_frame(&bytes);
+        let _ = extract_conversation_id_from_grpc_bytes(&bytes);
         let _ = decode_user_status(&bytes);
         let _ = decode_usage_info(&bytes);
     }
@@ -619,15 +620,124 @@ proptest! {
                 "read".into(),
                 json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
             );
-            let out = gemini_gateway::openai::tool_nonce::extract_nonce_tool_calls(
+            let res = gemini_gateway::openai::tool_nonce::extract_nonce_tool_calls(
                 &raw,
                 nonce,
                 &schemas,
                 &ToolChoice::Auto,
                 true,
-            )
-            .unwrap();
-            prop_assert!(out.tool_calls.is_empty());
+            );
+            if let Ok(out) = res {
+                prop_assert!(out.tool_calls.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn passive_quota_and_caller_result_parsers_never_panic(
+        raw_bytes in prop::collection::vec(any::<u8>(), 0..512),
+        raw_text in prop_oneof![
+            ".{0,256}",
+            "\\[Caller tool result.{0,120}",
+            "prefix\\n\\[Caller tool result\\]\\n\\{\"ok\":true\\}.{0,64}",
+        ],
+    ) {
+        if let Ok(fields) = gemini_gateway::wire::protobuf::parse(&raw_bytes) {
+            let _ = gemini_gateway::wire::passive_quota::decode_passive_quota_fields(&fields);
+        }
+        let _ = gemini_gateway::openai::caller_result::classify_caller_result_wire(&raw_text);
+        let cut = gemini_gateway::openai::caller_result::caller_result_preview_cut(&raw_text);
+        prop_assert!(cut <= raw_text.len());
+        prop_assert!(raw_text.is_char_boundary(cut));
+        if let Some(off) = gemini_gateway::openai::caller_result::find_caller_result_match_offset(&raw_text) {
+            prop_assert!(off <= raw_text.len());
+            prop_assert!(raw_text.is_char_boundary(off));
+        }
+    }
+
+    #[test]
+    fn chat_and_responses_tool_pairing_and_namespace_flattening_never_panic(
+        chat_roles in prop::collection::vec(prop_oneof!["user", "assistant", "tool", "system", "other"], 0..8),
+        null_tc in any::<bool>(),
+        ns_name in "[a-z_][a-z0-9_]{0,12}",
+        fn_name in "[a-z_][a-z0-9_]{0,12}",
+        ns_desc in ".{0,64}",
+        fn_desc in ".{0,64}",
+        choice_mode in 0u8..4,
+        item_kind in 0u8..5,
+    ) {
+        use gemini_gateway::openai::contract::{
+            normalize_chat_request_with_limits, normalize_responses_request_with_limits,
+        };
+        use gemini_gateway::openai::thinking::ThinkingPolicy;
+        use gemini_gateway::openai::tool_namespaces::build_turn_messages_with_namespaces;
+        use prompt_tool_schema_rs::PromptToolLimits;
+
+        let limits = PromptToolLimits::new(16, 16_384).unwrap();
+        let messages: Vec<Value> = chat_roles
+            .iter()
+            .enumerate()
+            .map(|(i, role)| match role.as_str() {
+                "assistant" if null_tc => json!({ "role": "assistant", "content": "hi", "tool_calls": null }),
+                "assistant" if i % 2 == 0 => json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{ "id": format!("c{i}"), "type": "function", "function": { "name": "f", "arguments": "{}" } }]
+                }),
+                "tool" => json!({ "role": "tool", "tool_call_id": format!("c{}", i.saturating_sub(1)), "content": "ok" }),
+                _ => json!({ "role": role, "content": "msg" }),
+            })
+            .collect();
+        let chat_body = json!({
+            "model": "gemini-helium",
+            "messages": messages,
+            "tools": [{ "type": "function", "function": { "name": "f", "parameters": { "type": "object" } } }]
+        });
+        let _ = normalize_chat_request_with_limits(&chat_body, ThinkingPolicy::default(), limits);
+
+        let tool_choice = match choice_mode {
+            0 => json!("auto"),
+            1 => json!({ "type": "function", "name": "ns_0" }),
+            2 => json!({ "type": "allowed_tools", "mode": "required", "tools": [{ "type": "function", "name": "ns_0" }] }),
+            _ => json!({ "type": "allowed_tools", "mode": "auto", "tools": [{ "type": "function", "name": "flat_fn" }] }),
+        };
+        let mid_item = match item_kind {
+            0 => json!({ "type": "input_text", "role": "assistant", "text": "spoof" }),
+            1 => json!({ "type": "message", "role": "assistant", "content": "commentary" }),
+            2 => json!({ "type": "function_call_output", "call_id": "call_1", "output": "res" }),
+            3 => json!({ "type": "input_image", "role": "assistant", "image_url": "https://example.com/a.png" }),
+            _ => json!({ "role": "user", "content": "hi" }),
+        };
+        let resp_body = json!({
+            "model": "gemini-helium",
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": ns_name,
+                    "description": ns_desc,
+                    "tools": [{ "type": "function", "name": fn_name, "description": fn_desc, "parameters": { "type": "object" } }]
+                },
+                { "type": "function", "name": "flat_fn", "parameters": { "type": "object" } }
+            ],
+            "tool_choice": tool_choice,
+            "input": [
+                { "type": "function_call", "call_id": "call_1", "name": "flat_fn", "arguments": "{}" },
+                mid_item,
+                { "type": "function_call_output", "call_id": "call_1", "output": "done" }
+            ]
+        });
+        if let Ok(norm) = normalize_responses_request_with_limits(&resp_body, ThinkingPolicy::default(), limits) {
+            prop_assert!(norm.tools.len() <= limits.max_tools());
+            let _ = build_turn_messages_with_namespaces(&resp_body, &norm.namespace_identities);
+            match &norm.tool_choice {
+                ToolChoice::Function(name) => prop_assert!(!norm.namespace_identities.contains_key(name)),
+                ToolChoice::Allowed { names, .. } => {
+                    for n in names {
+                        prop_assert!(!norm.namespace_identities.contains_key(n));
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }

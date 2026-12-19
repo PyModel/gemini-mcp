@@ -159,11 +159,12 @@ impl crate::gateway::http::GatewayApp {
                     }
                 };
                 let native_search = match ao.get("native_search") {
-                    None => false,
-                    Some(Value::Bool(b)) => *b,
+                    None => Value::Bool(false),
+                    Some(Value::Bool(b)) => Value::Bool(*b),
+                    Some(Value::String(s)) if s == "auto" => Value::String("auto".into()),
                     Some(_) => {
                         return McpToolOutcome::InvalidParams(
-                            "Invalid params: `native_search` must be a boolean".into(),
+                            "Invalid params: `native_search` must be a boolean or \"auto\"".into(),
                         );
                     }
                 };
@@ -289,6 +290,7 @@ impl crate::gateway::http::GatewayApp {
                                 &task_id_bg,
                                 Some(out.account_id),
                                 out.turn.content,
+                                out.turn.native_search,
                                 ms,
                             );
                         }
@@ -297,7 +299,7 @@ impl crate::gateway::http::GatewayApp {
                             let ms =
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                             if let Ok(mut telem) = telemetry_arc.lock() {
-                                for (from_id, to_id, reason) in &e.failover_events {
+                                for (from_id, to_id, reason) in e.failover_events() {
                                     telem.record_failover(from_id, to_id, reason, &e.request_id);
                                 }
                                 telem.record_request_with_metrics(

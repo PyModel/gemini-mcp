@@ -114,6 +114,8 @@ pub struct DecodedGenerateFrame {
     pub resolved_mode_category: Option<u64>,
     pub thinking_level: Option<u64>,
     pub generated_image_urls: Vec<String>,
+    pub quota_observation: Option<serde_json::Value>,
+    pub conversation_id: Option<String>,
 }
 
 #[must_use]
@@ -359,6 +361,39 @@ pub fn build_turn_wire_with_instance_id(
     Ok(wire)
 }
 
+/// Extracts the last valid `conversation_id` (`ClientGenerateResponse.2.1`) from complete
+/// 5-byte-framed gRPC messages in `raw`, ignoring incomplete trailing bytes or malformed frames.
+#[must_use]
+pub fn extract_conversation_id_from_grpc_bytes(raw: &[u8]) -> Option<String> {
+    let mut offset = 0usize;
+    let mut found = None;
+    while let Some(header) = raw.get(offset..offset.saturating_add(5)) {
+        let compressed = header.first().copied().unwrap_or(1);
+        if compressed != 0 {
+            break;
+        }
+        let len_bytes: [u8; 4] = header.get(1..5)?.try_into().ok()?;
+        let frame_len = u32::from_be_bytes(len_bytes) as usize;
+        if frame_len > MAX_MESSAGE_BYTES {
+            break;
+        }
+        let start = offset.saturating_add(5);
+        let Some(end) = start.checked_add(frame_len) else {
+            break;
+        };
+        let Some(frame) = raw.get(start..end) else {
+            break;
+        };
+        if let Ok(Some(decoded)) = decode_process_query_frame(frame)
+            && let Some(cid) = decoded.conversation_id
+        {
+            found = Some(cid);
+        }
+        offset = end;
+    }
+    found
+}
+
 /// Decodes a single outer `ProcessQuery` gRPC frame (`outer.1003.1` -> `ClientGenerateResponse`).
 /// Returns `Ok(None)` for non-generate extension frames (e.g., continuation handles).
 pub fn decode_process_query_frame(
@@ -397,6 +432,17 @@ pub fn decode_process_query_frame(
             }
         }
     }
+    let mut conversation_id: Option<String> = None;
+    for f in fields.iter().filter(|f| f.number == 2 && f.wire == 2) {
+        if let Ok(sub) = parse(f.payload)
+            && let Some(cf) = sub.iter().find(|sf| sf.number == 1 && sf.wire == 2)
+            && !cf.payload.is_empty()
+            && let Ok(cid) = std::str::from_utf8(cf.payload)
+            && crate::wire::robin_media::is_valid_conversation_id(cid)
+        {
+            conversation_id = Some(cid.to_string());
+        }
+    }
     let mut out = DecodedGenerateFrame {
         completed: has_done_marker || decode_scalar_from_fields(&fields, 9)? == Some(1),
         candidate_finished: false,
@@ -408,6 +454,8 @@ pub fn decode_process_query_frame(
         downgrade_reason: decode_scalar_from_fields(&fields, 31)?,
         resolved_mode_category: decode_scalar_from_fields(&fields, 41)?,
         thinking_level: decode_scalar_from_fields(&fields, 42)?,
+        quota_observation: crate::wire::passive_quota::decode_passive_quota_fields(&fields),
+        conversation_id,
         ..Default::default()
     };
 
@@ -430,10 +478,26 @@ pub fn decode_process_query_frame(
 
     for model in fields.iter().filter(|f| f.number == 1 && f.wire == 2) {
         let model_fields = parse(model.payload)?;
-        if out.response_id.is_none()
-            && let Some(rid) = model_fields.iter().find(|f| f.number == 1 && f.wire == 2)
-        {
-            out.response_id = std::str::from_utf8(rid.payload).ok().map(str::to_string);
+        let mut model_rid_count = 0usize;
+        for rid in model_fields.iter().filter(|f| f.number == 1 && f.wire == 2) {
+            model_rid_count += 1;
+            if model_rid_count > 1 {
+                return Err(ProtoError::new("Duplicate response_id field"));
+            }
+            if rid.payload.len() > 4096 {
+                return Err(ProtoError::new("response_id exceeds 4096 bytes"));
+            }
+            let text = std::str::from_utf8(rid.payload)
+                .map_err(|_| ProtoError::new("Invalid UTF-8 response_id"))?;
+            if !text.is_empty() {
+                if let Some(prev) = out.response_id.as_deref() {
+                    if prev != text {
+                        return Err(ProtoError::new("Conflicting response_id fields"));
+                    }
+                } else {
+                    out.response_id = Some(text.to_string());
+                }
+            }
         }
         if decode_scalar_from_fields(&model_fields, 19).ok().flatten() == Some(2) {
             out.candidate_finished = true;

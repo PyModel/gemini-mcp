@@ -42,14 +42,27 @@ impl GatewayApp {
     ) -> Result<Response, GatewayFault> {
         let settings = self.store.lock()?.settings();
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(usize::MAX);
-        let parsed = self.read_json_body(headers, body, limit, false).await?;
+        let (parsed, raw_len) = self
+            .read_json_body_with_len(headers, body, limit, false)
+            .await?;
         let (parsed, echo) = self.map_media_body(parsed)?;
         let max_prompt = usize::try_from(settings.max_prompt_bytes).unwrap_or(0);
         let max_images = usize::try_from(settings.max_request_images).unwrap_or(24);
         let req = normalize_image_generation_request_with_limits(&parsed, max_prompt, max_images)?;
-        grant.check_model(image_native_model(&req.model))?;
+        let native_model = image_native_model(&req.model);
+        grant.check_model(native_model)?;
         let pool = grant.pool(&self.pool);
-        let _slot = self.acquire_concurrency_slot(grant.owner()).await?;
+        let _slot = self
+            .acquire_concurrency_slot_for(
+                grant.owner(),
+                raw_len,
+                crate::gateway::admission::DispatchTarget {
+                    model: Some(native_model.to_string()),
+                    bound_accounts: grant.bound_account_ids().cloned(),
+                    forced_account: None,
+                },
+            )
+            .await?;
         let started = Instant::now();
         let req_id = format!("req_{}", crate::gateway::state::random_hex(10));
         let mut abort_guard = self.unary_abort_guard(
@@ -132,7 +145,11 @@ impl GatewayApp {
         Ok(json_response(
             200,
             &Value::Object(out),
-            &[("X-Request-ID", req_id.as_str())],
+            &[
+                ("X-Request-ID", req_id.as_str()),
+                ("X-Gemini-Image-Quality", img.quality.as_str()),
+                ("X-Gemini-Image-Quality-Routing", img.routing_label),
+            ],
         ))
     }
 
@@ -144,13 +161,26 @@ impl GatewayApp {
     ) -> Result<Response, GatewayFault> {
         let settings = self.store.lock()?.settings();
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(usize::MAX);
-        let parsed = self.read_json_body(headers, body, limit, false).await?;
+        let (parsed, raw_len) = self
+            .read_json_body_with_len(headers, body, limit, false)
+            .await?;
         let (parsed, echo) = self.map_media_body(parsed)?;
         let max_prompt = usize::try_from(settings.max_prompt_bytes).unwrap_or(0);
         let req = normalize_music_generation_request(&parsed, max_prompt)?;
-        grant.check_model(music_native_model(&req.model))?;
+        let native_model = music_native_model(&req.model);
+        grant.check_model(native_model)?;
         let pool = grant.pool(&self.pool);
-        let _slot = self.acquire_concurrency_slot(grant.owner()).await?;
+        let _slot = self
+            .acquire_concurrency_slot_for(
+                grant.owner(),
+                raw_len,
+                crate::gateway::admission::DispatchTarget {
+                    model: Some(native_model.to_string()),
+                    bound_accounts: grant.bound_account_ids().cloned(),
+                    forced_account: None,
+                },
+            )
+            .await?;
         let started = Instant::now();
         let req_id = format!("req_{}", crate::gateway::state::random_hex(10));
         let mut abort_guard = self.unary_abort_guard(
@@ -258,14 +288,26 @@ impl GatewayApp {
     ) -> Result<Response, GatewayFault> {
         let settings = self.store.lock()?.settings();
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(usize::MAX);
-        let parsed = self.read_json_body(headers, body, limit, false).await?;
+        let (parsed, raw_len) = self
+            .read_json_body_with_len(headers, body, limit, false)
+            .await?;
         let (parsed, echo) = self.map_media_body(parsed)?;
         let max_prompt = usize::try_from(settings.max_prompt_bytes).unwrap_or(0);
         let max_images = usize::try_from(settings.max_request_images).unwrap_or(24);
         let req = normalize_video_generation_request(&parsed, max_prompt, max_images)?;
         grant.check_model(VIDEO_NATIVE_MODEL)?;
         let pool = grant.pool(&self.pool);
-        let _slot = self.acquire_concurrency_slot(grant.owner()).await?;
+        let _slot = self
+            .acquire_concurrency_slot_for(
+                grant.owner(),
+                raw_len,
+                crate::gateway::admission::DispatchTarget {
+                    model: Some(VIDEO_NATIVE_MODEL.to_string()),
+                    bound_accounts: grant.bound_account_ids().cloned(),
+                    forced_account: None,
+                },
+            )
+            .await?;
         let started = Instant::now();
         let req_id = format!("req_{}", crate::gateway::state::random_hex(10));
         let mut abort_guard = self.unary_abort_guard(

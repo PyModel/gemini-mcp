@@ -752,7 +752,7 @@ async fn live_field6_and_field8_thoughts_idle_no_extra_drain_and_oauth_singlefli
             allow_failover: false,
             ..Default::default()
         },
-        &json!({ "maxConcurrent": 8, "timeoutMs": 15000 }),
+        &json!({ "maxConcurrent": 8, "timeoutMs": 15000, "queueWaitMs": 5000, "queueMaxPending": 8 }),
         vec![json!({
             "id": "acct_sf", "enabled": true, "refreshToken": "rt_sf"
         })],
@@ -767,7 +767,7 @@ async fn live_field6_and_field8_thoughts_idle_no_extra_drain_and_oauth_singlefli
         )
         .unwrap();
         store
-            .update_settings(&json!({ "maxConcurrent": 8, "timeoutMs": 15000 }))
+            .update_settings(&json!({ "maxConcurrent": 8, "timeoutMs": 15000, "queueWaitMs": 5000, "queueMaxPending": 8 }))
             .unwrap();
         let _ = store.create_key("sf").unwrap();
         store.data.accounts = vec![json!({

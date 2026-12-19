@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, HeaderValue};
 use serde_json::{Map, Value};
 use url::Url;
@@ -13,8 +13,12 @@ use crate::gateway::accounts::AccountManager;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
 use crate::gateway::provider::{CandidateAccount, UpstreamEndpoints, resolve_access_token};
+use crate::gateway::state::StateStore;
 use crate::wire::oauth::OAuthProfile;
-use crate::wire::robin::{NATIVE_DELETE_CONVERSATION_PATH, decode_grpc_frames};
+use crate::wire::robin::{
+    NATIVE_DELETE_CONVERSATION_PATH, decode_grpc_frames, decode_process_query_frame,
+    extract_conversation_id_from_grpc_bytes,
+};
 use crate::wire::robin_media::{build_delete_conversation_wire, is_valid_conversation_id};
 use crate::wire::transport::{H2ChunkPoll, H2Stream, send_h2_request};
 use crate::wire::user_agent::outbound_user_agent_header;
@@ -644,6 +648,173 @@ pub(crate) async fn delete_native_conversation(
         return false;
     }
     false
+}
+
+/// Spawns a detached, best-effort `DeleteConversation` cleanup task without blocking the response,
+/// flushing any OAuth refresh-token rotation performed during cleanup back to `state.json`.
+#[expect(clippy::too_many_arguments, reason = "detached cleanup context")]
+pub(crate) fn spawn_background_conversation_cleanup(
+    store_mu: &Arc<Mutex<StateStore>>,
+    accounts_mu: &Arc<Mutex<AccountManager>>,
+    profile: Option<&OAuthProfile>,
+    candidate: &CandidateAccount,
+    rpc_url: &Url,
+    token_endpoint: &str,
+    conversation_id: &str,
+    env: &EnvSnapshot,
+) {
+    if !is_valid_conversation_id(conversation_id) {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let native_origin = format!("{}://{}", rpc_url.scheme(), rpc_url.authority());
+    let endpoints = UpstreamEndpoints {
+        native_origin,
+        token_endpoint: token_endpoint.to_string(),
+        allow_insecure_test_downloads: false,
+    };
+    let store_mu = Arc::clone(store_mu);
+    let accounts_mu = Arc::clone(accounts_mu);
+    let profile = profile.cloned();
+    let candidate = candidate.clone();
+    let cid = conversation_id.to_string();
+    let env = env.clone();
+    handle.spawn(async move {
+        let _ = delete_native_conversation(
+            &accounts_mu,
+            profile.as_ref(),
+            &candidate,
+            &endpoints,
+            &cid,
+            DEFAULT_CLEANUP_TIMEOUT,
+            &env,
+        )
+        .await;
+        crate::gateway::transport_recovery::flush_account_rotated_token(
+            &store_mu,
+            &accounts_mu,
+            &candidate.id,
+        );
+    });
+}
+
+/// Scans remaining decoded gRPC frames after an early-stop break for cleanup `conversation_id`
+/// metadata without processing their text.
+#[must_use]
+pub(crate) fn scan_remaining_frames_for_conv_id(frames: &[Bytes]) -> Option<String> {
+    let mut found = None;
+    for frame in frames {
+        if let Ok(Some(decoded)) = decode_process_query_frame(frame)
+            && let Some(cid) = decoded.conversation_id
+        {
+            found = Some(cid);
+        }
+    }
+    found
+}
+
+/// Drop-safe background `DeleteConversation` guard for non-temporary explicit-tier turns.
+/// Once armed with a valid `conversation_id`, schedules detached cleanup exactly once on explicit
+/// trigger or on drop (cancellation, disconnect, or retry exit).
+pub(crate) struct BackgroundCleanupGuard {
+    store_mu: Arc<Mutex<StateStore>>,
+    accounts_mu: Arc<Mutex<AccountManager>>,
+    profile: Option<OAuthProfile>,
+    candidate: CandidateAccount,
+    rpc_url: Url,
+    token_endpoint: String,
+    env: EnvSnapshot,
+    temporary_chat: bool,
+    conv_id: Option<String>,
+}
+
+impl BackgroundCleanupGuard {
+    #[expect(clippy::too_many_arguments, reason = "detached cleanup guard context")]
+    pub(crate) fn new(
+        store_mu: Arc<Mutex<StateStore>>,
+        accounts_mu: Arc<Mutex<AccountManager>>,
+        profile: Option<OAuthProfile>,
+        candidate: CandidateAccount,
+        rpc_url: Url,
+        token_endpoint: String,
+        env: EnvSnapshot,
+        temporary_chat: bool,
+    ) -> Self {
+        Self {
+            store_mu,
+            accounts_mu,
+            profile,
+            candidate,
+            rpc_url,
+            token_endpoint,
+            env,
+            temporary_chat,
+            conv_id: None,
+        }
+    }
+
+    pub(crate) fn arm(&mut self, cid: String) {
+        if !self.temporary_chat && is_valid_conversation_id(&cid) {
+            self.conv_id = Some(cid);
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn has_cid(&self) -> bool {
+        self.conv_id.is_some()
+    }
+
+    pub(crate) fn trigger_now(&mut self) {
+        if !self.temporary_chat
+            && let Some(cid) = self.conv_id.take()
+        {
+            spawn_background_conversation_cleanup(
+                &self.store_mu,
+                &self.accounts_mu,
+                self.profile.as_ref(),
+                &self.candidate,
+                &self.rpc_url,
+                &self.token_endpoint,
+                &cid,
+                &self.env,
+            );
+        }
+    }
+}
+
+impl Drop for BackgroundCleanupGuard {
+    fn drop(&mut self) {
+        self.trigger_now();
+    }
+}
+
+/// Spawns a bounded detached drain on an idle-completed non-temporary stream to capture any late
+/// `conversation_id` without adding latency to the caller's response.
+pub(crate) fn spawn_detached_idle_cid_cleanup(
+    mut h2_stream: H2Stream,
+    mut tail: BytesMut,
+    mut guard: BackgroundCleanupGuard,
+) {
+    if guard.temporary_chat || guard.has_cid() {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let _ = h2_stream
+            .drain_terminal_trailers_with_tail(
+                crate::gateway::provider::TERMINAL_TRAILER_DRAIN_TIMEOUT,
+                Some(&mut tail),
+            )
+            .await;
+        if let Some(cid) = extract_conversation_id_from_grpc_bytes(&tail) {
+            guard.arm(cid);
+        }
+        guard.trigger_now();
+    });
 }
 
 /// RAII guard running best-effort `DeleteConversation` cleanup on [`Self::finish_now`], or

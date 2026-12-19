@@ -45,10 +45,7 @@ impl GatewayApp {
         body: &mut Option<Body>,
         peer_ip: Option<IpAddr>,
     ) -> Response {
-        match self
-            .handle_anthropic_inner(method, path, headers, body, peer_ip)
-            .await
-        {
+        match Box::pin(self.handle_anthropic_inner(method, path, headers, body, peer_ip)).await {
             Ok(resp) => resp,
             Err(fault) => self.anthropic_fault_response(&fault, peer_ip),
         }
@@ -103,10 +100,14 @@ impl GatewayApp {
             (store.settings(), PoolTierCaps { has_ultra, has_pro })
         };
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(1_048_576);
-        let raw_body = self.read_json_body(headers, body, limit, true).await?;
+        let (raw_body, raw_body_bytes) = self
+            .read_json_body_with_len(headers, body, limit, true)
+            .await?;
         let mapped = self.map_body_model(&raw_body, MappedTarget::WithThinking)?;
         let body = mapped.as_ref().map_or(&raw_body, |(body, _)| body);
-        let mut compiled = translate_anthropic_request(body, caps, settings.thinking_policy())?;
+        let tool_limits = crate::gateway::environment::prompt_tool_limits_from_env(&self.env)?;
+        let mut compiled =
+            translate_anthropic_request(body, caps, settings.thinking_policy(), tool_limits)?;
         if let Some((_, echo)) = mapped {
             compiled.response_model = echo;
         }
@@ -123,7 +124,17 @@ impl GatewayApp {
             return Err(GatewayFault::new("TOKEN_SCOPE_INSUFFICIENT", 403));
         }
 
-        let slot = self.acquire_concurrency_slot(grant.owner()).await?;
+        let slot = self
+            .acquire_concurrency_slot_for(
+                grant.owner(),
+                raw_body_bytes,
+                crate::gateway::admission::DispatchTarget {
+                    model: Some(compiled.normalized.model.id.to_string()),
+                    bound_accounts: grant.bound_account_ids().cloned(),
+                    forced_account: None,
+                },
+            )
+            .await?;
         let started = Instant::now();
         let msg_id = format!("msg_{}", random_hex(12));
 
@@ -212,7 +223,7 @@ impl GatewayApp {
                     self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     if let Ok(mut telem) = self.telemetry.lock() {
-                        for (from_id, to_id, reason) in &e.failover_events {
+                        for (from_id, to_id, reason) in e.failover_events() {
                             telem.record_failover(from_id, to_id, reason, &e.request_id);
                         }
                         telem.record_request_with_metrics(
@@ -258,6 +269,7 @@ impl GatewayApp {
             &self.store,
             pool,
             &self.endpoints,
+            &self.env,
             &compiled.chat_body,
             &compiled.normalized,
             None,
@@ -303,6 +315,10 @@ impl GatewayApp {
             .into_iter()
             .take(prep.max_accounts)
             .collect();
+        let temporary_chat = crate::openai::models::use_temporary_chat(
+            compiled.normalized.model.mode_category,
+            false,
+        );
         let open_ctx = StreamOpenContext {
             store_mu: &self.store,
             accounts_mu: &self.accounts,
@@ -317,7 +333,7 @@ impl GatewayApp {
             model_id: compiled.normalized.model.id,
             mode_category: compiled.normalized.model.mode_category,
             thinking_level: compiled.normalized.thinking_level,
-            temporary_chat: true,
+            temporary_chat,
             allow_native_tools: false,
             deadline,
             grpc_timeout: Some(grpc_timeout),
@@ -412,6 +428,8 @@ impl GatewayApp {
                 keepalive_interval: resolve_sse_keepalive_interval(&self.env),
                 sse,
                 active_guard,
+                session_lease: None,
+                max_prompt_bytes: prep.max_prompt_bytes,
                 normalized: compiled.normalized,
                 declared_schemas: prep.declared_schemas,
                 tool_nonce: prep.tool_nonce,
@@ -426,7 +444,7 @@ impl GatewayApp {
                 selected_candidates,
                 opened,
                 allow_native_tools: false,
-                temporary_chat: true,
+                temporary_chat,
             },
             StreamProtocol::Anthropic {
                 msg_id,

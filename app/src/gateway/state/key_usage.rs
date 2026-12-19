@@ -208,6 +208,16 @@ pub(super) fn add_usage(usage: &mut BTreeMap<String, TokenTally>, model: &str, t
     usage.entry(model.to_string()).or_default().add(tokens);
 }
 
+/// Canonicalizes persisted usage keys (e.g. merging legacy `gemini-hydrogen` into `gemini-helium`).
+pub(super) fn canonicalize_usage(usage: &mut BTreeMap<String, TokenTally>) {
+    let mut merged: BTreeMap<String, TokenTally> = BTreeMap::new();
+    for (model, tally) in std::mem::take(usage) {
+        let canonical = canonical_key_model(&model).unwrap_or(model.as_str());
+        merged.entry(canonical.to_string()).or_default().add(tally);
+    }
+    *usage = merged;
+}
+
 /// List fields for one key's usage: per-model tallies, totals and the estimated cost.
 pub(super) fn usage_json(usage: &BTreeMap<String, TokenTally>, prices: &TokenPrices) -> Value {
     let (input, output) = usage.values().fold((0u64, 0u64), |(i, o), t| {
@@ -244,6 +254,7 @@ mod tests {
             prices.get("gemini-4-neon-high@think=low"),
             prices.get("gemini-neon")
         );
+        assert!(prices.get("gemini-helium").is_some());
         assert!(prices.get("gemini-hydrogen").is_some());
         assert_eq!(prices.get("gemini-carbon"), None);
         assert_eq!(TokenPrices::parse(""), (TokenPrices::default(), vec![]));
@@ -273,7 +284,7 @@ mod tests {
         );
         assert_eq!(
             usage.keys().collect::<Vec<_>>(),
-            ["gemini-hydrogen", "gemini-neon"]
+            ["gemini-helium", "gemini-neon"]
         );
         assert_eq!(prices.estimate(&usage), Some(3.001));
         add_usage(

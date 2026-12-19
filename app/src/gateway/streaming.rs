@@ -54,6 +54,7 @@ pub(crate) async fn start_streaming_chat_or_responses(
     forced_account_id: Option<&str>,
     active_guard: OwnedActiveGuard,
     credit: UsageCredit,
+    session_lease: Option<crate::gateway::session_affinity::SessionLease>,
 ) -> Result<Response, TurnExecutionError> {
     let started = Instant::now();
     let usage_mode = if raw_body
@@ -66,13 +67,13 @@ pub(crate) async fn start_streaming_chat_or_responses(
     } else {
         UsageInclusion::Omit
     };
-    if normalized.native_search || normalized.native_youtube {
+    if normalized.native_search.is_enabled() || normalized.native_youtube {
         let _model_flight = ModelInFlightGuard::enter(
             Arc::clone(&telemetry_mu),
             normalized.model.id,
             forced_account_id.map(str::to_string),
         );
-        let out = execute_chat_turn(
+        let out = match execute_chat_turn(
             &store_mu,
             &accounts_mu,
             Some(&telemetry_mu),
@@ -83,7 +84,21 @@ pub(crate) async fn start_streaming_chat_or_responses(
             &normalized,
             forced_account_id,
         )
-        .await?;
+        .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                if let Some(lease) = session_lease {
+                    let benign = matches!(
+                        err.fault.kind(),
+                        crate::gateway::error::FaultKind::Client
+                            | crate::gateway::error::FaultKind::Abandoned
+                    );
+                    lease.record_failure(err.account_id.as_deref(), normalized.model.id, benign);
+                }
+                return Err(err);
+            }
+        };
         drop(active_guard);
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         if let Ok(mut telem) = telemetry_mu.lock() {
@@ -110,18 +125,36 @@ pub(crate) async fn start_streaming_chat_or_responses(
         }
         let tokens = TokenTally::turn(&out.turn);
         credit.record(&store_mu, normalized.model.id, tokens);
-        return build_buffered_sse_response(&route, &normalized, usage_mode, &out)
-            .map_err(|e| TurnExecutionError::new(e, out.request_id, out.attempts));
+        let resp = build_buffered_sse_response(&route, &normalized, usage_mode, &out)
+            .map_err(|e| TurnExecutionError::new(e, out.request_id, out.attempts))?;
+        if let Some(lease) = session_lease {
+            lease.record_success(&out.account_id);
+        }
+        return Ok(resp);
     }
 
-    let prep = prepare_chat_turn(
+    let prep = match prepare_chat_turn(
         &store_mu,
         pool,
         endpoints,
+        env,
         raw_body,
         &normalized,
         forced_account_id,
-    )?;
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            if let Some(lease) = session_lease {
+                let benign = matches!(
+                    err.fault.kind(),
+                    crate::gateway::error::FaultKind::Client
+                        | crate::gateway::error::FaultKind::Abandoned
+                );
+                lease.record_failure(err.account_id.as_deref(), normalized.model.id, benign);
+            }
+            return Err(err);
+        }
+    };
     let eff_progress = prep.progress_budget.unwrap_or(prep.timeout);
     let grpc_timeout = stream_grpc_timeout_ceiling(eff_progress);
     let progress_ceiling = started + grpc_timeout;
@@ -134,8 +167,11 @@ pub(crate) async fn start_streaming_chat_or_responses(
         .into_iter()
         .take(prep.max_accounts)
         .collect();
-    let temporary_chat = !normalized.native_youtube;
-    let allow_native_tools = normalized.native_search || normalized.native_youtube;
+    let temporary_chat = crate::openai::models::use_temporary_chat(
+        normalized.model.mode_category,
+        normalized.native_youtube,
+    );
+    let allow_native_tools = normalized.native_search.is_enabled() || normalized.native_youtube;
     let open_ctx = StreamOpenContext {
         store_mu: &store_mu,
         accounts_mu: &accounts_mu,
@@ -159,6 +195,14 @@ pub(crate) async fn start_streaming_chat_or_responses(
     let opened = match open_streaming_candidate(&open_ctx, &selected_candidates, 0, None).await {
         Ok(opened) => opened,
         Err(fail) => {
+            if let Some(lease) = session_lease {
+                let benign = matches!(
+                    fail.fault.kind(),
+                    crate::gateway::error::FaultKind::Client
+                        | crate::gateway::error::FaultKind::Abandoned
+                );
+                lease.record_failure(fail.account_id.as_deref(), normalized.model.id, benign);
+            }
             return Err(
                 TurnExecutionError::new(fail.fault, prep.request_id, fail.attempts)
                     .with_account_id(fail.account_id)
@@ -238,7 +282,10 @@ pub(crate) async fn start_streaming_chat_or_responses(
             created,
             model_id: echo_model,
             requested_effort: normalized.requested_reasoning_effort.clone(),
-            native_search: normalized.native_search.then(|| json!({ "enabled": true })),
+            native_search: normalized
+                .native_search
+                .is_enabled()
+                .then(|| json!({ "enabled": true })),
             native_youtube: normalized
                 .native_youtube
                 .then(|| json!({ "enabled": true })),
@@ -270,6 +317,8 @@ pub(crate) async fn start_streaming_chat_or_responses(
             keepalive_interval: resolve_sse_keepalive_interval(env),
             sse,
             active_guard,
+            session_lease,
+            max_prompt_bytes: prep.max_prompt_bytes,
             normalized,
             declared_schemas: prep.declared_schemas,
             tool_nonce: prep.tool_nonce,

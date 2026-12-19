@@ -87,7 +87,11 @@ impl ApiGrant {
         let Some(allowed) = self.key.as_ref().and_then(|k| k.allowed_models.as_ref()) else {
             return true;
         };
-        canonical_key_model(model).is_some_and(|id| allowed.iter().any(|a| a == id))
+        canonical_key_model(model).is_some_and(|id| {
+            allowed
+                .iter()
+                .any(|a| canonical_key_model(a).unwrap_or(a.as_str()) == id)
+        })
     }
 
     /// # Errors
@@ -113,7 +117,11 @@ impl ApiGrant {
 
     /// `base` narrowed to the key's bound accounts.
     pub(crate) fn pool(&self, base: &AccountPool) -> AccountPool {
-        base.restricted_to(self.key.as_ref().and_then(|k| k.bound_account_ids.as_ref()))
+        base.restricted_to(self.bound_account_ids())
+    }
+
+    pub(crate) fn bound_account_ids(&self) -> Option<&std::collections::BTreeSet<String>> {
+        self.key.as_ref().and_then(|k| k.bound_account_ids.as_ref())
     }
 }
 

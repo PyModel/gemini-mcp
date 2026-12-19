@@ -52,6 +52,8 @@ pub struct McpTaskRecord {
     pub account_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_search: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -72,7 +74,7 @@ impl McpTaskRecord {
 
     #[must_use]
     pub fn to_public_json(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "taskId": self.task_id,
             "status": self.status,
             "model": self.model,
@@ -85,7 +87,13 @@ impl McpTaskRecord {
             "errorCode": self.error_code,
             "errorMessage": self.error_message,
             "durationMs": self.duration_ms,
-        })
+        });
+        if let Some(ns) = &self.native_search
+            && let Some(m) = obj.as_object_mut()
+        {
+            m.insert("nativeSearch".into(), ns.clone());
+        }
+        obj
     }
 }
 
@@ -158,6 +166,7 @@ impl McpTaskManager {
             completed_at: None,
             account_id: None,
             output: None,
+            native_search: None,
             error_code: None,
             error_message: None,
             duration_ms: 0,
@@ -192,6 +201,7 @@ impl McpTaskManager {
         task_id: &str,
         account_id: Option<String>,
         output: String,
+        native_search: Option<Value>,
         duration_ms: u64,
     ) {
         if let Ok(mut reg) = self.inner.lock() {
@@ -206,6 +216,7 @@ impl McpTaskManager {
                 rec.completed_at = Some(ts);
                 rec.account_id = account_id;
                 rec.output = Some(output);
+                rec.native_search = native_search;
                 rec.duration_ms = duration_ms;
                 let _ = persist_task_record(&self.dir, rec);
             }
@@ -520,7 +531,7 @@ pub(crate) fn async_task_tool_definitions() -> Vec<Value> {
                     "system": { "type": "string", "description": "Optional system instructions." },
                     "model": {
                         "type": "string",
-                        "enum": ["gemini-neon", "gemini-carbon", "gemini-hydrogen", "gemini-flash-lite"],
+                        "enum": ["gemini-neon", "gemini-carbon", "gemini-helium", "gemini-hydrogen", "gemini-flash-lite"],
                         "description": "Target Gemini model (default: gemini-neon)."
                     },
                     "thinking_level": {
@@ -529,7 +540,13 @@ pub(crate) fn async_task_tool_definitions() -> Vec<Value> {
                             { "type": "string", "enum": ["off", "none", "minimal", "low", "medium", "high", "xhigh"] }
                         ]
                     },
-                    "native_search": { "type": "boolean", "description": "Enable Google Search grounding (gemini-neon or gemini-hydrogen)." },
+                    "native_search": {
+                        "oneOf": [
+                            { "type": "boolean" },
+                            { "type": "string", "enum": ["auto"] }
+                        ],
+                        "description": "Optional Google Search grounding: true (required), \"auto\" (model decides), or false (default). true and \"auto\" require gemini-neon or gemini-helium."
+                    },
                     "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 25, "description": "Optional initial long-poll wait in seconds (0..=25, default 0)." }
                 }
             }

@@ -97,35 +97,63 @@ impl GenericReplies {
         replies
     }
 
-    fn sentences(&self) -> impl Iterator<Item = (&str, GenericReplyClass)> {
-        BUILT_IN_FAILURES
-            .iter()
-            .copied()
-            .chain(self.operator.iter().map(String::as_str))
-            .map(|s| (s, GenericReplyClass::Failure))
-            .chain(
-                BUILT_IN_REFUSALS
-                    .iter()
-                    .map(|s| (*s, GenericReplyClass::Refusal)),
-            )
-    }
-
     /// The class of `text` when, without surrounding whitespace, it is exactly one sentence.
-    /// The comparison is case-sensitive and punctuation must match.
+    /// Built-in sentences fold internal Unicode whitespace (capped at 1,024 bytes); operator
+    /// sentences require an exact trimmed match. Case and punctuation must match.
     #[must_use]
     pub fn classify(&self, text: &str) -> Option<GenericReplyClass> {
-        let text = text.trim();
-        self.sentences()
-            .find(|(sentence, _)| *sentence == text)
-            .map(|(_, class)| class)
+        let trimmed = text.trim();
+        if let Some((_, class)) = self
+            .operator
+            .iter()
+            .find(|s| s.as_str() == trimmed)
+            .map(|s| (s.as_str(), GenericReplyClass::Failure))
+        {
+            return Some(class);
+        }
+        if trimmed.len() > 1_024 {
+            return None;
+        }
+        let folded = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        if BUILT_IN_FAILURES.contains(&folded.as_str()) {
+            return Some(GenericReplyClass::Failure);
+        }
+        if BUILT_IN_REFUSALS.contains(&folded.as_str()) {
+            return Some(GenericReplyClass::Refusal);
+        }
+        None
     }
 
     /// Whether streamed `text` could still grow into one sentence, so it must not be sent yet.
     #[must_use]
     pub fn may_become(&self, text: &str) -> bool {
-        let text = text.trim();
-        self.sentences()
-            .any(|(sentence, _)| sentence.starts_with(text))
+        let trimmed = text.trim();
+        if self.operator.iter().any(|s| s.starts_with(trimmed)) {
+            return true;
+        }
+        if trimmed.len() > 1_024 {
+            return false;
+        }
+        let folded = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        let trailing_ws = text
+            .trim_start()
+            .chars()
+            .last()
+            .is_some_and(char::is_whitespace);
+        BUILT_IN_FAILURES
+            .iter()
+            .chain(BUILT_IN_REFUSALS.iter())
+            .any(|sentence| {
+                if folded.is_empty() || folded == *sentence {
+                    return true;
+                }
+                if trailing_ws {
+                    sentence.starts_with(folded.as_str())
+                        && sentence.as_bytes().get(folded.len()).copied() == Some(b' ')
+                } else {
+                    sentence.starts_with(folded.as_str())
+                }
+            })
     }
 
     /// Whether a stream must hold `text`: nothing of the answer has been sent and the text
@@ -155,11 +183,12 @@ impl GenericReplies {
         prompt_text: Option<&str>,
         telemetry: Option<&Mutex<TelemetryStore>>,
     ) -> Option<GatewayFault> {
-        if text.is_empty() {
+        if text.trim().is_empty() {
             return Some(GatewayFault::new("EMPTY_NATIVE_RESPONSE", 502));
         }
         let class = self.classify(text)?;
-        if prompt_text.is_some_and(|p| p.contains(text.trim())) {
+        let folded = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if prompt_text.is_some_and(|p| p.contains(text.trim()) || p.contains(folded.as_str())) {
             return None;
         }
         if let Some(Ok(mut telem)) = telemetry.map(Mutex::lock) {
@@ -238,12 +267,15 @@ mod tests {
     #[test]
     fn holds_prefixes_until_the_text_diverges_or_something_was_sent() {
         let replies = GenericReplies::default();
-        for prefix in ["", "  ", "I", "I seem to be ", "I'm", "我只是"] {
+        for prefix in ["", "  ", "I", "I seem to be ", "I  seem", "I'm", "我只是"] {
             assert!(replies.holds("", prefix), "{prefix:?}");
         }
-        for text in ["Hello", "I seem to bee", "I  seem", "我们"] {
+        for text in ["Hello", "I seem to bee", "我们"] {
             assert!(!replies.holds("", text), "{text:?}");
         }
+        let (custom, _) = GenericReplies::parse("Busy now.");
+        assert!(custom.holds("", "Busy "));
+        assert!(!custom.holds("", "Busy  now"));
         assert!(!replies.holds("sent", "I"));
     }
 
@@ -257,6 +289,10 @@ mod tests {
                 .map(|f| (f.code, f.status))
         };
         assert_eq!(code(""), Some(("EMPTY_NATIVE_RESPONSE".into(), 502)));
+        assert_eq!(
+            code("   \n\t  "),
+            Some(("EMPTY_NATIVE_RESPONSE".into(), 502))
+        );
         assert_eq!(
             code("I'm a language model and don't have the capacity to help with that."),
             Some((UPSTREAM_GENERIC_FAILURE.into(), 502))

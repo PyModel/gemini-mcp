@@ -293,7 +293,10 @@ impl GatewayApp {
                 return Err(GatewayFault::new("KEY_NOT_FOUND", 404));
             };
             let allowed = rec.allowed_models.as_ref().is_none_or(|list| {
-                canonical_key_model(spec.id).is_some_and(|c| list.iter().any(|a| a == c))
+                canonical_key_model(spec.id).is_some_and(|c| {
+                    list.iter()
+                        .any(|a| canonical_key_model(a).unwrap_or(a.as_str()) == c)
+                })
             });
             Some((rec.clone(), allowed))
         } else {
@@ -550,7 +553,7 @@ impl GatewayApp {
             restart_required.push("http2PingIntervalMs");
         }
 
-        {
+        let (eff_max_concurrent, eff_queue_wait_ms) = {
             let mut store = self.store.lock()?;
             let mut sec = self.security.lock()?;
             let mut telem = self.telemetry.lock()?;
@@ -571,6 +574,7 @@ impl GatewayApp {
             store.runtime_token_prices = next_prices;
             store.runtime_generate_timeouts = next_timeouts;
             store.runtime_generic_replies = next_replies;
+            let eff = store.settings();
             sec.apply_admin_auth_reload(admin_required, credentials_changed);
             telem.set_capacity(next_telem_cap);
             telem.record_audit(
@@ -582,7 +586,11 @@ impl GatewayApp {
                 },
             );
             *probes = next_probes;
-        }
+            (eff.max_concurrent, eff.queue_wait_ms)
+        };
+        self.metrics
+            .admission
+            .reconfigure(eff_max_concurrent, eff_queue_wait_ms);
         Ok(json!({
             "ok": true,
             "reloadedAt": crate::gateway::telemetry::now_iso(),

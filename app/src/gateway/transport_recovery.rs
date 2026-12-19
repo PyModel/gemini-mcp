@@ -91,7 +91,7 @@ pub(crate) fn refreshed_attempt_deadline(attempt_budget: Duration, ceiling: Inst
     (Instant::now() + attempt_budget).min(ceiling)
 }
 
-/// Shared unary downgrade backoff delay helper (`A-013`, `A-023`).
+/// Shared unary/streaming downgrade backoff delay helper with `±15%` jitter (`A-013`, `A-023`).
 #[must_use]
 pub(crate) fn downgrade_backoff_wait(
     backoff_round: usize,
@@ -103,12 +103,17 @@ pub(crate) fn downgrade_backoff_wait(
         return None;
     }
     let last_secs = schedule_secs.last().copied().unwrap_or(5);
-    let wait = Duration::from_secs(
-        schedule_secs
-            .get(backoff_round)
-            .copied()
-            .unwrap_or(last_secs),
-    );
+    let base_ms = schedule_secs
+        .get(backoff_round)
+        .copied()
+        .unwrap_or(last_secs)
+        .saturating_mul(1_000);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u64, |d| u64::from(d.subsec_nanos()));
+    // ±15% jitter: 85..=115% of base_ms, clamped >= 1ms.
+    let pct = 85 + (nanos % 31);
+    let wait = Duration::from_millis(base_ms.saturating_mul(pct).div_ceil(100).max(1));
     let left = remaining_budget(deadline).ok()?;
     (left > wait.saturating_add(Duration::from_secs(5))).then_some(wait)
 }
@@ -155,15 +160,22 @@ pub(crate) struct PartialCheck<'a> {
     pub final_text: &'a str,
     pub has_response_format: bool,
     pub health: OutputHealth,
+    pub has_tool_calls: bool,
+    pub post_output_idle_stall: bool,
 }
 
-/// Returns `true` when an exhausted transport close already delivered a large verified prose
-/// response (`>= MIN_PARTIAL_DELIVERY_BYTES` with visible text) that can finalize as `incomplete`.
+/// Returns `true` when an exhausted transport close (or post-output idle stall) already delivered
+/// a verified partial response (`>= MIN_PARTIAL_DELIVERY_BYTES`, verified tool calls, or
+/// post-output idle stall with visible text) that can finalize as `incomplete`.
 #[must_use]
 pub(crate) fn can_deliver_incomplete_partial(err: &GatewayFault, check: PartialCheck<'_>) -> bool {
-    has_transport_close_evidence(err)
-        && !check.final_text.trim().is_empty()
-        && check.final_text.len() >= MIN_PARTIAL_DELIVERY_BYTES
+    let eligible_err = has_transport_close_evidence(err)
+        || (check.post_output_idle_stall && err.code == "NATIVE_STREAM_IDLE_TIMEOUT");
+    let has_usable_output = (!check.final_text.trim().is_empty()
+        && (check.final_text.len() >= MIN_PARTIAL_DELIVERY_BYTES || check.post_output_idle_stall))
+        || check.has_tool_calls;
+    eligible_err
+        && has_usable_output
         && !check.has_response_format
         && check.health == OutputHealth::Clean
 }
@@ -238,6 +250,8 @@ pub(crate) fn can_deliver_verified_partial(
             final_text: text,
             has_response_format,
             health,
+            has_tool_calls: false,
+            post_output_idle_stall: false,
         },
     )
 }
@@ -517,59 +531,6 @@ pub(crate) fn active_candidate_wire(
     .map_err(|_| GatewayFault::new("PROMPT_TOO_LARGE", 413))
 }
 
-/// Runs a same-account pre-output stream reopen, counting each attempted transport reopen and
-/// consuming any remaining transport retry budget if reopening fails transiently.
-/// Returns `None` if the downstream SSE client disconnected.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared pre-output transport/downgrade reopen loop"
-)]
-pub(crate) async fn reopen_stream_with_retry_budget(
-    rc: &StreamReopenCtx<'_>,
-    candidate: &CandidateAccount,
-    initial_wait: Duration,
-    is_transport_retry: bool,
-    wire_bytes: Bytes,
-    transport_retries: &mut usize,
-    backoff_round: &mut usize,
-    progress_budget: Duration,
-    progress_ceiling: Instant,
-    deadline: &mut Instant,
-) -> Option<Result<H2Stream, GatewayFault>> {
-    let mut wait = initial_wait;
-    loop {
-        if is_transport_retry {
-            *transport_retries += 1;
-            *deadline = refreshed_attempt_deadline(progress_budget, progress_ceiling);
-        }
-        let res =
-            sleep_and_reopen_stream(rc, candidate, wait, wire_bytes.clone(), *deadline).await?;
-        match res {
-            Ok(stream) => {
-                if !is_transport_retry {
-                    *backoff_round += 1;
-                }
-                return Some(Ok(stream));
-            }
-            Err(e) => {
-                if is_transport_retry && is_transient_transport_fault(&e) {
-                    crate::wire::h2_pool::evict_all_for_origin(rc.rpc_url);
-                    if let Some(next_wait) = transport_retry_delay(
-                        *transport_retries,
-                        MAX_SAME_ACCOUNT_TRANSPORT_RETRIES,
-                        progress_budget,
-                        progress_ceiling,
-                    ) {
-                        wait = next_wait;
-                        continue;
-                    }
-                }
-                return Some(Err(e));
-            }
-        }
-    }
-}
-
 /// Handles origin H2 eviction, bounded same-account retry sleep, and verified partial retention
 /// & fallback for a unary turn hit by a transient transport fault.
 #[expect(
@@ -720,39 +681,66 @@ pub(crate) fn apply_native_tool_metadata(
     observed_thinking_level: Option<u64>,
     resolved_mode: Option<u64>,
     yt_cleaned_up: Option<bool>,
+    revision_count: u32,
 ) -> Result<(), GatewayFault> {
-    let annotations = tracker.verify_and_build_annotations(
+    let annotations = tracker.verify_and_build_annotations_with_mode(
         &turn.content,
         normalized.model.id,
         normalized.thinking_level,
         observed_thinking_level,
         resolved_mode,
+        normalized.model.mode_category,
+        normalized.native_search.is_auto(),
     )?;
-    let cit_count = annotations.len();
+    let mapped_count = annotations.len();
     turn.annotations = annotations;
     if let Some(obs_tl) = observed_thinking_level
         && let Ok(tl_u8) = u8::try_from(obs_tl)
     {
         turn.thinking_level = tl_u8;
     }
-    if normalized.native_search {
+    if normalized.native_search.is_enabled() {
+        let reported = tracker.expected_final_observed;
+        let sources = if reported {
+            crate::gateway::native_tool_diag::extract_native_search_sources(tracker)
+        } else {
+            Vec::new()
+        };
+        let source_format = if !reported {
+            "answer_text; search_not_invoked"
+        } else if mapped_count > 0 {
+            "url_citation_annotations"
+        } else {
+            "answer_text; no_public_web_annotations"
+        };
         turn.native_search = Some(json!({
-            "enabled": true,
-            "verified": true,
-            "toolId": "google",
-            "citationsCount": cit_count,
-            "observedThinkingLevel": observed_thinking_level,
-            "resolvedModeCategory": resolved_mode,
+            "provider": "gemini",
+            "mode": if normalized.native_search.is_auto() { "auto" } else { "required" },
+            "evidence": if reported {
+                "upstream_final_tool_invocation"
+            } else {
+                "google_final_invocation_not_reported"
+            },
+            "googleToolReported": reported,
+            "googleToolStatusCount": tracker.google_tool_status_count,
+            "googleFinalInvocationCount": tracker.google_final_invocation_count,
+            "revisionCount": revision_count,
+            "structuredCitationCount": tracker.citations.len(),
+            "structuredSourceCount": tracker.web_sources.len(),
+            "mappedAnnotationCount": mapped_count,
+            "sources": sources,
+            "sourceFormat": source_format,
         }));
     }
     if normalized.native_youtube {
         turn.native_youtube = Some(json!({
-            "enabled": true,
-            "verified": true,
-            "toolId": "youtube_tool",
+            "provider": "gemini",
+            "evidence": "upstream_final_tool_invocation",
+            "youtubeToolReported": true,
+            "youtubeToolStatusCount": tracker.youtube_tool_status_count,
+            "youtubeFinalInvocationCount": tracker.youtube_final_invocation_count,
+            "revisionCount": revision_count,
             "conversationCleanedUp": yt_cleaned_up,
-            "observedThinkingLevel": observed_thinking_level,
-            "resolvedModeCategory": resolved_mode,
         }));
     }
     Ok(())
@@ -776,8 +764,11 @@ pub(crate) fn build_unary_wire_for_attempt(
         images: uploaded_media.map_or_else(Vec::new, ToOwned::to_owned),
         mode_category: normalized.model.mode_category,
         thinking_level: normalized.thinking_level,
-        temporary_chat: !normalized.native_youtube,
-        allow_native_tools: normalized.native_search || normalized.native_youtube,
+        temporary_chat: crate::openai::models::use_temporary_chat(
+            normalized.model.mode_category,
+            normalized.native_youtube,
+        ),
+        allow_native_tools: normalized.native_search.is_enabled() || normalized.native_youtube,
         image_generation: false,
     })
     .map(Bytes::from)
@@ -804,8 +795,12 @@ pub(crate) fn pre_output_reopen_plan(
             progress_ceiling,
         )
         .map(|wait| (wait, true))
-    } else if err.code == "NATIVE_QUOTA_INSUFFICIENT" {
-        crate::gateway::streaming_format::downgrade_backoff_delay(
+    } else if matches!(
+        err.code.as_str(),
+        "NATIVE_QUOTA_INSUFFICIENT" | "MODEL_DOWNGRADE_REJECTED"
+    ) {
+        crate::gateway::streaming_format::downgrade_backoff_delay_for(
+            &err.code,
             backoff_round,
             downgrade_backoff_retries,
             deadline,
@@ -908,6 +903,8 @@ mod tests {
                 final_text: &big_ok,
                 has_response_format: false,
                 health: OutputHealth::Clean,
+                has_tool_calls: false,
+                post_output_idle_stall: false,
             }
         ));
         assert!(!can_deliver_incomplete_partial(
@@ -916,6 +913,8 @@ mod tests {
                 final_text: &big_ws,
                 has_response_format: false,
                 health: OutputHealth::Clean,
+                has_tool_calls: false,
+                post_output_idle_stall: false,
             }
         ));
         assert!(!can_deliver_incomplete_partial(
@@ -924,6 +923,8 @@ mod tests {
                 final_text: &small,
                 has_response_format: false,
                 health: OutputHealth::Clean,
+                has_tool_calls: false,
+                post_output_idle_stall: false,
             }
         ));
         assert!(!can_deliver_incomplete_partial(
@@ -932,6 +933,8 @@ mod tests {
                 final_text: &big_ok,
                 has_response_format: true,
                 health: OutputHealth::Clean,
+                has_tool_calls: false,
+                post_output_idle_stall: false,
             }
         ));
     }

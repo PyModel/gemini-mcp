@@ -70,6 +70,8 @@ pub(crate) struct StreamEngineContext {
     pub keepalive_interval: Duration,
     pub sse: SseSender,
     pub active_guard: OwnedActiveGuard,
+    pub session_lease: Option<crate::gateway::session_affinity::SessionLease>,
+    pub max_prompt_bytes: usize,
     pub normalized: NormalizedChatRequest,
     pub declared_schemas: BTreeMap<String, Value>,
     pub tool_nonce: Option<String>,
@@ -536,6 +538,8 @@ impl StreamProtocol {
                 tokens,
                 total_retries,
                 ttfb_ms: abort_telem.ttfb_ms,
+                native_response_revisions: abort_telem.native_response_revisions,
+                timings: abort_telem.timings.clone(),
             },
         );
     }

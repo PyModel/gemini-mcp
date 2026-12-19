@@ -5,6 +5,7 @@
 //! downgrade, neutral `"node"` `User-Agent`, strict HTTP `200`, strict `Content-Type` allowlist,
 //! and pre-body header validation.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -17,7 +18,7 @@ use crate::openai::media_validate::{
     MAX_MEDIA_BYTES, is_supported_image_mime, validate_and_trim_image_bytes,
 };
 use crate::wire::proxy::is_public_ip;
-use crate::wire::transport::send_http1_request_checked;
+use crate::wire::transport::send_http1_request_checked_with_budget;
 use crate::wire::user_agent::neutral_user_agent_header;
 
 const MAX_REDIRECTS: usize = 3;
@@ -83,6 +84,25 @@ pub async fn fetch_remote_media_ssrf_safe(
     env: &EnvSnapshot,
 ) -> Result<(Vec<u8>, Option<String>), GatewayFault> {
     let deadline = Instant::now() + timeout.min(Duration::from_secs(30));
+    let budget = AtomicUsize::new(MAX_MEDIA_BYTES);
+    fetch_remote_media_with_budget(
+        raw_url,
+        allow_insecure_test_downloads,
+        deadline,
+        &budget,
+        env,
+    )
+    .await
+}
+
+/// Fetches remote image bytes under a shared batch `deadline` and atomic `remaining_bytes` budget.
+pub(crate) async fn fetch_remote_media_with_budget(
+    raw_url: &str,
+    allow_insecure_test_downloads: bool,
+    deadline: Instant,
+    remaining_bytes: &AtomicUsize,
+    env: &EnvSnapshot,
+) -> Result<(Vec<u8>, Option<String>), GatewayFault> {
     let mut current_raw = raw_url.to_string();
     let mut was_https = false;
 
@@ -115,10 +135,21 @@ pub async fn fetch_remote_media_ssrf_safe(
             .ok_or_else(|| GatewayFault::bad_request("INVALID_MEDIA_URL"))?;
         let port = u.port_or_known_default().unwrap_or(443);
 
+        let remaining_download_budget = |dl: Instant| -> Result<Duration, GatewayFault> {
+            dl.checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| GatewayFault::new("IMAGE_DOWNLOAD_TIMEOUT", 504))
+        };
+
         let pinned_addr = if allow_insecure_test_downloads {
-            let mut addrs = tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
-                .await
-                .map_err(|_| GatewayFault::new("MEDIA_FETCH_FAILED", 502))?;
+            let dns_rem = remaining_download_budget(deadline)?;
+            let mut addrs = tokio::time::timeout(
+                dns_rem,
+                tokio::net::lookup_host((host.trim_matches(['[', ']']), port)),
+            )
+            .await
+            .map_err(|_| GatewayFault::new("IMAGE_DOWNLOAD_TIMEOUT", 504))?
+            .map_err(|_| GatewayFault::new("MEDIA_FETCH_FAILED", 502))?;
             addrs
                 .next()
                 .ok_or_else(|| GatewayFault::new("MEDIA_FETCH_FAILED", 502))?
@@ -126,11 +157,14 @@ pub async fn fetch_remote_media_ssrf_safe(
             if u.port().is_some() || is_disallowed_remote_hostname(host) {
                 return Err(GatewayFault::bad_request("MEDIA_URL_BLOCKED"));
             }
-            let addrs: Vec<_> = tokio::net::lookup_host((host, port))
-                .await
-                .map_err(|_| GatewayFault::new("MEDIA_FETCH_FAILED", 502))?
-                .take(MAX_DNS_ANSWERS + 1)
-                .collect();
+            let dns_rem = remaining_download_budget(deadline)?;
+            let addrs: Vec<_> =
+                tokio::time::timeout(dns_rem, tokio::net::lookup_host((host, port)))
+                    .await
+                    .map_err(|_| GatewayFault::new("IMAGE_DOWNLOAD_TIMEOUT", 504))?
+                    .map_err(|_| GatewayFault::new("MEDIA_FETCH_FAILED", 502))?
+                    .take(MAX_DNS_ANSWERS + 1)
+                    .collect();
             let Some(&first_addr) = addrs.first() else {
                 return Err(GatewayFault::bad_request("MEDIA_URL_BLOCKED"));
             };
@@ -145,10 +179,7 @@ pub async fn fetch_remote_media_ssrf_safe(
             first_addr
         };
 
-        let rem = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or_else(|| GatewayFault::new("IMAGE_DOWNLOAD_TIMEOUT", 504))?;
+        let rem = remaining_download_budget(deadline)?;
         let mut headers = HeaderMap::new();
         headers.insert(
             http::header::ACCEPT,
@@ -161,14 +192,18 @@ pub async fn fetch_remote_media_ssrf_safe(
         // Third-party remote image fetches remain isolated on the neutral `"node"` UA.
         headers.insert(http::header::USER_AGENT, neutral_user_agent_header());
 
+        if remaining_bytes.load(Ordering::Acquire) == 0 {
+            return Err(GatewayFault::new("IMAGES_TOO_LARGE", 413));
+        }
         let mut redirect_loc: Option<String> = None;
-        let resp = send_http1_request_checked(
+        let resp = send_http1_request_checked_with_budget(
             &u,
             Method::GET,
             headers,
             Bytes::new(),
             rem,
             MAX_MEDIA_BYTES,
+            remaining_bytes,
             env,
             Some(pinned_addr),
             |status, hdrs| {
@@ -181,6 +216,15 @@ pub async fn fetch_remote_media_ssrf_safe(
                 }
                 if status != http::StatusCode::OK {
                     return Err(GatewayFault::new("MEDIA_FETCH_FAILED", 502));
+                }
+                let max_now = MAX_MEDIA_BYTES.min(remaining_bytes.load(Ordering::Acquire));
+                if let Some(cl) = hdrs
+                    .get(http::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    && cl > max_now
+                {
+                    return Err(GatewayFault::new("IMAGES_TOO_LARGE", 413));
                 }
                 if let Some(ce) = hdrs
                     .get(http::header::CONTENT_ENCODING)
@@ -228,7 +272,7 @@ pub async fn fetch_remote_media_ssrf_safe(
             Err(e) if e.code == "NATIVE_TURN_TIMEOUT" => {
                 return Err(GatewayFault::new("IMAGE_DOWNLOAD_TIMEOUT", 504));
             }
-            Err(e) if e.code == "RESPONSE_TOO_LARGE" => {
+            Err(e) if e.code == "RESPONSE_TOO_LARGE" || e.code == "IMAGES_TOO_LARGE" => {
                 return Err(GatewayFault::new("IMAGES_TOO_LARGE", 413));
             }
             Err(e) if e.code == "UNSUPPORTED_IMAGE_FORMAT" => return Err(e),

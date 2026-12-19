@@ -550,6 +550,10 @@ async fn embedded_admin_ui_modal_close_and_transport_recovery_guidance() {
         "missing top-right dialog-close button"
     );
     assert!(
+        js.contains("dialog-body"),
+        "missing scrollable dialog-body container"
+    );
+    assert!(
         js.contains("pointerdown") && js.contains("action-dialog"),
         "missing backdrop click dismissal on action-dialog"
     );
@@ -570,8 +574,26 @@ async fn embedded_admin_ui_modal_close_and_transport_recovery_guidance() {
     assert_eq!(css_status, 200);
     assert!(css.contains(".dialog-header"), "missing .dialog-header CSS");
     assert!(css.contains(".dialog-close"), "missing .dialog-close CSS");
+    assert!(css.contains(".dialog-body"), "missing .dialog-body CSS");
+    assert!(
+        css.contains("dialog[open]") && css.contains("display: flex"),
+        "missing dialog[open] flex layout CSS"
+    );
+    assert!(
+        css.contains("scrollbar-width: thin"),
+        "missing thin scrollbar CSS for dialog-body"
+    );
     assert!(
         css.contains("dialog > form"),
-        "missing dialog > form padding rule"
+        "missing dialog > form layout rule"
+    );
+    let bare_dialog = css
+        .split("dialog {")
+        .nth(1)
+        .and_then(|s| s.split('}').next())
+        .unwrap_or("");
+    assert!(
+        !bare_dialog.contains("display: flex"),
+        "bare dialog {{}} must not set display: flex (breaks dialog:not([open]))"
     );
 }

@@ -21,17 +21,48 @@ struct AccountModelStat {
     last_fail_at: Option<Instant>,
 }
 
+/// Callback invoked when capacity changes (e.g., pacing expires or an account slot frees).
+pub(crate) type CapacityCallback = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Debug, Default)]
+struct StatsMaps {
+    entries: HashMap<(String, String), AccountModelStat>,
+    pacing: HashMap<(String, String), Instant>,
+    downgrade_cool: HashMap<(String, String), Instant>,
+}
+
 /// Thread-safe ephemeral stats shared across an [`AccountPool`](crate::gateway::pool::AccountPool)
 /// and its `restricted_to` clones.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct EphemeralAccountStats {
-    entries: Arc<Mutex<HashMap<(String, String), AccountModelStat>>>,
+    maps: Arc<Mutex<StatsMaps>>,
+    capacity_cb: Arc<Mutex<Option<CapacityCallback>>>,
+}
+
+impl std::fmt::Debug for EphemeralAccountStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (entries_len, pacing_len) = self
+            .maps
+            .lock()
+            .map_or((0, 0), |m| (m.entries.len(), m.pacing.len()));
+        f.debug_struct("EphemeralAccountStats")
+            .field("entries_len", &entries_len)
+            .field("pacing_len", &pacing_len)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EphemeralAccountStats {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    fn notify_capacity(&self) {
+        let cb = self.capacity_cb.lock().ok().and_then(|g| g.clone());
+        if let Some(f) = cb {
+            f();
+        }
     }
 
     /// Updates the EWMA head latency (stream open / first frame) for `(account_id, model_id)`.
@@ -45,12 +76,13 @@ impl EphemeralAccountStats {
             reason = "sub-millisecond precision loss above 2^53 ms is irrelevant for EWMA head latency"
         )]
         let sample = head_ms as f64;
-        let mut map = self
-            .entries
+        let mut maps = self
+            .maps
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        maybe_evict(&mut map, now);
-        let stat = map
+        maybe_evict(&mut maps.entries, now);
+        let stat = maps
+            .entries
             .entry((account_id.to_string(), model_id.to_string()))
             .or_default();
         let fresh = stat
@@ -63,18 +95,28 @@ impl EphemeralAccountStats {
         stat.last_head_at = Some(now);
     }
 
-    /// Resets the consecutive failure streak for `(account_id, model_id)`.
+    /// Resets the consecutive failure streak and clears active RAM pacing for `(account_id, model_id)`.
     pub(crate) fn record_success(&self, account_id: &str, model_id: &str) {
         if account_id.is_empty() || model_id.is_empty() {
             return;
         }
-        let mut map = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(stat) = map.get_mut(&(account_id.to_string(), model_id.to_string())) {
-            stat.streak = 0;
-            stat.last_fail_at = None;
+        let key = (account_id.to_string(), model_id.to_string());
+        let cleared_active_pacing = {
+            let mut maps = self
+                .maps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(stat) = maps.entries.get_mut(&key) {
+                stat.streak = 0;
+                stat.last_fail_at = None;
+            }
+            maps.downgrade_cool.remove(&key);
+            maps.pacing
+                .remove(&key)
+                .is_some_and(|until| until > Instant::now())
+        };
+        if cleared_active_pacing {
+            self.notify_capacity();
         }
     }
 
@@ -93,14 +135,13 @@ impl EphemeralAccountStats {
             return;
         }
         let now = Instant::now();
-        let mut map = self
-            .entries
+        let key = (account_id.to_string(), model_id.to_string());
+        let mut maps = self
+            .maps
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        maybe_evict(&mut map, now);
-        let stat = map
-            .entry((account_id.to_string(), model_id.to_string()))
-            .or_default();
+        maybe_evict(&mut maps.entries, now);
+        let stat = maps.entries.entry(key.clone()).or_default();
         let expired = stat
             .last_fail_at
             .is_some_and(|t| now.saturating_duration_since(t) >= SOFT_COOL_DURATION);
@@ -110,17 +151,32 @@ impl EphemeralAccountStats {
             stat.streak = stat.streak.saturating_add(1);
         }
         stat.last_fail_at = Some(now);
+        let streak = stat.streak;
+        if fault.code == "MODEL_DOWNGRADE_REJECTED" {
+            let shift = streak.saturating_sub(1).min(3);
+            let pace_secs = 15u64.saturating_mul(1u64 << shift).min(120);
+            let until = now + Duration::from_secs(pace_secs);
+            if maps
+                .downgrade_cool
+                .get(&key)
+                .copied()
+                .is_none_or(|existing| existing < until)
+            {
+                maps.downgrade_cool.insert(key, until);
+            }
+        }
     }
 
     /// Returns `true` when `(account_id, model_id)` has hit `streak >= 3` within the last 30s.
     #[must_use]
     pub(crate) fn is_soft_cooling(&self, account_id: &str, model_id: &str) -> bool {
         let now = Instant::now();
-        let map = self
-            .entries
+        let maps = self
+            .maps
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.get(&(account_id.to_string(), model_id.to_string()))
+        maps.entries
+            .get(&(account_id.to_string(), model_id.to_string()))
             .is_some_and(|s| is_entry_soft_cooling(s, now))
     }
 
@@ -128,11 +184,12 @@ impl EphemeralAccountStats {
     #[must_use]
     pub(crate) fn is_any_soft_cooling(&self, account_id: &str) -> bool {
         let now = Instant::now();
-        let map = self
-            .entries
+        let maps = self
+            .maps
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.iter()
+        maps.entries
+            .iter()
             .any(|((acct, _), s)| acct == account_id && is_entry_soft_cooling(s, now))
     }
 
@@ -148,15 +205,126 @@ impl EphemeralAccountStats {
         ewma / 100
     }
 
+    /// Registers a wakeup callback invoked when RAM pacing expires.
+    pub(crate) fn set_capacity_callback(&self, cb: CapacityCallback) {
+        if let Ok(mut guard) = self.capacity_cb.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    /// Sets RAM-only per-`(account_id, model_id)` pacing until `until` (only extends if later).
+    /// Spawns an expiry wakeup timer when a Tokio runtime is active.
+    pub(crate) fn set_pacing(&self, account_id: &str, model_id: &str, until: Instant) {
+        if account_id.is_empty() || model_id.is_empty() {
+            return;
+        }
+        let key = (account_id.to_string(), model_id.to_string());
+        let extended = {
+            let mut maps = self
+                .maps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match maps.pacing.get(&key).copied() {
+                Some(existing) if existing >= until => false,
+                _ => {
+                    maps.pacing.insert(key.clone(), until);
+                    true
+                }
+            }
+        };
+        if extended && let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let maps_arc = Arc::clone(&self.maps);
+            let cb_mu = Arc::clone(&self.capacity_cb);
+            handle.spawn(async move {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(until)).await;
+                {
+                    let mut maps = maps_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if maps
+                        .pacing
+                        .get(&key)
+                        .copied()
+                        .is_some_and(|t| t <= Instant::now())
+                    {
+                        maps.pacing.remove(&key);
+                    }
+                }
+                let cb = cb_mu.lock().ok().and_then(|g| g.clone());
+                if let Some(f) = cb {
+                    f();
+                }
+            });
+        }
+    }
+
+    /// Returns `true` when `(account_id, model_id)` is currently RAM-paced (lazily expiring stale entries).
+    #[must_use]
+    pub(crate) fn is_paced(&self, account_id: &str, model_id: &str) -> bool {
+        if account_id.is_empty() || model_id.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let key = (account_id.to_string(), model_id.to_string());
+        let mut maps = self
+            .maps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match maps.pacing.get(&key).copied() {
+            Some(until) if until > now => true,
+            Some(_) => {
+                maps.pacing.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Returns `true` when `(account_id, model_id)` is currently downgrade-cooling in RAM.
+    #[must_use]
+    pub(crate) fn is_downgrade_cooling(&self, account_id: &str, model_id: &str) -> bool {
+        if account_id.is_empty() || model_id.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let key = (account_id.to_string(), model_id.to_string());
+        let mut maps = self
+            .maps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match maps.downgrade_cool.get(&key).copied() {
+            Some(until) if until > now => true,
+            Some(_) => {
+                maps.downgrade_cool.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Removes all ephemeral stats and RAM pacing entries for a deleted account.
+    pub(crate) fn forget_account(&self, account_id: &str) {
+        let mut maps = self
+            .maps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        maps.entries.retain(|(acct, _), _| acct != account_id);
+        maps.pacing.retain(|(acct, _), _| acct != account_id);
+        maps.downgrade_cool
+            .retain(|(acct, _), _| acct != account_id);
+    }
+
     /// Returns the fresh EWMA head latency in milliseconds for `(account_id, model_id)`.
     #[must_use]
     pub(crate) fn ewma_head_ms(&self, account_id: &str, model_id: &str) -> Option<u64> {
         let now = Instant::now();
-        let map = self
-            .entries
+        let maps = self
+            .maps
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let stat = map.get(&(account_id.to_string(), model_id.to_string()))?;
+        let stat = maps
+            .entries
+            .get(&(account_id.to_string(), model_id.to_string()))?;
         fresh_ewma_u64(stat, now)
     }
 
@@ -164,11 +332,12 @@ impl EphemeralAccountStats {
     #[must_use]
     pub(crate) fn latest_ewma_head_ms(&self, account_id: &str) -> Option<u64> {
         let now = Instant::now();
-        let map = self
-            .entries
+        let maps = self
+            .maps
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.iter()
+        maps.entries
+            .iter()
             .filter(|((acct, _), _)| acct == account_id)
             .filter_map(|(_, s)| {
                 let at = s.last_head_at?;

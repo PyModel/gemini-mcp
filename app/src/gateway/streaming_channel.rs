@@ -31,6 +31,8 @@ pub(crate) struct AbortTelemetryGuard {
     pub stream: Option<bool>,
     pub ttfb_ms: Option<u64>,
     pub key_id: Option<Box<str>>,
+    pub native_response_revisions: Option<u32>,
+    pub timings: Option<crate::gateway::request_timings::RequestTimingsSnapshot>,
     pub recorded: bool,
 }
 
@@ -277,6 +279,8 @@ pub(crate) struct StreamTelemetryRecord<'a> {
     pub tokens: Option<TokenTally>,
     pub total_retries: u64,
     pub ttfb_ms: Option<u64>,
+    pub native_response_revisions: Option<u32>,
+    pub timings: Option<crate::gateway::request_timings::RequestTimingsSnapshot>,
 }
 
 /// Records terminal streaming request telemetry and credits key token usage without propagating lock errors.
@@ -319,6 +323,8 @@ pub(crate) fn record_stream_telemetry(
                 output_tokens: meta.output_tokens,
                 estimated_cost_usd: meta.estimated_cost_usd,
                 key_id: meta.key_id,
+                native_response_revisions: rec.native_response_revisions,
+                timings: rec.timings,
             },
             rec.out_bytes,
             rec.total_retries,

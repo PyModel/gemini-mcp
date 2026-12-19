@@ -2,11 +2,14 @@
 //! Reuses `openai_usage_rs::port` and `prompt_tool_schema_rs::port` with internal `$object`
 //! wire-marker escaping.
 
+use std::collections::BTreeMap;
+
+use prompt_tool_schema_rs::PromptToolLimits;
 use serde_json::{Map, Value};
 
 use crate::gateway::error::GatewayFault;
-pub use crate::openai::contract_compat::DisclosureFlags;
-use crate::openai::contract_compat::validate_compat_fields;
+pub use crate::openai::contract_compat::{DisclosureFlags, ImageQuality};
+use crate::openai::contract_compat::{parse_image_quality, validate_compat_fields};
 use crate::openai::models::{
     ModelSpec, has_youtube_url_in_user_content, is_native_search_allowed,
     is_native_youtube_allowed, resolve_native_model_alias,
@@ -18,6 +21,10 @@ pub use crate::openai::structured_output::{
 use crate::openai::structured_output::{validate_chat_response_format, validate_responses_text};
 use crate::openai::thinking::{
     ReasoningOutput, ThinkingPolicy, resolve_openai_thinking, split_think_suffix,
+};
+use crate::openai::tool_namespaces::{
+    NamespaceIdentity, flatten_responses_tools, validate_chat_tool_pairing,
+    validate_responses_tool_pairing,
 };
 
 const MAX_MESSAGES: usize = 8192;
@@ -105,6 +112,32 @@ pub enum ToolChoice {
     },
 }
 
+/// Requested `native_search` execution mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NativeSearchMode {
+    #[default]
+    Off,
+    Auto,
+    Required,
+}
+
+impl NativeSearchMode {
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    #[must_use]
+    pub const fn is_auto(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    #[must_use]
+    pub const fn is_required(self) -> bool {
+        matches!(self, Self::Required)
+    }
+}
+
 #[derive(Debug, Clone)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -114,7 +147,7 @@ pub struct NormalizedChatRequest {
     pub model: ModelSpec,
     pub stream: bool,
     pub thinking_level: u8,
-    pub native_search: bool,
+    pub native_search: NativeSearchMode,
     pub native_youtube: bool,
     pub image_count: usize,
     pub total_media_count: usize,
@@ -130,6 +163,10 @@ pub struct NormalizedChatRequest {
     pub response_model: Option<String>,
     /// Accepted-but-ignored generation controls disclosed via response headers.
     pub disclosure: DisclosureFlags,
+    /// Generated `ns_*` internal tool alias -> `(namespace, name)` identity map (Responses).
+    pub namespace_identities: BTreeMap<String, NamespaceIdentity>,
+    /// Optional soft session-affinity routing hint (preferred / avoided account).
+    pub session_hint: Option<crate::gateway::session_affinity::SelectionHint>,
 }
 
 impl NormalizedChatRequest {
@@ -145,6 +182,7 @@ pub struct NormalizedImageGenRequest {
     pub prompt: String,
     pub model: String,
     pub aspect_ratio: Option<String>,
+    pub quality: ImageQuality,
     pub images: Vec<crate::openai::media_validate::ValidatedReferenceImage>,
 }
 
@@ -236,7 +274,11 @@ fn validate_unsupported_generation_controls(obj: &Map<String, Value>) -> Result<
     Ok(())
 }
 
-fn normalize_tool_choice(raw: Option<&Value>, tools: &[Value]) -> Result<ToolChoice, GatewayFault> {
+fn normalize_tool_choice(
+    raw: Option<&Value>,
+    tools: &[Value],
+    namespace_identities: &BTreeMap<String, NamespaceIdentity>,
+) -> Result<ToolChoice, GatewayFault> {
     let Some(val) = raw else {
         return Ok(ToolChoice::Auto);
     };
@@ -267,7 +309,11 @@ fn normalize_tool_choice(raw: Option<&Value>, tools: &[Value]) -> Result<ToolCho
         },
         Value::Object(o) => {
             if o.get("type").and_then(Value::as_str) == Some("allowed_tools") {
-                return crate::openai::contract_compat::parse_allowed_tools_choice(o, tools);
+                return crate::openai::contract_compat::parse_allowed_tools_choice(
+                    o,
+                    tools,
+                    namespace_identities,
+                );
             }
             if o.get("type").and_then(Value::as_str) != Some("function") {
                 return Err(
@@ -286,6 +332,9 @@ fn normalize_tool_choice(raw: Option<&Value>, tools: &[Value]) -> Result<ToolCho
                 .ok_or_else(|| {
                     GatewayFault::bad_request("INVALID_TOOL_CHOICE").with_param("tool_choice")
                 })?;
+            if namespace_identities.contains_key(name) {
+                return Err(GatewayFault::bad_request("UNDECLARED_TOOL").with_param("tool_choice"));
+            }
             if !has_tool(name) {
                 return Err(
                     GatewayFault::bad_request("INVALID_TOOL_CHOICE").with_param("tool_choice")
@@ -306,48 +355,6 @@ fn normalize_parallel_tool_calls(raw: Option<&Value>) -> Result<bool, GatewayFau
     }
 }
 
-/// Converts `OpenAI` Responses flat tool declarations (`{ type: "function", name, parameters, ... }`)
-/// into canonical Chat-style `{ type: "function", function: { ... } }` while preserving Chat-style
-/// declarations when already nested (`A-006`).
-fn canonicalize_responses_tools(tools: &Value) -> Value {
-    let Some(arr) = tools.as_array() else {
-        return tools.clone();
-    };
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let Some(obj) = item.as_object() else {
-            out.push(item.clone());
-            continue;
-        };
-        if obj.get("type").and_then(Value::as_str) == Some("function")
-            && !obj.contains_key("function")
-        {
-            let mut fn_map = Map::new();
-            for key in ["name", "description", "parameters", "strict"] {
-                if let Some(v) = obj.get(key) {
-                    fn_map.insert(key.into(), v.clone());
-                }
-            }
-            // Reject any unknown top-level keys by forwarding them so Wave 0 validation catches them.
-            let mut wrapper = Map::new();
-            wrapper.insert("type".into(), Value::String("function".into()));
-            wrapper.insert("function".into(), Value::Object(fn_map));
-            for (k, v) in obj {
-                if !matches!(
-                    k.as_str(),
-                    "type" | "name" | "description" | "parameters" | "strict"
-                ) {
-                    wrapper.insert(k.clone(), v.clone());
-                }
-            }
-            out.push(Value::Object(wrapper));
-        } else {
-            out.push(item.clone());
-        }
-    }
-    Value::Array(out)
-}
-
 /// Validates and normalizes a `/v1/chat/completions` JSON object payload with the default
 /// thinking policy.
 pub fn normalize_chat_request(body: &Value) -> Result<NormalizedChatRequest, GatewayFault> {
@@ -359,6 +366,34 @@ pub fn normalize_chat_request_with_policy(
     body: &Value,
     policy: ThinkingPolicy,
 ) -> Result<NormalizedChatRequest, GatewayFault> {
+    normalize_chat_request_with_limits(body, policy, PromptToolLimits::default())
+}
+
+/// Validates and normalizes a `/v1/chat/completions` payload with configurable tool limits.
+pub fn normalize_chat_request_with_limits(
+    body: &Value,
+    policy: ThinkingPolicy,
+    limits: PromptToolLimits,
+) -> Result<NormalizedChatRequest, GatewayFault> {
+    normalize_chat_request_inner(body, policy, limits, true)
+}
+
+/// Validates a synthetic Chat payload translated from Anthropic/Vertex codecs (skips `OpenAI` Chat
+/// `PENDING_TOOL_CALLS` pairing rules, which belong to `OpenAI` Chat/Responses contracts).
+pub(crate) fn normalize_translated_chat_request_with_limits(
+    body: &Value,
+    policy: ThinkingPolicy,
+    limits: PromptToolLimits,
+) -> Result<NormalizedChatRequest, GatewayFault> {
+    normalize_chat_request_inner(body, policy, limits, false)
+}
+
+fn normalize_chat_request_inner(
+    body: &Value,
+    policy: ThinkingPolicy,
+    limits: PromptToolLimits,
+    enforce_tool_pairing: bool,
+) -> Result<NormalizedChatRequest, GatewayFault> {
     let Some(obj) = body.as_object() else {
         return Err(GatewayFault::bad_request("INVALID_JSON"));
     };
@@ -366,10 +401,10 @@ pub fn normalize_chat_request_with_policy(
     let (model, thinking_level, stream, native_search, native_youtube, requested_reasoning_effort) =
         validate_common_settings(obj, policy)?;
 
-    if native_search && native_youtube {
+    if native_search.is_enabled() && native_youtube {
         return Err(GatewayFault::bad_request("NATIVE_TOOL_CONFLICT"));
     }
-    if native_search && !is_native_search_allowed(model.id, thinking_level) {
+    if native_search.is_enabled() && !is_native_search_allowed(model.id, thinking_level) {
         return Err(GatewayFault::bad_request("UNSUPPORTED_NATIVE_SEARCH_MODE"));
     }
     if native_youtube && !is_native_youtube_allowed(model.id, thinking_level) {
@@ -385,11 +420,12 @@ pub fn normalize_chat_request_with_policy(
         None => None,
     };
 
+    let empty_ns = BTreeMap::new();
     let tools = match obj.get("tools") {
-        Some(t) => validate_tools_via_wave0(t)?,
+        Some(t) => validate_tools_via_wave0(t, limits)?,
         None => Vec::new(),
     };
-    let tool_choice = normalize_tool_choice(obj.get("tool_choice"), &tools)?;
+    let tool_choice = normalize_tool_choice(obj.get("tool_choice"), &tools, &empty_ns)?;
     let parallel_tool_calls = normalize_parallel_tool_calls(obj.get("parallel_tool_calls"))?;
 
     let Some(messages) = obj.get("messages").and_then(Value::as_array) else {
@@ -419,9 +455,12 @@ pub fn normalize_chat_request_with_policy(
             has_tool_history = true;
         }
     }
+    if enforce_tool_pairing {
+        validate_chat_tool_pairing(messages)?;
+    }
 
     let media_summary = crate::openai::media_validate::validate_chat_media_parts(messages)?;
-    if let Some(mode) = native_tool_mode(native_search, native_youtube) {
+    if let Some(mode) = native_tool_mode(native_search.is_enabled(), native_youtube) {
         let has_tool_controls = !tools.is_empty()
             || !matches!(tool_choice, ToolChoice::Auto)
             || obj.contains_key("parallel_tool_calls");
@@ -456,6 +495,8 @@ pub fn normalize_chat_request_with_policy(
         reasoning_output: policy.reasoning_output(),
         stop_sequences,
         disclosure,
+        namespace_identities: empty_ns,
+        session_hint: None,
     })
 }
 
@@ -469,6 +510,15 @@ pub fn normalize_responses_request_with_policy(
     body: &Value,
     policy: ThinkingPolicy,
 ) -> Result<NormalizedChatRequest, GatewayFault> {
+    normalize_responses_request_with_limits(body, policy, PromptToolLimits::default())
+}
+
+/// Validates and normalizes a `/v1/responses` payload with configurable tool limits.
+pub fn normalize_responses_request_with_limits(
+    body: &Value,
+    policy: ThinkingPolicy,
+    limits: PromptToolLimits,
+) -> Result<NormalizedChatRequest, GatewayFault> {
     let Some(obj) = body.as_object() else {
         return Err(GatewayFault::bad_request("INVALID_JSON"));
     };
@@ -476,10 +526,10 @@ pub fn normalize_responses_request_with_policy(
     let (model, thinking_level, stream, native_search, native_youtube, requested_reasoning_effort) =
         validate_common_settings(obj, policy)?;
 
-    if native_search && native_youtube {
+    if native_search.is_enabled() && native_youtube {
         return Err(GatewayFault::bad_request("NATIVE_TOOL_CONFLICT"));
     }
-    if native_search && !is_native_search_allowed(model.id, thinking_level) {
+    if native_search.is_enabled() && !is_native_search_allowed(model.id, thinking_level) {
         return Err(GatewayFault::bad_request("UNSUPPORTED_NATIVE_SEARCH_MODE"));
     }
     if native_youtube && !is_native_youtube_allowed(model.id, thinking_level) {
@@ -494,11 +544,15 @@ pub fn normalize_responses_request_with_policy(
         None => None,
     };
 
-    let tools = match obj.get("tools") {
-        Some(t) => validate_tools_via_wave0(&canonicalize_responses_tools(t))?,
-        None => Vec::new(),
+    let (tools, namespace_identities) = if let Some(t) = obj.get("tools") {
+        let (flattened, ids) = flatten_responses_tools(t, obj.get("input"), limits)?;
+        (validate_tools_via_wave0(&flattened, limits)?, ids)
+    } else {
+        let (_, ids) =
+            flatten_responses_tools(&Value::Array(Vec::new()), obj.get("input"), limits)?;
+        (Vec::new(), ids)
     };
-    let tool_choice = normalize_tool_choice(obj.get("tool_choice"), &tools)?;
+    let tool_choice = normalize_tool_choice(obj.get("tool_choice"), &tools, &namespace_identities)?;
     let parallel_tool_calls = normalize_parallel_tool_calls(obj.get("parallel_tool_calls"))?;
 
     if let Some(instr) = obj.get("instructions")
@@ -538,11 +592,12 @@ pub fn normalize_responses_request_with_policy(
                     has_tool_history = true;
                 }
             }
+            validate_responses_tool_pairing(items)?;
             crate::openai::media_validate::validate_responses_media_parts(items)?
         }
         _ => return Err(GatewayFault::bad_request("INPUT_REQUIRED").with_param("input")),
     };
-    if let Some(mode) = native_tool_mode(native_search, native_youtube) {
+    if let Some(mode) = native_tool_mode(native_search.is_enabled(), native_youtube) {
         let has_tool_controls = !tools.is_empty()
             || !matches!(tool_choice, ToolChoice::Auto)
             || obj.contains_key("parallel_tool_calls");
@@ -576,6 +631,8 @@ pub fn normalize_responses_request_with_policy(
         reasoning_output: policy.reasoning_output(),
         stop_sequences: Vec::new(),
         disclosure,
+        namespace_identities,
+        session_hint: None,
     })
 }
 
@@ -644,6 +701,16 @@ pub fn normalize_image_generation_request_with_limits(
     max_prompt_bytes: usize,
     max_request_images: usize,
 ) -> Result<NormalizedImageGenRequest, GatewayFault> {
+    normalize_image_generation_request_opts(body, max_prompt_bytes, max_request_images, true)
+}
+
+/// Validates image generation payloads with configurable `null` handling for `quality`.
+pub fn normalize_image_generation_request_opts(
+    body: &Value,
+    max_prompt_bytes: usize,
+    max_request_images: usize,
+    allow_null_quality: bool,
+) -> Result<NormalizedImageGenRequest, GatewayFault> {
     const MAX_IMAGE_GEN_REFERENCE_IMAGES: usize = 4;
     let Some(obj) = body.as_object() else {
         return Err(GatewayFault::bad_request("INVALID_REQUEST_BODY")
@@ -675,7 +742,7 @@ pub fn normalize_image_generation_request_with_limits(
         Some(Value::String(s)) if !s.trim().is_empty() => s.trim(),
         _ => {
             return Err(GatewayFault::bad_request("UNSUPPORTED_MODEL").with_public_message(
-                "Unsupported image generation model. Supported: nano-banana, nano-banana-pro, nano-banana-3, gemini-hydrogen, gemini-neon, gemini-auto",
+                "Unsupported image generation model. Supported: nano-banana, nano-banana-pro, nano-banana-3, gemini-helium, gemini-hydrogen, gemini-neon, gemini-auto",
             ));
         }
     };
@@ -685,12 +752,13 @@ pub fn normalize_image_generation_request_with_limits(
         "nano-banana"
             | "nano-banana-pro"
             | "nano-banana-3"
+            | "gemini-helium"
             | "gemini-hydrogen"
             | "gemini-neon"
             | "gemini-auto"
     ) {
         return Err(GatewayFault::bad_request("UNSUPPORTED_MODEL").with_public_message(format!(
-            "Unsupported image generation model \"{raw_model}\". Supported: nano-banana, nano-banana-pro, nano-banana-3, gemini-hydrogen, gemini-neon, gemini-auto"
+            "Unsupported image generation model \"{raw_model}\". Supported: nano-banana, nano-banana-pro, nano-banana-3, gemini-helium, gemini-hydrogen, gemini-neon, gemini-auto"
         )));
     }
     if let Some(n_val) = obj.get("n")
@@ -771,6 +839,7 @@ pub fn normalize_image_generation_request_with_limits(
         return Err(GatewayFault::bad_request("CONFLICTING_ASPECT_RATIO")
             .with_public_message("`size` and `aspect_ratio` disagree."));
     }
+    let quality = parse_image_quality(obj.get("quality"), allow_null_quality)?;
     let images = crate::openai::media_validate::normalize_reference_images(
         obj.get("images"),
         MAX_IMAGE_GEN_REFERENCE_IMAGES,
@@ -780,6 +849,7 @@ pub fn normalize_image_generation_request_with_limits(
         prompt: prompt.to_string(),
         model: model_lc,
         aspect_ratio: explicit_aspect.or(size_aspect),
+        quality,
         images,
     })
 }
@@ -788,7 +858,7 @@ pub fn normalize_image_generation_request_with_limits(
 fn validate_common_settings(
     obj: &Map<String, Value>,
     policy: ThinkingPolicy,
-) -> Result<(ModelSpec, u8, bool, bool, bool, Option<String>), GatewayFault> {
+) -> Result<(ModelSpec, u8, bool, NativeSearchMode, bool, Option<String>), GatewayFault> {
     let raw_model = match obj.get("model") {
         None => "gemini-neon",
         Some(Value::String(s)) => s.as_str(),
@@ -806,9 +876,14 @@ fn validate_common_settings(
         _ => return Err(GatewayFault::bad_request("INVALID_STREAM")),
     };
     let native_search = match obj.get("native_search") {
-        None => false,
-        Some(Value::Bool(b)) => *b,
-        _ => return Err(GatewayFault::bad_request("INVALID_NATIVE_SEARCH")),
+        None | Some(Value::Bool(false)) => NativeSearchMode::Off,
+        Some(Value::Bool(true)) => NativeSearchMode::Required,
+        Some(Value::String(s)) if s == "auto" => NativeSearchMode::Auto,
+        _ => {
+            return Err(
+                GatewayFault::bad_request("INVALID_NATIVE_SEARCH").with_param("native_search")
+            );
+        }
     };
     let native_youtube = match obj.get("native_youtube") {
         None => false,
@@ -825,41 +900,10 @@ fn validate_common_settings(
     ))
 }
 
-const SCHEMA_ERR_PREFIXES: &[&str] = &[
-    "Invalid schema",
-    "Unsupported",
-    "External references",
-    "Unknown local reference",
-    "Invalid reference",
-    "Schema must be",
-    "Invalid nullable",
-    "Invalid const",
-    "Invalid enum",
-    "Invalid required",
-    "Invalid properties",
-    "Invalid items",
-    "Invalid additionalProperties",
-    "Invalid patternProperties",
-    "Invalid definitions",
-    "Invalid anyOf",
-    "Invalid oneOf",
-    "Invalid allOf",
-    "Invalid prefixItems",
-    "Invalid uniqueItems",
-    "Invalid multipleOf",
-    "Invalid minLength",
-    "Invalid maxLength",
-    "Invalid minItems",
-    "Invalid maxItems",
-    "Invalid minProperties",
-    "Invalid maxProperties",
-    "Invalid minimum",
-    "Invalid maximum",
-    "Invalid exclusiveMinimum",
-    "Invalid exclusiveMaximum",
-];
-
-fn validate_tools_via_wave0(tools: &Value) -> Result<Vec<Value>, GatewayFault> {
+fn validate_tools_via_wave0(
+    tools: &Value,
+    limits: PromptToolLimits,
+) -> Result<Vec<Value>, GatewayFault> {
     let escaped = escape_wire_markers(tools);
     let stripped = match escaped.as_array() {
         Some(arr) => {
@@ -885,24 +929,15 @@ fn validate_tools_via_wave0(tools: &Value) -> Result<Vec<Value>, GatewayFault> {
         }
         None => escaped,
     };
-    prompt_tool_schema_rs::port::compile_prompt_tools(&stripped)
+    prompt_tool_schema_rs::compile_prompt_tools_with_limits(&stripped, limits)
         .map(|_| match unescape_wire_markers(&stripped) {
             Value::Array(items) => items,
             _ => Vec::new(),
         })
-        .map_err(|msg| {
-            let code = if msg == "TOOL_SIZE_LIMIT" {
-                "TOOL_SIZE_LIMIT"
-            } else if msg == "UNSUPPORTED_TOOL_TYPE" {
-                "UNSUPPORTED_TOOL_TYPE"
-            } else if SCHEMA_ERR_PREFIXES.iter().any(|p| msg.starts_with(p)) {
-                "UNSUPPORTED_TOOL_SCHEMA"
-            } else {
-                "INVALID_TOOL_DECLARATION"
-            };
-            let mut fault = GatewayFault::bad_request(code);
-            if code == "TOOL_SIZE_LIMIT" {
-                fault = fault.with_param("tools");
+        .map_err(|err| {
+            let mut fault = GatewayFault::new(err.code, err.status);
+            if let Some(p) = err.param {
+                fault = fault.with_param(p);
             }
             fault
         })

@@ -81,7 +81,7 @@ fn has_confirmed_subscription(acc: &Value) -> bool {
 
 /// Parses a minimal RFC-3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.sss]Z`) into epoch milliseconds
 /// so Node-written `state.json` `subscription.updatedAt` values enforce staleness cleanly.
-fn parse_iso_timestamp_ms(raw: &str) -> Option<u64> {
+pub(crate) fn parse_iso_timestamp_ms(raw: &str) -> Option<u64> {
     let trimmed = raw.trim().strip_suffix('Z')?;
     let (date_part, time_part) = trimmed.split_once('T')?;
     let mut d_it = date_part.split('-');
@@ -137,6 +137,72 @@ fn parse_iso_timestamp_ms(raw: &str) -> Option<u64> {
 pub fn is_confirmed_free_subscription(acc: &Value) -> bool {
     has_confirmed_subscription(acc)
         && acc.pointer("/subscription/tier").and_then(Value::as_str) == Some("free")
+}
+
+/// Returns whether the account has a confirmed high-res image subscription (`pro`, `ultra`, `ultra_neon`).
+#[must_use]
+pub fn is_confirmed_high_res_image_subscription(acc: &Value) -> bool {
+    has_confirmed_subscription(acc)
+        && matches!(
+            acc.pointer("/subscription/tier").and_then(Value::as_str),
+            Some("pro" | "ultra" | "ultra_neon")
+        )
+}
+
+/// Preferred subscription tier ordering for media/quality routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TierOrder {
+    HighFirst,
+    LowestFirst,
+    StandardFirst,
+}
+
+impl TierOrder {
+    #[must_use]
+    pub fn rank(self, acc: &Value) -> u8 {
+        let tier = acc
+            .pointer("/subscription/tier")
+            .and_then(Value::as_str)
+            .map_or("unknown", str::trim);
+        match self {
+            Self::HighFirst => match tier {
+                "pro" | "ultra" | "ultra_neon" => 0,
+                "free" => 2,
+                "plus" => 3,
+                _ => 1,
+            },
+            Self::LowestFirst | Self::StandardFirst => match tier {
+                "free" => 0,
+                "plus" => 1,
+                "pro" => 3,
+                "ultra" | "ultra_neon" => 4,
+                _ => 2,
+            },
+        }
+    }
+}
+
+/// Optional filtering and ranking parameters for candidate account selection.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CandidateSelectionOpts<'a> {
+    pub exclude_confirmed_free: bool,
+    pub require_confirmed_high_res: bool,
+    pub prefer_tier_order: Option<TierOrder>,
+    pub preferred_account_id: Option<&'a str>,
+    pub avoid_account_id: Option<&'a str>,
+}
+
+impl<'a> CandidateSelectionOpts<'a> {
+    #[must_use]
+    pub fn from_session_hint(
+        hint: Option<&'a crate::gateway::session_affinity::SelectionHint>,
+    ) -> Self {
+        Self {
+            preferred_account_id: hint.and_then(|h| h.preferred_account_id.as_deref()),
+            avoid_account_id: hint.and_then(|h| h.avoid_account_id.as_deref()),
+            ..Default::default()
+        }
+    }
 }
 
 /// Returns models excluded for an account based on verified official Google plan tier
@@ -196,34 +262,65 @@ pub fn account_supports_model(acc: &Value, model_id: &str) -> bool {
     !plan_excluded
 }
 
+/// Maximum simultaneous active upstream turns permitted on a single account.
+pub(crate) const MAX_IN_FLIGHT_PER_ACCOUNT: usize = 2;
+
 /// RAII guard decrementing an account's live in-flight request count on drop.
-#[derive(Debug)]
 pub(crate) struct AccountInFlightGuard {
     in_flight: Arc<Mutex<BTreeMap<String, usize>>>,
+    slot_epoch: Arc<tokio::sync::watch::Sender<u64>>,
+    capacity_cb: Arc<Mutex<Option<crate::gateway::account_stats::CapacityCallback>>>,
     account_id: String,
+}
+
+impl std::fmt::Debug for AccountInFlightGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountInFlightGuard")
+            .field("account_id", &self.account_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for AccountInFlightGuard {
     fn drop(&mut self) {
-        let mut map = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(count) = map.get_mut(&self.account_id) {
-            if *count <= 1 {
-                map.remove(&self.account_id);
-            } else {
-                *count -= 1;
+        {
+            let mut map = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(count) = map.get_mut(&self.account_id) {
+                if *count <= 1 {
+                    map.remove(&self.account_id);
+                } else {
+                    *count -= 1;
+                }
             }
+        }
+        // Wake slot waiters and admission strictly AFTER releasing `in_flight` lock.
+        self.slot_epoch.send_modify(|v| *v = v.wrapping_add(1));
+        let cb = self.capacity_cb.lock().ok().and_then(|g| g.clone());
+        if let Some(f) = cb {
+            f();
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AccountPool {
     pub policy: PoolPolicy,
     in_flight: Arc<Mutex<BTreeMap<String, usize>>>,
+    slot_epoch: Arc<tokio::sync::watch::Sender<u64>>,
+    capacity_cb: Arc<Mutex<Option<crate::gateway::account_stats::CapacityCallback>>>,
     stats: EphemeralAccountStats,
+}
+
+impl std::fmt::Debug for AccountPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountPool")
+            .field("policy", &self.policy)
+            .field("stats", &self.stats)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AccountPool {
@@ -232,7 +329,35 @@ impl AccountPool {
         Self {
             policy,
             in_flight: Arc::new(Mutex::new(BTreeMap::new())),
+            slot_epoch: Arc::new(tokio::sync::watch::channel(0u64).0),
+            capacity_cb: Arc::new(Mutex::new(None)),
             stats: EphemeralAccountStats::new(),
+        }
+    }
+
+    pub(crate) fn set_capacity_callback(
+        &self,
+        cb: crate::gateway::account_stats::CapacityCallback,
+    ) {
+        if let Ok(mut guard) = self.capacity_cb.lock() {
+            *guard = Some(Arc::clone(&cb));
+        }
+        self.stats.set_capacity_callback(cb);
+    }
+
+    pub(crate) fn forget_account(&self, account_id: &str) {
+        {
+            let mut map = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(account_id);
+        }
+        self.stats.forget_account(account_id);
+        self.slot_epoch.send_modify(|v| *v = v.wrapping_add(1));
+        let cb = self.capacity_cb.lock().ok().and_then(|g| g.clone());
+        if let Some(f) = cb {
+            f();
         }
     }
 
@@ -259,6 +384,8 @@ impl AccountPool {
                 ..self.policy.clone()
             },
             in_flight: Arc::clone(&self.in_flight),
+            slot_epoch: Arc::clone(&self.slot_epoch),
+            capacity_cb: Arc::clone(&self.capacity_cb),
             stats: self.stats.clone(),
         }
     }
@@ -273,16 +400,94 @@ impl AccountPool {
     }
 
     #[must_use]
-    pub(crate) fn acquire_account_slot(&self, account_id: &str) -> AccountInFlightGuard {
+    pub(crate) fn subscribe_slot_release(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.slot_epoch.subscribe()
+    }
+
+    #[must_use]
+    pub(crate) fn has_free_candidate(
+        &self,
+        candidates: &[crate::gateway::provider::CandidateAccount],
+    ) -> bool {
+        let map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        candidates
+            .iter()
+            .any(|c| map.get(&c.id).copied().unwrap_or(0) < MAX_IN_FLIGHT_PER_ACCOUNT)
+    }
+
+    #[must_use]
+    pub(crate) fn acquire_account_slot(&self, account_id: &str) -> Option<AccountInFlightGuard> {
         let mut map = self
             .in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *map.entry(account_id.to_string()).or_insert(0) += 1;
-        AccountInFlightGuard {
-            in_flight: Arc::clone(&self.in_flight),
-            account_id: account_id.to_string(),
+        let entry = map.entry(account_id.to_string()).or_insert(0);
+        if *entry >= MAX_IN_FLIGHT_PER_ACCOUNT {
+            return None;
         }
+        *entry += 1;
+        Some(AccountInFlightGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            slot_epoch: Arc::clone(&self.slot_epoch),
+            capacity_cb: Arc::clone(&self.capacity_cb),
+            account_id: account_id.to_string(),
+        })
+    }
+
+    /// Returns `true` if either no eligible account exists for `target` (so the caller immediately
+    /// gets `503 NO_AVAILABLE_ACCOUNTS`) or at least one eligible account in the request's routing
+    /// scope has free in-flight capacity (`in_flight < MAX_IN_FLIGHT_PER_ACCOUNT`) and is not paced.
+    #[must_use]
+    pub(crate) fn has_dispatchable_account_for(
+        &self,
+        store: &StateStore,
+        target: &crate::gateway::admission::DispatchTarget,
+    ) -> bool {
+        let model_id = target.model.as_deref();
+        let mid = model_id.unwrap_or("");
+        let in_flight_map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut any_eligible = false;
+        for acc in &store.data.accounts {
+            let Some(id) = acc.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(forced) = target.forced_account.as_deref() {
+                if id != forced {
+                    continue;
+                }
+                if !self.is_account_routable(acc, true) {
+                    continue;
+                }
+            } else {
+                if !self.is_account_routable(acc, false) {
+                    continue;
+                }
+                if let Some(bound) = target.bound_accounts.as_ref()
+                    && !bound.contains(id)
+                {
+                    continue;
+                }
+            }
+            if let Some(m) = model_id
+                && !account_supports_model(acc, m)
+            {
+                continue;
+            }
+            any_eligible = true;
+            if in_flight_map.get(id).copied().unwrap_or(0) >= MAX_IN_FLIGHT_PER_ACCOUNT {
+                continue;
+            }
+            if target.forced_account.is_some() || mid.is_empty() || !self.stats.is_paced(id, mid) {
+                return true;
+            }
+        }
+        !any_eligible
     }
 
     /// Single source of truth for account routing eligibility across `/ready`,
@@ -406,8 +611,11 @@ impl AccountPool {
                     .as_ref()
                     .is_none_or(|set| set.contains(id.as_str()));
                 let in_flight = self.in_flight_count(&id);
-                let routing_eligible =
-                    routing_allowed && enabled && status == "ready" && has_refresh;
+                let routing_eligible = routing_allowed
+                    && enabled
+                    && status == "ready"
+                    && has_refresh
+                    && in_flight < MAX_IN_FLIGHT_PER_ACCOUNT;
                 let routing_exclusion_reason = if !enabled {
                     Some("disabled")
                 } else if !has_refresh {
@@ -416,6 +624,8 @@ impl AccountPool {
                     Some(status.as_str())
                 } else if !routing_allowed {
                     Some("routing_policy")
+                } else if in_flight >= MAX_IN_FLIGHT_PER_ACCOUNT {
+                    Some("account_busy")
                 } else {
                     None
                 };
@@ -423,7 +633,7 @@ impl AccountPool {
                 for model_id in [
                     "gemini-neon",
                     "gemini-carbon",
-                    "gemini-hydrogen",
+                    "gemini-helium",
                     "gemini-flash-lite",
                 ] {
                     by_model.insert(
@@ -507,7 +717,11 @@ mod tests {
         assert_eq!(disjoint.policy.routing_account_ids, Some(BTreeSet::new()));
         assert!(!disjoint.is_account_routable(&account("a"), false));
 
-        let _slot = narrowed.acquire_account_slot("a");
+        let slot1 = narrowed.acquire_account_slot("a").unwrap();
         assert_eq!(global.in_flight_count("a"), 1);
+        let _slot2 = narrowed.acquire_account_slot("a").unwrap();
+        assert!(narrowed.acquire_account_slot("a").is_none());
+        drop(slot1);
+        assert!(narrowed.acquire_account_slot("a").is_some());
     }
 }

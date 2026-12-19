@@ -334,10 +334,21 @@ pub fn extract_nonce_tool_calls(
         }
     }
 
-    // Suppress hallucinated `[Caller tool result]` tail after real tool calls.
-    if calls.is_empty() {
-        visible.push_str(rest);
-    } else if let Some((before_marker, _)) = rest.split_once(CALLER_RESULT_MARKER) {
+    // Suppress hallucinated `[Caller tool result]` tail (both after tool calls and in zero-call
+    // turns). A zero-call turn whose leading content is a hallucinated caller result is a protocol
+    // violation rather than valid assistant prose.
+    if let Some(match_offset) = crate::openai::caller_result::find_caller_result_match_offset(rest)
+    {
+        if let Some(before) = rest.get(..match_offset) {
+            visible.push_str(before);
+        }
+        if calls.is_empty() && visible.trim().is_empty() {
+            return Err(GatewayFault::new("MALFORMED_TOOL_CALL", 502)
+                .with_tool_protocol_reason("hallucinated_caller_result"));
+        }
+    } else if !calls.is_empty()
+        && let Some((before_marker, _)) = rest.split_once(CALLER_RESULT_MARKER)
+    {
         visible.push_str(before_marker);
     } else {
         visible.push_str(rest);
@@ -356,6 +367,42 @@ pub fn extract_nonce_tool_calls(
         visible_text: visible.trim().to_string(),
         tool_calls: calls,
     })
+}
+
+/// Returns `true` when `raw_text` contains at least one closed valid nonce tool call AND a
+/// hallucinated `[Caller tool result]` marker appears strictly after an accepted closed tool call.
+#[must_use]
+pub fn has_caller_result_after_closed_tool_calls(
+    raw_text: &str,
+    nonce: &str,
+    declared_schemas: &BTreeMap<String, Value>,
+    parallel_tool_calls: bool,
+) -> bool {
+    if declared_schemas.is_empty()
+        || crate::openai::tool_repair::has_unclosed_tool_envelope(raw_text, Some(nonce))
+    {
+        return false;
+    }
+    if !extract_nonce_tool_calls(
+        raw_text,
+        nonce,
+        declared_schemas,
+        &ToolChoice::Auto,
+        parallel_tool_calls,
+    )
+    .is_ok_and(|o| !o.tool_calls.is_empty())
+    {
+        return false;
+    }
+    let (cleaned_raw, _) = strip_builtin_code_exec_tail(raw_text);
+    let (_, close_tag) = tool_nonce_tags(nonce);
+    let Some(first_close) = cleaned_raw.find(close_tag.as_str()) else {
+        return false;
+    };
+    let Some(after_close) = cleaned_raw.get(first_close.saturating_add(close_tag.len())..) else {
+        return false;
+    };
+    crate::openai::caller_result::find_caller_result_match_offset(after_close).is_some()
 }
 
 /// Returns the raw byte offset (`>= already_emitted`) safe to feed into
@@ -416,7 +463,9 @@ pub fn safe_tool_raw_prefix_end_with_open_tag(
         strip_trailing_open_fence(head).0.len()
     };
 
-    let end = already_emitted + hold_from;
+    let cr_cut =
+        crate::openai::caller_result::caller_result_preview_cut_from(text, already_emitted);
+    let end = (already_emitted + hold_from).min(cr_cut);
     if text.is_char_boundary(end) {
         end
     } else {

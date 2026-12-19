@@ -4,13 +4,12 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
-use crate::gateway::admission::{AdmissionQueue, OwnedActiveGuard};
-use crate::gateway::error::GatewayFault;
+use crate::gateway::admission::AdmissionQueue;
 
 /// Process-wide concurrency admission counters backed by a fair per-owner round-robin
 /// [`AdmissionQueue`] (`A-007`, `A-013`, `Wave 2`).
@@ -38,23 +37,6 @@ impl GatewayMetrics {
     /// Signals graceful shutdown and wakes all queued waiters immediately.
     pub(crate) fn mark_shutting_down(&self) {
         self.admission.mark_shutting_down();
-    }
-
-    /// Acquires one execution slot immediately or waits fairly up to `queue_wait_ms` inside a
-    /// bounded `queue_max_pending` round-robin queue (`A-013`, `Wave 2`).
-    pub(crate) async fn acquire_slot(
-        &self,
-        owner: &str,
-        max_concurrent: u64,
-        queue_wait_ms: u64,
-        queue_max_pending: u64,
-    ) -> Result<OwnedActiveGuard, GatewayFault> {
-        let guard = self
-            .admission
-            .acquire(owner, max_concurrent, queue_wait_ms, queue_max_pending)
-            .await?;
-        self.total_requests.fetch_add(1, Ordering::Relaxed);
-        Ok(guard)
     }
 
     /// Waits until all active slots have been released.
@@ -117,6 +99,8 @@ pub struct RequestSample {
     pub output_tokens: Option<u64>,
     pub estimated_cost_usd: Option<f64>,
     pub key_id: Option<Box<str>>,
+    pub native_response_revisions: Option<u32>,
+    pub timings: Option<crate::gateway::request_timings::RequestTimingsSnapshot>,
 }
 
 impl RequestSample {
@@ -159,6 +143,14 @@ impl RequestSample {
         }
         if let Some(ref kid) = self.key_id {
             obj.insert("keyId".into(), Value::String(kid.to_string()));
+        }
+        if let Some(revs) = self.native_response_revisions {
+            obj.insert("nativeResponseRevisions".into(), Value::from(revs));
+        }
+        if let Some(ref t) = self.timings
+            && let Ok(val) = serde_json::to_value(t)
+        {
+            obj.insert("timings".into(), val);
         }
         if let Some(diag) = media_diagnostics {
             obj.insert("mediaDiagnostics".into(), diag.clone());
@@ -340,6 +332,8 @@ struct StoredRequestSample {
     media_diagnostics: Option<Value>,
 }
 
+const MAX_TELEMETRY_ACCOUNTS: usize = 1_024;
+
 #[derive(Debug)]
 pub struct TelemetryStore {
     requests: VecDeque<StoredRequestSample>,
@@ -348,6 +342,9 @@ pub struct TelemetryStore {
     audit: VecDeque<AuditSample>,
     by_model: BTreeMap<String, ModelCounter>,
     by_account: BTreeMap<String, AccountStats>,
+    account_lru: VecDeque<String>,
+    forgotten_accounts: std::collections::HashSet<String>,
+    forgotten_order: VecDeque<String>,
     audit_seq: u64,
     /// Canned upstream replies treated as failures, by class. Counters, not samples, so an
     /// outage cannot evict other telemetry.
@@ -371,8 +368,91 @@ impl TelemetryStore {
             audit: VecDeque::new(),
             by_model: BTreeMap::new(),
             by_account: BTreeMap::new(),
+            account_lru: VecDeque::new(),
+            forgotten_accounts: std::collections::HashSet::new(),
+            forgotten_order: VecDeque::new(),
             audit_seq: 0,
             generic_replies: BTreeMap::new(),
+        }
+    }
+
+    fn account_total_in_flight(stats: &AccountStats) -> u64 {
+        stats
+            .by_model
+            .values()
+            .fold(0u64, |acc, c| acc.saturating_add(c.in_flight))
+    }
+
+    fn touch_account_lru(&mut self, account_id: &str) {
+        if let Some(pos) = self.account_lru.iter().position(|id| id == account_id) {
+            self.account_lru.remove(pos);
+        }
+        self.account_lru.push_back(account_id.to_string());
+    }
+
+    fn evict_idle_account_if_full(&mut self) {
+        while self.by_account.len() >= MAX_TELEMETRY_ACCOUNTS {
+            let pos = self.account_lru.iter().position(|id| {
+                self.by_account
+                    .get(id)
+                    .is_none_or(|s| Self::account_total_in_flight(s) == 0)
+            });
+            let Some(idx) = pos else {
+                break;
+            };
+            if let Some(old_id) = self.account_lru.remove(idx) {
+                self.by_account.remove(&old_id);
+                self.forgotten_accounts.remove(&old_id);
+            }
+        }
+    }
+
+    fn account_entry_mut(&mut self, account_id: &str) -> &mut AccountStats {
+        if !self.by_account.contains_key(account_id) {
+            self.evict_idle_account_if_full();
+        }
+        self.touch_account_lru(account_id);
+        self.by_account.entry(account_id.to_string()).or_default()
+    }
+
+    fn maybe_cleanup_forgotten(&mut self, account_id: &str) {
+        if self.forgotten_accounts.contains(account_id)
+            && self
+                .by_account
+                .get(account_id)
+                .is_none_or(|s| Self::account_total_in_flight(s) == 0)
+        {
+            self.by_account.remove(account_id);
+            if let Some(pos) = self.account_lru.iter().position(|id| id == account_id) {
+                self.account_lru.remove(pos);
+            }
+        }
+    }
+
+    /// Removes per-account telemetry immediately if idle, or defers deletion until all in-flight
+    /// requests on `account_id` finish (preserving gateway-wide `by_model` totals). Keeps a
+    /// bounded tombstone so late unary completions never recreate deleted account stats.
+    pub fn forget_account(&mut self, account_id: &str) {
+        if account_id.is_empty() {
+            return;
+        }
+        if self.forgotten_accounts.insert(account_id.to_string()) {
+            self.forgotten_order.push_back(account_id.to_string());
+            while self.forgotten_order.len() > MAX_TELEMETRY_ACCOUNTS {
+                if let Some(oldest) = self.forgotten_order.pop_front() {
+                    self.forgotten_accounts.remove(&oldest);
+                }
+            }
+        }
+        if self
+            .by_account
+            .get(account_id)
+            .is_none_or(|s| Self::account_total_in_flight(s) == 0)
+        {
+            self.by_account.remove(account_id);
+            if let Some(pos) = self.account_lru.iter().position(|id| id == account_id) {
+                self.account_lru.remove(pos);
+            }
         }
     }
 
@@ -418,12 +498,20 @@ impl TelemetryStore {
         if account_id.is_empty() {
             return;
         }
-        let acct = self.by_account.entry(account_id.to_string()).or_default();
-        let entry = acct.by_model.entry(model.to_string()).or_default();
         if delta > 0 {
+            if self.forgotten_accounts.contains(account_id) {
+                return;
+            }
+            let acct = self.account_entry_mut(account_id);
+            let entry = acct.by_model.entry(model.to_string()).or_default();
             entry.in_flight = entry.in_flight.saturating_add(1);
         } else {
-            entry.in_flight = entry.in_flight.saturating_sub(1);
+            if let Some(acct) = self.by_account.get_mut(account_id)
+                && let Some(entry) = acct.by_model.get_mut(model)
+            {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
+            }
+            self.maybe_cleanup_forgotten(account_id);
         }
     }
 
@@ -471,8 +559,9 @@ impl TelemetryStore {
         }
         if let Some(ref acct_id) = sample.account_id
             && !acct_id.is_empty()
+            && !self.forgotten_accounts.contains(acct_id)
         {
-            let entry = self.by_account.entry(acct_id.clone()).or_default();
+            let entry = self.account_entry_mut(acct_id);
             entry.requests = entry.requests.saturating_add(1);
             entry.last_used_at = Some(sample.at.clone());
             if !ok {
@@ -492,6 +581,7 @@ impl TelemetryStore {
                         retries,
                     );
             }
+            self.maybe_cleanup_forgotten(acct_id);
         }
         self.requests.push_front(StoredRequestSample {
             sample,
@@ -617,7 +707,7 @@ impl TelemetryStore {
         for (model, counter) in &self.by_model {
             by_model.insert(model.clone(), counter.to_json());
         }
-        json!({ "byModel": by_model })
+        json!({ "zeroPromptLogging": true, "byModel": by_model })
     }
 
     pub fn enrich_account_snapshot(&self, account: &mut Value) {
