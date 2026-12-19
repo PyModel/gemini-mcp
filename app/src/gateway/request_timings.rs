@@ -196,13 +196,13 @@ impl RequestTimings {
         self.partial_text_source_ms = source_ms;
     }
 
-    /// Finishes an attempt that published text and is reopening a continuation, preserving the
-    /// first continuation source's request-relative text timing if continuation later falls back.
-    pub(crate) fn finish_continuation_attempt(&mut self) {
+    /// Finishes an attempt that already published text (such as a continuation or tool-splice
+    /// retry), preserving the first published-text attempt's timing if a later attempt falls back.
+    pub(crate) fn finish_attempt_preserving_source(&mut self, outcome: &'static str) {
         if self.partial_text_source_ms.is_none() {
             self.partial_text_source_ms = self.current_first_verified_text_request_ms();
         }
-        self.finish_attempt(Some("continuation"));
+        self.finish_attempt(Some(outcome));
     }
 
     pub fn record_first_published_text(&mut self) {
@@ -314,12 +314,23 @@ mod tests {
         let mut timings = RequestTimings::start(start);
         timings.begin_attempt_at(start + Duration::from_millis(20));
         timings.record_first_verified_text_at(start + Duration::from_millis(70));
-        timings.finish_continuation_attempt();
+        timings.finish_attempt_preserving_source("continuation");
         timings.begin_attempt_at(start + Duration::from_millis(200));
         timings.record_first_verified_text_at(start + Duration::from_millis(240));
         timings.finish_attempt_result(true, true);
         let snap = timings.snapshot();
         assert_eq!(snap.first_verified_text_ms, Some(70));
+        assert_eq!(snap.attempts[1].outcome, Some("partial"));
+
+        // A tool-splice partial fallback also retains the published-prose attempt's timing.
+        let mut timings = RequestTimings::start(start);
+        timings.begin_attempt_at(start + Duration::from_millis(15));
+        timings.record_first_verified_text_at(start + Duration::from_millis(55));
+        timings.finish_attempt_preserving_source("retry_tool");
+        timings.begin_attempt_at(start + Duration::from_millis(180));
+        timings.finish_attempt_result(true, true);
+        let snap = timings.snapshot();
+        assert_eq!(snap.first_verified_text_ms, Some(55));
         assert_eq!(snap.attempts[1].outcome, Some("partial"));
 
         // Direct partial fallback after a failed attempt must not inherit the failed attempt's text.

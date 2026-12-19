@@ -902,6 +902,36 @@ mod tests {
             Some(1),
             "same-mode incoming refill must replace instead of duplicating: {merged_same}"
         );
+        // Newer zero budget + expired prior refill cap: preserve retirement evidence without
+        // renewing the expired 24h refill routing deadline.
+        let prior_newer_budget = serde_json::json!({
+            "source": "official", "status": "ok",
+            "updatedAt": iso(-3_600), "budgetsUpdatedAt": iso(-3_600),
+            "budgets": [{"available": 0.0, "max": 100.0, "remainingPercent": 0.0}],
+            "refillsUpdatedAt": iso(-90_000),
+            "refills": [{"featureMode": 3, "refillAt": iso(3_600)}]
+        });
+        assert_eq!(
+            crate::gateway::pool::quota_refills_future_ms(Some(&prior_newer_budget), Some(3), now),
+            None
+        );
+        let merged_split = crate::wire::passive_quota::merge_quota_observation(
+            Some(&prior_newer_budget),
+            &incoming,
+        );
+        assert_eq!(
+            crate::gateway::pool::quota_refills_future_ms(Some(&merged_split), Some(3), now),
+            None,
+            "expired refill cap must stay expired after merge: {merged_split}"
+        );
+        assert!(
+            !crate::gateway::pool::quota_primary_budget_exhausted(
+                Some(&merged_split),
+                Some(3),
+                now + 7_200 * 1_000,
+            ),
+            "preserved refill must still retire zero budget once due: {merged_split}"
+        );
     }
 
     #[test]

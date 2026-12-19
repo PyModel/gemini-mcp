@@ -401,18 +401,18 @@ impl WaiterCleanup<'_> {
     }
 
     /// Removes the timed-out waiter and reports whether its session group is still at cap under
-    /// the live admission policy.
+    /// the live admission policy. Leaves `Drop` armed if locking fails so the waiter is reclaimed.
     fn finish_timeout(
         &mut self,
         group: Option<&str>,
         group_cap: u64,
     ) -> Result<bool, GatewayFault> {
-        self.armed = false;
         let mut state = self
             .inner
             .state
             .lock()
             .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
+        self.armed = false;
         if self.remove_waiter_locked(&mut state) {
             self.inner.total_timed_out.fetch_add(1, Ordering::Relaxed);
         }

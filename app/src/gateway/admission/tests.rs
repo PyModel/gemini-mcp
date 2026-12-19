@@ -278,3 +278,29 @@ async fn queued_timeout_uses_live_session_cap_policy() {
     drop(a1);
     q.wait_idle().await;
 }
+
+#[tokio::test]
+async fn poisoned_timeout_returns_internal_error_and_reclaims_waiter() {
+    let q = AdmissionQueue::new();
+    let held = q.acquire("k0", 1, 0, 8).await.unwrap();
+    let q2 = q.clone();
+    let waiter = tokio::spawn(async move { q2.acquire_with("k1", 512, None, 1, 80, 8).await });
+    wait_queued(&q, 1).await;
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = q.inner.state.lock().unwrap();
+        panic!("poison while waiter queued");
+    }));
+    assert!(poisoned.is_err());
+    let err = waiter.await.unwrap().unwrap_err();
+    assert_eq!(err.code, "INTERNAL_ERROR");
+    let snap = q.snapshot(8, 80);
+    assert_eq!(
+        snap["queued"], 0,
+        "poisoned timeout must reclaim waiter: {snap}"
+    );
+    assert_eq!(
+        snap["queuedBytes"], 0,
+        "poisoned timeout must reclaim queued bytes: {snap}"
+    );
+    drop(held);
+}
