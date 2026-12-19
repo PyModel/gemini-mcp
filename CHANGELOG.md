@@ -5,6 +5,23 @@ Releases follow Semantic Versioning (`0.Y.Z` pre-1.0) automated via Release Plea
 
 > **Disclaimer:** Independent open-source software provided "AS IS" without warranty. Use at your own risk.
 
+## [0.9.0](https://github.com/PyModel/gemini-mcp/compare/v0.8.0...v0.9.0) (2026-12-19)
+
+
+### Features
+
+* **admission:** cap concurrent requests per client session ([c9b748c](https://github.com/PyModel/gemini-mcp/commit/c9b748c7daca089fc0a2d70ec0ba26b6b30cd1ef))
+
+
+### Bug Fixes
+
+* **gateway:** address CodeRabbit review findings ([9452c1e](https://github.com/PyModel/gemini-mcp/commit/9452c1e63ab0a7b0eb501ea19cb5f8b9cb5cb9ce))
+* **gateway:** address second CodeRabbit review round ([bb517ec](https://github.com/PyModel/gemini-mcp/commit/bb517eccf28aed2eb0f91311bca33623adb1c377))
+* **gateway:** bound quota observations and partial TTFT source ([e80870a](https://github.com/PyModel/gemini-mcp/commit/e80870a6b53ffc618ff952e16821583796a16d91))
+* **gateway:** harden runtime telemetry, shutdown coverage, and log context ([e965e32](https://github.com/PyModel/gemini-mcp/commit/e965e32dde6e9f4a05517e3da08404204b9d3be0))
+* **gateway:** harden runtime telemetry, shutdown coverage, and log context ([cc6a027](https://github.com/PyModel/gemini-mcp/commit/cc6a027a2d2a4aa7a87f178c2c1d15fb77975514))
+* **tools:** repair invalid tool-call JSON and name unrepairable faults ([0f8512c](https://github.com/PyModel/gemini-mcp/commit/0f8512c064fcf40b3a51eede27799e3f701756e9))
+
 ## [0.8.0](https://github.com/PyModel/gemini-mcp/compare/v0.7.0...v0.8.0) (2026-12-19)
 
 
