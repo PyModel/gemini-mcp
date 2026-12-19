@@ -1,6 +1,6 @@
 //! Admin API routes (`/admin/api/{login,session,logout,overview,accounts/*,keys/*,settings,diagnostics,playground}`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -30,14 +30,20 @@ const KEY_POLICY_BODY_LIMIT: usize = 65_536;
 
 impl GatewayApp {
     pub(super) fn overview_json(&self) -> Result<Value, GatewayFault> {
-        let (ready, avail, settings, mut accounts, key_count) = {
+        let (ready, avail, settings, mut accounts, key_count, key_labels) = {
             let store = self.store.lock()?;
             let ready = self.pool.ready(&store, self.shutdown_phase());
             let avail = self.pool.availability(&store);
             let settings = store.settings();
             let accounts = self.pool.snapshot_accounts(&store);
             let key_count = store.list_keys().len();
-            (ready, avail, settings, accounts, key_count)
+            let key_labels: BTreeMap<String, String> = store
+                .data
+                .keys
+                .iter()
+                .map(|k| (k.id.clone(), k.label.clone()))
+                .collect();
+            (ready, avail, settings, accounts, key_count, key_labels)
         };
         let telem = self.telemetry.lock()?;
         for acc in &mut accounts {
@@ -112,6 +118,7 @@ impl GatewayApp {
             "prefixCache": { "enabled": settings.prefix_cache_enabled, "entries": 0 },
             "modelTelemetry": model_telemetry,
             "keyCount": key_count,
+            "keyLabels": key_labels,
             "settings": settings,
         }))
     }

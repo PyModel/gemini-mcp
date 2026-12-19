@@ -97,7 +97,8 @@ function makeDemo() {
       },
     },
   ];
-  const requests = Array.from({ length: 64 }, (_, i) => ({ id: `req_demo_${String(6400 - i).padStart(5, '0')}`, at: ago(i * 22 + 12), path: i % 4 ? '/v1/chat/completions' : '/v1/responses', model: ['gemini-helium', 'gemini-neon', 'gemini-flash-lite'][i % 3], accountId: i % 5 === 0 ? 'acct_reserve' : i % 2 ? 'acct_primary' : 'acct_secondary', status: i % 17 === 5 ? 429 : i % 23 === 12 ? 502 : 200, durationMs: 360 + ((i * 237 + 103) % 1850) + (i % 9 === 0 ? 900 : 0), errorCode: i % 17 === 5 ? 'RATE_LIMITED' : i % 23 === 12 ? 'UPSTREAM_UNAVAILABLE' : null, toolCalls: i % 6 === 0 ? 1 : 0, continued: false }));
+  const demoKeyIds = ['key_demo_client', 'key_demo_client', 'key_demo_automation', 'key_demo_ci'];
+  const requests = Array.from({ length: 64 }, (_, i) => ({ id: `req_demo_${String(6400 - i).padStart(5, '0')}`, at: ago(i * 22 + 12), path: i % 5 === 0 ? '/mcp' : i % 4 ? '/v1/chat/completions' : '/v1/responses', model: ['gemini-helium', 'gemini-neon', 'gemini-flash-lite'][i % 3], accountId: i % 5 === 0 ? 'acct_reserve' : i % 2 ? 'acct_primary' : 'acct_secondary', keyId: demoKeyIds[i % demoKeyIds.length], status: i % 17 === 5 ? 429 : i % 23 === 12 ? 502 : 200, durationMs: 360 + ((i * 237 + 103) % 1850) + (i % 9 === 0 ? 900 : 0), inputTokens: 420 + ((i * 317) % 3600), outputTokens: 140 + ((i * 193) % 1400), stream: i % 2 === 0, errorCode: i % 17 === 5 ? 'NATIVE_QUOTA_EXHAUSTED' : i % 23 === 12 ? 'UPSTREAM_UNAVAILABLE' : null, toolCalls: i % 6 === 0 ? 1 : 0, continued: false }));
   const sessions = Array.from({ length: 8 }, (_, i) => ({ id: `sess_demo_${String(i + 1).padStart(3, '0')}`, accountId: i % 2 ? 'acct_secondary' : 'acct_primary', turns: [12, 6, 3, 8, 2, 17, 4, 1][i], lastUsedAt: ago(i * 58 + 12), inFlight: i < 3 ? 1 : 0 }));
   const settings = { host: '127.0.0.1', port: 47821, timeoutMs: 120000, maxConcurrent: 6, maxRequestImages: 24, queueWaitMs: 0, queueMaxPending: 16, downgradeBackoffRetries: 0, prefixCacheEnabled: false, maxBodyBytes: 4194304, continuation: false, allowRemoteImages: false, mcpEnabled: true, nativeYoutubeEnabled: false, defaultThinkingLevel: 'auto', extendedThinkingEnabled: true, sessionTtlMs: 1800000, maxSessions: 256 };
   return syncDemoState({
@@ -206,7 +207,7 @@ async function demoApi(path, method, data) {
   }
   if (method === 'GET') {
     if (path === '/session') return { authenticated: true, csrf: 'demo-csrf-not-a-real-session' };
-    if (path === '/overview') { syncDemoState(); const { keys, modelMappings, ...overview } = demo; return clone(overview); }
+    if (path === '/overview') { syncDemoState(); const { keys, modelMappings, ...overview } = demo; overview.keyLabels = Object.fromEntries((keys || []).map(k => [k.id, k.label])); return clone(overview); }
     if (path === '/accounts') { syncDemoState(); return { accounts: clone(demo.accounts) }; }
     if (path === '/keys') return { keys: demo.keys.filter(k => !k.revokedAt).map(k => clone(demoKeyEntry(k))) };
     if (path === '/settings') return clone(demo.settings);

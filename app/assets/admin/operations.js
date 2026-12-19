@@ -10,9 +10,12 @@ function sessionResults() {
   return el('div', { class: 'stack' }, panel('Session routing preferences', 'Account preferences and activity, not session admission locks or conversation content.', table(['Session ID', t('account'), 'Turns', 'In flight', 'Last used'], sessions.map(s => [mono(s.id), accountName(s.accountId), mono(num(s.turns)), badge(num(s.inFlightCount ?? Number(s.inFlight)), s.inFlight ? 'violet' : ''), date(s.lastUsedAt)]), t('sessions')), badge(num(sessions.length))),
     panel('Failover history', 'Recorded account changes, not a claim that interrupted output was replayed.', table([t('time'), 'Session', 'From → to', 'Reason'], failovers.map(f => [date(f.at), mono(f.sessionId), el('span', {}, accountName(f.from), el('span', { class: 'muted' }, ' → '), accountName(f.to)), el('div', {}, reasonLabel(f.reason), f.reason && reasonLabel(f.reason) !== f.reason && el('span', { class: 'subline mono' }, f.reason))]), 'Failover history'), badge(num(failovers.length), failovers.length ? 'amber' : '')));
 }
+const QUOTA_ERROR_CODES = new Set(['NATIVE_QUOTA_EXHAUSTED', 'NATIVE_QUOTA_INSUFFICIENT', 'MODEL_DOWNGRADE_REJECTED', 'RATE_LIMITED', 'KEY_REQUEST_LIMIT_REACHED']);
+const isQuotaRequest = r => Number(r?.status) === 429 || QUOTA_ERROR_CODES.has(r?.errorCode);
+const requestTotalTokens = r => (finite(r?.inputTokens) ? r.inputTokens : 0) + (finite(r?.outputTokens) ? r.outputTokens : 0);
 function requestMetadata(r) {
   const result = {}; // Explicit allowlist: never include messages, URLs, payloads or arbitrary error text.
-  for (const key of ['id', 'at', 'path', 'model', 'accountId', 'status', 'durationMs', 'errorCode', 'toolCalls', 'continued']) {
+  for (const key of ['id', 'at', 'path', 'model', 'accountId', 'keyId', 'status', 'durationMs', 'errorCode', 'toolCalls', 'continued', 'inputTokens', 'outputTokens', 'estimatedCostUsd', 'stream', 'ttfbMs']) {
     const value = r[key];
     if (['number', 'boolean'].includes(typeof value) || value === null) result[key] = value;
     else if (typeof value === 'string') {
@@ -24,51 +27,125 @@ function requestMetadata(r) {
         else result[key] = 'Other endpoint';
       }
       else if (key === 'errorCode') result[key] = /^[A-Z0-9_]{1,64}$/.test(value) ? value : '[redacted]';
+      else if (key === 'keyId') result[key] = /^[a-zA-Z0-9_-]{1,64}$/.test(value) ? value : '[redacted]';
       else result[key] = /https?:|@|Bearer\s|sk-|gsk_/i.test(value) ? '[redacted]' : value.slice(0, 160);
     }
   }
   return result;
 }
 function filteredRequests() {
-  const f = S.filters;
-  return (S.overview?.requests || []).map(requestMetadata).filter(r => (!f.query || `${r.id} ${r.path} ${r.model} ${r.accountId} ${r.errorCode || ''}`.toLowerCase().includes(f.query.toLowerCase())) && (!f.status || (f.status === 'errors' ? Number(r.status) >= 400 : Number(r.status) >= 200 && Number(r.status) < 400)) && (!f.model || r.model === f.model) && (!f.account || r.accountId === f.account));
+  const f = S.filters, q = (f.query || '').toLowerCase();
+  const rows = (S.overview?.requests || []).map(requestMetadata).filter(r =>
+    (!q || `${r.id} ${r.path} ${r.model} ${r.accountId} ${accountName(r.accountId)} ${r.keyId || ''} ${keyDisplayName(r.keyId)} ${r.errorCode || ''}`.toLowerCase().includes(q))
+    && (!f.status || (f.status === 'quota' ? isQuotaRequest(r) : f.status === 'errors' ? Number(r.status) >= 400 : Number(r.status) >= 200 && Number(r.status) < 400))
+    && (!f.model || r.model === f.model)
+    && (!f.account || r.accountId === f.account)
+    && (!f.key || (f.key === '__none__' ? !r.keyId : r.keyId === f.key))
+    && (!f.path || r.path === f.path));
+  if (f.sort === 'tokens') rows.sort((a, b) => requestTotalTokens(b) - requestTotalTokens(a) || (Number(b.durationMs) || 0) - (Number(a.durationMs) || 0));
+  else if (f.sort === 'latency') rows.sort((a, b) => (Number(b.durationMs) || 0) - (Number(a.durationMs) || 0));
+  return rows;
 }
 function requestsTable(requests) {
-  return table(['Request / time', t('model'), t('account'), t('status'), t('latency'), 'Details'], requests.map(raw => {
+  return table(['Request / time', t('model'), 'Account / caller', t('status'), 'Latency / tokens', 'Details'], requests.map(raw => {
     const r = requestMetadata(raw);
     const acct = accountName(r.accountId);
+    const totalTok = requestTotalTokens(r);
     return [
       el('div', {}, el('span', { class: 'mono cell-ellipsis', title: r.id || '' }, r.id ?? '—'), el('span', { class: 'subline' }, date(r.at, true))),
       el('div', {}, el('span', { class: 'mono cell-nowrap' }, r.model ?? '—'), el('span', { class: 'subline mono cell-ellipsis', title: r.path || '' }, r.path ?? '—')),
-      el('span', { class: 'cell-ellipsis', title: acct }, acct),
-      el('div', { class: 'status-cell' }, badge(r.status ?? '—', Number(r.status) >= 400 ? 'rose' : Number(r.status) >= 200 && Number(r.status) < 400 ? 'teal' : ''), r.continued === true && el('span', { class: 'subline' }, badge('Prefix hit', 'teal')), r.errorCode && el('span', { class: 'subline mono request-error-code' }, r.errorCode)),
-      el('span', { class: 'mono cell-nowrap' }, duration(r.durationMs)),
+      el('div', {}, el('span', { class: 'cell-ellipsis', title: acct }, acct), el('span', { class: 'subline' }, badge(keyDisplayName(r.keyId), r.keyId ? 'violet' : ''))),
+      el('div', { class: 'status-cell' }, badge(r.status ?? '—', Number(r.status) === 429 ? 'amber' : Number(r.status) >= 400 ? 'rose' : Number(r.status) >= 200 && Number(r.status) < 400 ? 'teal' : ''), r.continued === true && el('span', { class: 'subline' }, badge('Prefix hit', 'teal')), r.errorCode && el('span', { class: 'subline mono request-error-code' }, r.errorCode)),
+      el('div', {}, el('span', { class: 'mono cell-nowrap' }, duration(r.durationMs)), totalTok > 0 && el('span', { class: 'subline mono cell-nowrap', title: 'Gateway estimated input/output tokens' }, `≈ ${num(r.inputTokens || 0)} in · ${num(r.outputTokens || 0)} out`)),
       btn('Inspect', () => inspectRequest(r), { class: 'compact quiet', 'data-request-id': r.id }),
     ];
   }), 'Request metadata', ['', '', '', 'cell-nowrap', 'cell-num', 'cell-action']);
 }
+function applyRequestFilter(key, value) {
+  const ids = { query: 'request-search', status: 'request-status', key: 'request-key', model: 'request-model', account: 'request-account', path: 'request-path', sort: 'request-sort' };
+  const next = S.filters[key] === value && key !== 'sort' ? '' : value;
+  S.filters[key] = next;
+  S.filters.page = 1;
+  if (ids[key] && $(ids[key])) $(ids[key]).value = next;
+  repaintRequests();
+}
+function quotaBreakdownGroup(title, rows, filterKey, keyFn, labelFn) {
+  const map = new Map();
+  for (const r of rows) {
+    const id = keyFn(r);
+    const entry = map.get(id) || { id, label: labelFn(id), count: 0, quota: 0, tokens: 0 };
+    entry.count += 1;
+    if (isQuotaRequest(r)) entry.quota += 1;
+    entry.tokens += requestTotalTokens(r);
+    map.set(id, entry);
+  }
+  const items = [...map.values()].sort((a, b) => b.count - a.count || b.tokens - a.tokens).slice(0, 5);
+  const total = rows.length || 1;
+  return el('div', { class: 'quota-group' },
+    el('h3', {}, title),
+    items.length ? items.map(item => {
+      const share = Math.round((item.count / total) * 100);
+      const active = S.filters[filterKey] === item.id;
+      return btn([
+        el('div', { class: 'quota-bar-meta' },
+          el('span', { class: 'quota-bar-label', title: item.label }, item.label),
+          el('span', { class: 'quota-bar-nums mono' }, `${num(item.count)} (${share}%)${item.tokens > 0 ? ` · ≈${num(item.tokens)} tok` : ''}`, item.quota > 0 && badge(`${num(item.quota)} 429`, 'amber'))),
+        el('div', { class: 'quota-bar-track', 'aria-hidden': true }, el('span', { class: `quota-bar-fill${item.quota > 0 ? ' is-warn' : ''}`, style: `width:${Math.max(4, share)}%` })),
+      ], () => applyRequestFilter(filterKey, item.id), { class: `quota-bar-btn${active ? ' is-active' : ''}`, 'aria-pressed': String(active) });
+    }) : el('p', { class: 'help' }, 'No matching requests.'));
+}
+function quotaConsumptionSummary(rows) {
+  if (!S.overview?.requests?.length) return null;
+  const quotaHits = rows.filter(isQuotaRequest).length;
+  const totalIn = rows.reduce((n, r) => n + (finite(r.inputTokens) ? r.inputTokens : 0), 0);
+  const totalOut = rows.reduce((n, r) => n + (finite(r.outputTokens) ? r.outputTokens : 0), 0);
+  const quotaOnly = S.filters.status === 'quota';
+  return el('section', { class: 'quota-summary', 'aria-label': 'Quota consumption breakdown' },
+    el('div', { class: 'quota-summary-head' },
+      el('div', { class: 'quota-summary-stats' },
+        el('strong', {}, 'Quota consumption breakdown'),
+        badge(`${num(rows.length)} reqs`),
+        quotaHits > 0 && badge(`${num(quotaHits)} quota / 429`, 'amber'),
+        (totalIn + totalOut) > 0 && badge(`≈ ${num(totalIn)} in · ${num(totalOut)} out tokens`, 'violet')),
+      btn(quotaOnly ? 'Show all outcomes' : 'Quota / 429 only', () => applyRequestFilter('status', quotaOnly ? '' : 'quota'), { id: 'toggle-quota-only', class: `compact${quotaOnly ? ' primary' : ''}`, 'aria-pressed': String(quotaOnly) })),
+    rows.length > 0 && el('div', { class: 'quota-breakdown-grid' },
+      quotaBreakdownGroup('By API key / caller', rows, 'key', r => r.keyId || '__none__', id => id === '__none__' ? 'Admin / unkeyed' : keyDisplayName(id)),
+      quotaBreakdownGroup('By model', rows, 'model', r => r.model || '—', id => id),
+      quotaBreakdownGroup('By endpoint', rows, 'path', r => r.path || '—', id => id)));
+}
 function requestsPage() {
   const f = S.filters, o = S.overview;
   const changed = (key, value) => { f[key] = value; f.page = 1; $('request-results').replaceChildren(requestResults()); };
-  return [panel('Request explorer', 'Latest returned sample only. Export includes all matching rows, not just this page.', [el('div', { class: 'filterbar' },
-    el('label', { class: 'search' }, 'Search metadata', el('input', { type: 'search', id: 'request-search', value: f.query, placeholder: 'Request ID, path, error…', onInput: e => changed('query', e.target.value) })),
-    el('label', {}, t('status'), select('request-status', [['', 'All outcomes'], ['errors', 'Errors (4xx / 5xx)'], ['success', 'Success (2xx / 3xx)']], f.status, value => changed('status', value))),
+  const keyIds = [...new Set([...Object.keys(o.keyLabels || {}), ...(o.requests || []).map(r => r.keyId).filter(Boolean)])];
+  keyIds.sort((a, b) => keyDisplayName(a).localeCompare(keyDisplayName(b)));
+  const paths = [...new Set((o.requests || []).map(r => requestMetadata(r).path).filter(Boolean))].sort();
+  return [panel('Request explorer', 'Filter by caller key, model, account, endpoint, or quota errors to see what is consuming quota. Export includes all matching rows.', [el('div', { class: 'filterbar' },
+    el('label', { class: 'search' }, 'Search metadata', el('input', { type: 'search', id: 'request-search', value: f.query, placeholder: 'ID, key, model, path, error…', onInput: e => changed('query', e.target.value) })),
+    el('label', {}, t('status'), select('request-status', [['', 'All outcomes'], ['quota', 'Quota / rate limit (429)'], ['errors', 'Errors (4xx / 5xx)'], ['success', 'Success (2xx / 3xx)']], f.status, value => changed('status', value))),
+    el('label', {}, 'API key', select('request-key', [['', 'All callers'], ['__none__', 'Admin / unkeyed'], ...keyIds.map(id => [id, keyDisplayName(id)])], f.key, value => changed('key', value))),
     el('label', {}, t('model'), select('request-model', [['', 'All models'], ...[...new Set([...(o.models || []), ...o.requests.map(r => r.model).filter(Boolean)])].map(m => [m, m])], f.model, value => changed('model', value))),
-    el('label', {}, t('account'), select('request-account', [['', 'All accounts'], ...(S.accounts || []).map(a => [a.id, a.label || a.id])], f.account, value => changed('account', value)))),
+    el('label', {}, t('account'), select('request-account', [['', 'All accounts'], ...(S.accounts || []).map(a => [a.id, accountDisplayName(a)])], f.account, value => changed('account', value))),
+    el('label', {}, 'Endpoint', select('request-path', [['', 'All endpoints'], ...paths.map(p => [p, p])], f.path, value => changed('path', value))),
+    el('label', {}, 'Sort', select('request-sort', [['recent', 'Newest first'], ['tokens', 'Most tokens'], ['latency', 'Slowest first']], f.sort || 'recent', value => changed('sort', value)))),
     el('div', { id: 'request-results', tabindex: '-1' }, requestResults())]), notice('Privacy by design: no prompts, replies, tool arguments, tokens or OAuth links are included in this view or its export.')];
 }
 function repaintRequests(focusId) { const saved = captureFocus(); $('request-results')?.replaceChildren(requestResults()); if (focusId) $(focusId)?.focus({ preventScroll: true }); else restoreFocus(saved); }
 function clearRequestFilter(key) {
-  const ids = { query: 'request-search', status: 'request-status', model: 'request-model', account: 'request-account' };
-  for (const name of Object.keys(ids)) if (!key || key === name) { S.filters[name] = ''; if ($(ids[name])) $(ids[name]).value = ''; }
+  const ids = { query: 'request-search', status: 'request-status', key: 'request-key', model: 'request-model', account: 'request-account', path: 'request-path', sort: 'request-sort' };
+  for (const name of Object.keys(ids)) if (!key || key === name) {
+    const def = name === 'sort' ? 'recent' : '';
+    S.filters[name] = def;
+    if ($(ids[name])) $(ids[name]).value = def;
+  }
   S.filters.page = 1; repaintRequests(key ? ids[key] : 'request-search');
 }
 function requestResults() {
   const rows = filteredRequests(), f = S.filters, pages = Math.max(1, Math.ceil(rows.length / f.size)); f.page = Math.min(f.page, pages);
-  const active = ['query', 'status', 'model', 'account'].filter(key => Boolean(f[key]));
-  const labels = { query: 'Search', status: t('status'), model: t('model'), account: t('account') };
-  const chips = active.length > 0 && el('div', { class: 'filter-chips', 'aria-label': 'Active filters' }, active.map(key => btn(`${labels[key]}: ${f[key]} ×`, () => clearRequestFilter(key), { id: `clear-request-${key}`, 'aria-label': 'Clear ' + labels[key] })), btn('Clear all filters', () => clearRequestFilter(), { id: 'clear-request-filters' }));
-  return el('div', {}, chips, rows.length ? requestsTable(rows.slice((f.page - 1) * f.size, f.page * f.size)) : el('div', {}, empty(S.overview.requests.length ? t('noMatch') : 'No requests observed yet', S.overview.requests.length ? 'Clear a filter to see the returned sample.' : 'Run a normal request from your configured client, then refresh. This page does not generate requests.'), active.length > 0 && btn('Clear filters', () => clearRequestFilter(), { class: 'empty-clear' })),
+  const active = ['query', 'status', 'key', 'model', 'account', 'path', 'sort'].filter(key => key === 'sort' ? Boolean(f.sort && f.sort !== 'recent') : Boolean(f[key]));
+  const labels = { query: 'Search', status: t('status'), key: 'API key', model: t('model'), account: t('account'), path: 'Endpoint', sort: 'Sort' };
+  const displayVal = key => key === 'key' ? (f.key === '__none__' ? 'Admin / unkeyed' : keyDisplayName(f.key)) : key === 'account' ? accountName(f.account) : key === 'status' && f.status === 'quota' ? 'Quota / 429' : f[key];
+  const chips = active.length > 0 && el('div', { class: 'filter-chips', 'aria-label': 'Active filters' }, active.map(key => btn(`${labels[key]}: ${displayVal(key)} ×`, () => clearRequestFilter(key), { id: `clear-request-${key}`, 'aria-label': 'Clear ' + labels[key] })), btn('Clear all filters', () => clearRequestFilter(), { id: 'clear-request-filters' }));
+  return el('div', {}, chips, quotaConsumptionSummary(rows), rows.length ? requestsTable(rows.slice((f.page - 1) * f.size, f.page * f.size)) : el('div', {}, empty(S.overview.requests.length ? t('noMatch') : 'No requests observed yet', S.overview.requests.length ? 'Clear a filter to see the returned sample.' : 'Run a normal request from your configured client, then refresh. This page does not generate requests.'), active.length > 0 && btn('Clear filters', () => clearRequestFilter(), { class: 'empty-clear' })),
     el('div', { class: 'table-foot' }, el('span', { id: 'request-count', role: 'status' }, `${rows.length} matching / ${S.overview.requests.length} returned · page ${f.page} of ${pages}`), el('div', { class: 'actions' }, el('label', { class: 'row' }, 'Rows', select('request-page-size', [10, 25, 50].map(n => [n, n]), f.size, value => { f.size = Number(value); f.page = 1; repaintRequests('request-page-size'); })), btn(t('previous'), () => { f.page--; repaintRequests('request-prev'); }, { id: 'request-prev', disabled: f.page <= 1 }), btn(t('next'), () => { f.page++; repaintRequests('request-next'); }, { id: 'request-next', disabled: f.page >= pages }))));
 }
 function exportRequests() { download('requests', { schema: 'admin-request-metadata-v1', demo: DEMO, exportedAt: new Date().toISOString(), snapshotAt: S.lastLoaded, sampleCount: S.overview.requests.length, requests: filteredRequests() }); }
@@ -107,7 +184,7 @@ function inspectRequest(raw) {
   const failed = Number(r.status) >= 400, succeeded = Number(r.status) >= 200 && Number(r.status) < 300;
   openDialog('Request details', 'Recorded outcome first. Original evidence and safe metadata are available below; unknown causes are not inferred.', el('div', { class: 'form-stack' },
     el('div', { class: 'request-outcome' }, badge(r.status ?? t('unknown'), failed ? 'rose' : succeeded ? 'teal' : ''), mono(r.errorCode || (succeeded ? 'Recorded success' : 'No error code supplied'))),
-    definition([['Endpoint', mono(r.path)], [t('model'), mono(r.model)], [t('account'), accountName(r.accountId)], [t('time'), date(r.at)], [t('latency'), duration(r.durationMs)]]),
+    definition([['Endpoint', mono(r.path)], [t('model'), mono(r.model)], [t('account'), accountName(r.accountId)], ['Caller key', keyDisplayName(r.keyId)], ...(requestTotalTokens(r) > 0 ? [['Estimated tokens', mono(`≈ ${num(r.inputTokens || 0)} in · ${num(r.outputTokens || 0)} out`)]] : []), [t('time'), date(r.at)], [t('latency'), duration(r.durationMs)]]),
     failed && requestRecovery(r),
     fold('request-metadata-details', 'Safe request metadata', el('pre', { tabindex: '0' }, JSON.stringify(r, null, 2))),
     original.nativeEvidence && fold('request-provider-details', 'Native verification & output diagnostics', upstreamErrorView(original.nativeEvidence, r.status)),

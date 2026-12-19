@@ -262,6 +262,10 @@ impl crate::gateway::http::GatewayApp {
                         Ok(out) => {
                             let ms =
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            let tokens = TokenTally::turn(&out.turn);
+                            let est_cost = store_arc.lock().ok().and_then(|s| {
+                                s.runtime_token_prices.estimate_one(norm.model.id, tokens)
+                            });
                             if let Ok(mut telem) = telemetry_arc.lock() {
                                 for (from_id, to_id, reason) in &out.failover_events {
                                     telem.record_failover(from_id, to_id, reason, &out.request_id);
@@ -276,6 +280,9 @@ impl crate::gateway::http::GatewayApp {
                                         status: 200,
                                         duration_ms: ms,
                                         error_code: None,
+                                        input_tokens: Some(tokens.input),
+                                        output_tokens: Some(tokens.output),
+                                        estimated_cost_usd: est_cost,
                                         key_id: credit.key_id().map(Box::from),
                                         ..Default::default()
                                     },
@@ -284,7 +291,6 @@ impl crate::gateway::http::GatewayApp {
                                         .unwrap_or(u64::MAX),
                                 );
                             }
-                            let tokens = TokenTally::turn(&out.turn);
                             credit.record(&store_arc, norm.model.id, tokens);
                             tasks_arc.complete_task(
                                 &task_id_bg,

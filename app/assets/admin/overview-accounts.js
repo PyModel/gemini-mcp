@@ -573,15 +573,21 @@ function bottomDeck() {
   const o = S.overview || {};
   const latestFailover = (o.failovers || [])[0];
   const recent = (o.requests || []).slice(0, 5).map(requestMetadata);
+  const hasQuotaHits = (o.requests || []).some(isQuotaRequest);
   const keyCount = Number.isInteger(o.keyCount) ? o.keyCount : (S.keys ? S.keys.filter(k => !k.revokedAt).length : 0);
   return el('section', { class: 'bottom-deck', id: 'mission-bottom-deck', 'aria-label': 'Recent traffic and quick connect' },
     el('div', { class: 'panel' },
       el('div', { class: 'panel-head' },
-        el('h2', {}, 'Recent requests and failovers'),
-        el('div', { class: 'actions' }, btn([icon('download'), 'Export JSON'], () => exportRequests(), { class: 'compact' }), link('requests', 'All requests', { class: 'button compact quiet' }))),
+        el('div', {}, el('h2', {}, 'Recent requests'), el('p', {}, 'Latest traffic and automatic failovers.')),
+        el('div', { class: 'actions' },
+          btn([icon('download'), 'Export'], () => exportRequests(), { class: 'compact' }),
+          hasQuotaHits && link('requests', 'Quota / 429', { class: 'button compact quiet', href: routeHash('requests', { status: 'quota' }) }),
+          link('requests', 'All requests', { class: 'button compact quiet' }))),
       latestFailover && el('div', { class: 'failover-banner' },
-        el('span', {}, el('strong', {}, 'Auto-failover recorded: '), mono(latestFailover.sessionId), ' ', mono(`${accountName(latestFailover.from)} → ${accountName(latestFailover.to)}`), ` (${reasonLabel(latestFailover.reason)})`),
-        mono(relativeTime(latestFailover.at))),
+        el('div', { class: 'failover-banner-copy' },
+          el('div', {}, el('strong', {}, 'Auto-failover recorded'), ' · ', mono(latestFailover.sessionId)),
+          el('div', { class: 'failover-banner-route' }, mono(`${accountName(latestFailover.from)} → ${accountName(latestFailover.to)}`), el('span', {}, `(${reasonLabel(latestFailover.reason)})`))),
+        el('span', { class: 'mono failover-banner-time' }, relativeTime(latestFailover.at))),
       recent.length ? el('div', { class: 'feed-list' }, recent.map(r => {
         const code = Number(r.status);
         const tone = code >= 200 && code < 300 ? 'ok' : code === 429 ? 'warn' : code >= 400 ? 'err' : '';
@@ -590,7 +596,8 @@ function bottomDeck() {
             el('span', { class: `status-code ${tone}` }, r.status ?? '—'),
             mono(r.model || '—'),
             el('span', { class: 'mono subtle' }, r.errorCode || r.path || '—'),
-            badge(accountName(r.accountId))),
+            badge(accountName(r.accountId)),
+            r.keyId && badge(keyDisplayName(r.keyId), 'violet')),
           el('div', { class: 'feed-right' },
             el('span', { class: 'mono number muted' }, duration(r.durationMs)),
             el('span', { class: 'subtle', style: 'font-size:11px' }, relativeTime(r.at)),
@@ -868,13 +875,13 @@ function accountResults() {
                   a.routingAllowed === false && el('small', { class: 'identity-flag muted', 'data-routing-excluded': '' }, 'Excluded from routing'),
                   accountModelChips(a))))),
           btn(t(a.enabled ? 'disable' : 'enable'), () => toggleAccount(a), { class: 'enabled-switch', role: 'switch', 'aria-checked': String(a.enabled), 'data-action': 'toggle-account', 'data-id': a.id, 'aria-label': `${t(a.enabled ? 'disable' : 'enable')} ${accountDisplayName(a)}` }),
-          dailyQuota(a),
-          el('div', { class: 'daily-test' },
-            btn([icon('playground'), result?.status === 'busy' ? 'Testing…' : 'Test model'], () => testAccountModel(a, model), { class: 'compact', 'data-action': 'test-model', 'data-id': a.id, 'data-model': model, disabled: blocked || !model || result?.status === 'busy', title: blocked ? 'Sign in to test. Routing exclusions still apply.' : 'Sends one model request; may use quota.' }),
-            el('small', { role: 'status', 'data-model-test-result': '', title: result?.error || '' }, result?.status === 'ok' ? 'OK' : result?.status === 'fail' ? 'Failed' : 'Uses quota'))),
+          dailyQuota(a)),
         accountReconnectView(a),
         accountCardTermsView(a),
-        el('div', { class: 'account-footer' }, el('span', { class: 'account-activity-note' }, icon('clock'), a.lastUsedAt ? `Active ${relativeTime(a.lastUsedAt)}` : 'No activity yet'),
+        el('div', { class: 'account-footer' },
+          btn([icon('playground'), result?.status === 'busy' ? 'Testing…' : 'Test'], () => testAccountModel(a, model), { class: 'compact account-test-btn', 'data-action': 'test-model', 'data-id': a.id, 'data-model': model, disabled: blocked || !model || result?.status === 'busy', title: blocked ? 'Sign in to test. Routing exclusions still apply.' : 'Sends one model request; may use quota.' }),
+          el('span', { class: `account-activity-note${result?.status === 'ok' ? ' ok' : result?.status === 'fail' ? ' fail' : ''}`, role: 'status', 'data-model-test-result': '', title: result?.error || '' },
+            result?.status === 'ok' ? [icon('check'), 'Test OK'] : result?.status === 'fail' ? [icon('warning'), 'Test failed'] : [icon('clock'), a.lastUsedAt ? `Active ${relativeTime(a.lastUsedAt)}` : 'No activity yet']),
           btn(['Details', icon('chevron')], () => openAccountDrawer(a.id), {
             class: 'account-drawer-trigger quiet',
             'data-action': 'open-drawer',

@@ -20,7 +20,7 @@ const S = {
   demoScenario: 'sample', demoFault: false,
   settings: null, draft: null, diagnostics: null, lastLoaded: null, error: '', loading: false,
   route: 'accounts', auto: pref('gemini_quota_auto') !== 'false', timer: null, nextAuto: 0, bulkJob: null, bulkBusy: false, bulkError: '', bulkPoll: null, accountQuery: '', accountStatus: '', accountAttention: false, sessionQuery: '',
-  filters: { query: '', status: '', model: '', account: '', page: 1, size: 10 },
+  filters: { query: '', status: '', model: '', account: '', key: '', path: '', sort: 'recent', page: 1, size: 10 },
   clientModel: '', testModel: '', snippet: 'curl', prompt: '', output: '', testBusy: false, testError: '', testResult: null,
   settingsBusy: false, settingsError: '', settingsSaved: false, loginError: '', setupClientsBusy: false,
   configCopied: false, lastInspectedRequestId: '', accountNotice: '', loginAcceptTerms: false,
@@ -169,6 +169,7 @@ const body = (...nodes) => el('div', { class: 'panel-body' }, nodes);
 const definition = pairs => el('dl', { class: 'definition' }, pairs.map(([key, value]) => [el('dt', {}, key), el('dd', {}, value ?? '—')]));
 const accountName = id => (S.accounts || S.overview?.accounts || []).find(a => a.id === id)?.label || id || '—';
 const accountDisplayName = a => a.label || a.id || 'Unnamed account';
+const keyDisplayName = id => !id ? 'Admin / unkeyed' : (S.overview?.keyLabels?.[id] || (S.keys || []).find(k => k.id === id)?.label || id);
 function accountCoolingDown(a) {
   if (!a || a.enabled === false) return false;
   if (a.status === 'cooldown') return true;
@@ -852,6 +853,15 @@ function applyRouteFromHash() {
     S.accountQuery = ''; S.accountStatus = ''; S.accountAttention = false; S.accountCategory = ''; S.accountQuickFilter = '';
     S.selectedAccountId = S.deepLink.account;
     S.drawerReturnFocus = { selector: `[data-action="open-drawer"][data-id="${CSS.escape(S.deepLink.account)}"]`, inDrawer: false };
+  }
+  if (route === 'requests') {
+    const reqKeys = ['status', 'model', 'account', 'key', 'path', 'sort'];
+    let touched = false;
+    for (const k of reqKeys) {
+      const val = clean(k);
+      if (val) { S.filters[k] = val; touched = true; }
+    }
+    if (touched) S.filters.page = 1;
   }
   if (S.deepLink.session) S.sessionQuery = S.deepLink.session;
   if (S.deepLink.capabilities === '1') { S.capabilitiesOpen = true; S.folds['capabilities-details'] = true; }
