@@ -106,13 +106,17 @@ impl RequestTimings {
     }
 
     pub fn begin_attempt(&mut self) {
+        self.begin_attempt_at(Instant::now());
+    }
+
+    pub fn begin_attempt_at(&mut self, started_at: Instant) {
         if self.current.is_some() {
             self.finish_attempt(None);
         }
         self.total_attempts = self.total_attempts.saturating_add(1);
         self.current = Some(ActiveAttempt {
             attempt: self.total_attempts,
-            started_at: Instant::now(),
+            started_at,
             image_download_ms: None,
             image_upload_ms: None,
             open_to_headers_ms: None,
@@ -138,14 +142,17 @@ impl RequestTimings {
     }
 
     pub fn record_open_headers(&mut self) {
-        let now = Instant::now();
+        self.record_open_headers_at(Instant::now());
+    }
+
+    pub fn record_open_headers_at(&mut self, at: Instant) {
         if self.open_to_headers_ms.is_none() {
-            self.open_to_headers_ms = Some(elapsed_ms(self.started_at, now));
+            self.open_to_headers_ms = Some(elapsed_ms(self.started_at, at));
         }
         if let Some(ref mut cur) = self.current
             && cur.open_to_headers_ms.is_none()
         {
-            cur.open_to_headers_ms = Some(elapsed_ms(cur.started_at, now));
+            cur.open_to_headers_ms = Some(elapsed_ms(cur.started_at, at));
         }
     }
 

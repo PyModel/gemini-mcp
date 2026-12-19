@@ -827,33 +827,37 @@ async fn model_downgrade_rejected_failover_pacing_and_single_account_backoff() {
 
 #[tokio::test]
 async fn non_temporary_chat_honors_explicit_modes_and_cleans_up_late_conversation_id() {
-    use gemini_gateway::wire::protobuf::{length_delimited, parse, varint_field};
+    use gemini_gateway::wire::protobuf::{length_delimited, parse, read_varint, varint_field};
     use gemini_gateway::wire::robin::{decode_grpc_frames_bytes, encode_grpc_frame};
     use std::sync::Mutex;
 
-    fn request_has_temporary_chat(raw: &[u8]) -> bool {
+    fn request_temporary_chat_field(raw: &[u8]) -> Result<Option<u64>, String> {
         let mut buf = bytes::BytesMut::from(raw);
-        let frames = decode_grpc_frames_bytes(&mut buf).ok();
-        let child = |b: &[u8], num: u32| -> Option<Vec<u8>> {
+        let frames = decode_grpc_frames_bytes(&mut buf).map_err(|e| format!("grpc: {e}"))?;
+        if !buf.is_empty() {
+            return Err("trailing undecoded grpc bytes".into());
+        }
+        let first = frames.first().ok_or("missing grpc frame")?;
+        let child = |b: &[u8], num: u32| -> Result<Vec<u8>, String> {
             parse(b)
-                .ok()?
+                .map_err(|e| format!("proto {num}: {e}"))?
                 .into_iter()
                 .find(|f| f.number == num && f.wire == 2)
                 .map(|f| f.payload.to_vec())
+                .ok_or_else(|| format!("missing field {num}"))
         };
-        let cg = frames
-            .as_deref()
-            .and_then(<[Bytes]>::first)
-            .and_then(|f| child(f, 1000))
-            .and_then(|b| child(&b, 1001))
-            .and_then(|b| child(&b, 1));
-        cg.as_deref().and_then(|b| parse(b).ok()).is_some_and(|fs| {
-            fs.iter()
-                .any(|f| f.number == 31 && f.wire == 0 && f.payload == [1])
-        })
+        let cg = child(&child(&child(first, 1000)?, 1001)?, 1)?;
+        let fs = parse(&cg).map_err(|e| format!("cg: {e}"))?;
+        match fs.iter().find(|f| f.number == 31) {
+            None => Ok(None),
+            Some(f) if f.wire == 0 => read_varint(f.payload, 0)
+                .map(|(v, _)| Some(v))
+                .map_err(|e| format!("f31: {e}")),
+            Some(f) => Err(format!("f31 bad wire {}", f.wire)),
+        }
     }
 
-    let seen_temp: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_temp = Arc::new(Mutex::new(Vec::<Result<Option<u64>, String>>::new()));
     let deleted_cids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let notify_del = Arc::new(tokio::sync::Notify::new());
 
@@ -904,8 +908,9 @@ async fn non_temporary_chat_honors_explicit_modes_and_cleans_up_late_conversatio
                                 let _ = send
                                     .send_data(Bytes::from(encode_grpc_frame(&[]).unwrap()), false);
                             } else {
-                                let is_temp = request_has_temporary_chat(&raw);
-                                st_srv.lock().unwrap().push(is_temp);
+                                let field31 = request_temporary_chat_field(&raw);
+                                let is_temp = field31 == Ok(Some(1));
+                                st_srv.lock().unwrap().push(field31);
                                 let mode = if is_temp { 6 } else { 1 };
                                 // Frame 1: completed (c.9=1) with empty c.2, followed by late Frame 2 with c.2.1 = c_latecleanup01.
                                 let display = length_delimited(1, b"Verified reply").unwrap();
@@ -990,5 +995,5 @@ async fn non_temporary_chat_honors_explicit_modes_and_cleans_up_late_conversatio
         .handle_with_remote(chat_req("gemini-flash-lite"), lo)
         .await;
     assert_eq!(r2.status(), StatusCode::OK);
-    assert_eq!(*seen_temp.lock().unwrap(), vec![false, true]);
+    assert_eq!(*seen_temp.lock().unwrap(), vec![Ok(None), Ok(Some(1))]);
 }

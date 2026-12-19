@@ -40,7 +40,7 @@ pub fn append_structured_output_recovery(
     max_prompt_bytes: usize,
 ) -> Option<String> {
     let instr = structured_output_recovery_instruction(code);
-    let ceiling = if max_prompt_bytes == 0 {
+    let ceiling = if max_prompt_bytes == 0 || max_prompt_bytes == usize::MAX {
         4 * 1024 * 1024
     } else {
         max_prompt_bytes

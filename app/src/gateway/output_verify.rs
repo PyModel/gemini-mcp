@@ -207,7 +207,9 @@ pub(crate) fn is_async_deep_think_placeholder(text: &str) -> bool {
 }
 
 fn log_output_rejection(code: &str, input: &OutputVerifyInput<'_>, attribution_mode: Option<u8>) {
-    eprintln!(
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr().lock(),
         "upstream.output_rejected fault={code} requested_mode={} resolved_mode={:?} fallback={:?} downgrade_reason={:?} attribution_mode={:?} refused={}",
         input.requested_mode,
         input.resolved_mode,

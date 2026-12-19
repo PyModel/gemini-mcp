@@ -549,8 +549,9 @@ pub(crate) fn safe_tool_raw_prefix_end(
         }
         offset += line.len();
     }
-    let cr_cut = crate::openai::caller_result::caller_result_preview_cut(tail);
-    stop.min(already_emitted + cr_cut)
+    let cr_cut =
+        crate::openai::caller_result::caller_result_preview_cut_from(text, already_emitted);
+    stop.min(cr_cut)
 }
 
 /// Returns the byte offset in `text` (`>= already_emitted`) safe to emit immediately while
@@ -633,6 +634,66 @@ pub(crate) async fn emit_text_delta(
     d.insert("logprobs".into(), Value::Array(Vec::new()));
     let ev = format_responses_event("response.output_text.delta", resp_seq, d);
     sse.send(Bytes::from(ev)).await
+}
+
+/// Advances the incremental streaming text filter for the next safe, tool-held, generic-reply-held
+/// prefix of `stream_view`, returning `Ok(Some(clean_delta))` when new text is ready to emit,
+/// `Ok(None)` when held or empty, or `Err(())` when prefix continuity broke.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "incremental streaming prefix filter helper"
+)]
+pub(crate) fn advance_safe_stream_delta(
+    stream_view: &str,
+    raw_emitted: &mut String,
+    text_filter: &mut crate::openai::text_filter::StreamingTextFilter,
+    emitted_text: &str,
+    nonce_open_tag: Option<&str>,
+    hold_for_tools: bool,
+    hold_legacy_tool_fences: bool,
+    has_tool_nonce: bool,
+    pre_commit_tool_buffer_bytes: usize,
+    generic_replies: &crate::gateway::generic_replies::GenericReplies,
+) -> Result<Option<String>, ()> {
+    if !stream_view.starts_with(raw_emitted.as_str()) {
+        return Err(());
+    }
+    if stream_view.len() <= raw_emitted.len() {
+        return Ok(None);
+    }
+    let tool_end = match nonce_open_tag {
+        Some(open_tag) if hold_for_tools => {
+            crate::openai::tool_nonce::safe_tool_raw_prefix_end_with_open_tag(
+                stream_view,
+                raw_emitted.len(),
+                open_tag,
+            )
+        }
+        _ => safe_tool_raw_prefix_end(
+            stream_view,
+            raw_emitted.len(),
+            hold_for_tools && hold_legacy_tool_fences,
+        ),
+    };
+    let ready_to_commit = (!has_tool_nonce
+        || !emitted_text.is_empty()
+        || tool_end >= pre_commit_tool_buffer_bytes)
+        && !generic_replies.holds(emitted_text, stream_view)
+        && !crate::gateway::output_verify::holds_async_deep_think_prefix(emitted_text, stream_view);
+    if !ready_to_commit || tool_end <= raw_emitted.len() {
+        return Ok(None);
+    }
+    let Some(raw_prefix) = stream_view.get(..tool_end) else {
+        return Ok(None);
+    };
+    let clean_delta = text_filter.advance(raw_prefix).map_err(|_| ())?;
+    let new_raw_end = text_filter.emitted_raw_end();
+    if new_raw_end > raw_emitted.len()
+        && let Some(added) = stream_view.get(raw_emitted.len()..new_raw_end)
+    {
+        raw_emitted.push_str(added);
+    }
+    Ok((!clean_delta.is_empty()).then_some(clean_delta))
 }
 
 #[expect(

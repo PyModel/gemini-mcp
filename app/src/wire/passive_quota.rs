@@ -170,6 +170,15 @@ fn decode_field_20(payload: &[u8], budgets: &mut Vec<Value>) -> Result<(), ()> {
                 _ => {}
             }
         }
+        if unit.is_none()
+            && provider_percent.is_none()
+            && refill_at.is_none()
+            && available.is_none()
+            && max_val.is_none()
+        {
+            idx += 1;
+            continue;
+        }
         let remaining_percent = match (available, max_val) {
             (Some(a), Some(m)) if m > 0.0 && a <= m => Some(((a / m) * 10_000.0).round() / 100.0),
             _ => None,
@@ -424,6 +433,7 @@ pub fn merge_quota_observation(prior: Option<&Value>, incoming: &Value) -> Value
         merged.insert("lastAttemptAt".into(), la.clone());
     }
 
+    let mut budgets_replaced = false;
     for (arr_key, ts_key) in [
         ("budgets", "budgetsUpdatedAt"),
         ("refills", "refillsUpdatedAt"),
@@ -434,14 +444,31 @@ pub fn merge_quota_observation(prior: Option<&Value>, incoming: &Value) -> Value
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
         if incoming_non_empty {
-            if let Some(arr) = inc.get(arr_key) {
-                merged.insert(arr_key.into(), arr.clone());
-            }
-            let ts = inc
+            let inc_ts_val = inc
                 .get(ts_key)
+                .or_else(|| inc.get("updatedAt"))
                 .cloned()
                 .unwrap_or_else(|| Value::String(now.clone()));
-            merged.insert(ts_key.into(), ts);
+            let existing_ms = merged
+                .get(ts_key)
+                .and_then(Value::as_str)
+                .and_then(crate::gateway::pool::parse_iso_timestamp_ms);
+            let incoming_ms = inc_ts_val
+                .as_str()
+                .and_then(crate::gateway::pool::parse_iso_timestamp_ms);
+            let newer_or_equal = match (existing_ms, incoming_ms) {
+                (Some(ex), Some(im)) => im >= ex,
+                (None, _) | (Some(_), None) => true,
+            };
+            if newer_or_equal {
+                if let Some(arr) = inc.get(arr_key) {
+                    merged.insert(arr_key.into(), arr.clone());
+                }
+                merged.insert(ts_key.into(), inc_ts_val);
+                if arr_key == "budgets" {
+                    budgets_replaced = true;
+                }
+            }
         } else {
             merged
                 .entry(arr_key.to_string())
@@ -464,6 +491,8 @@ pub fn merge_quota_observation(prior: Option<&Value>, incoming: &Value) -> Value
         merged.insert("remainingPercent".into(), pct);
     } else if let Some(p) = inc.get("remainingPercent").filter(|v| !v.is_null()) {
         merged.insert("remainingPercent".into(), p.clone());
+    } else if budgets_replaced {
+        merged.insert("remainingPercent".into(), Value::Null);
     } else {
         merged
             .entry("remainingPercent".to_string())
@@ -501,9 +530,11 @@ impl PassiveQuotaCollector {
         store_mu: &std::sync::Mutex<crate::gateway::state::StateStore>,
         accounts_mu: &std::sync::Mutex<crate::gateway::accounts::AccountManager>,
         account_id: &str,
+        expected_cred_gen: u64,
     ) {
         if let Some(obs) = self.merged
             && let (Ok(mut st), Ok(accts)) = (store_mu.lock(), accounts_mu.lock())
+            && accts.credential_generation(account_id) == expected_cred_gen
         {
             let _ = accts.record_quota(&mut st, account_id, obs);
         }

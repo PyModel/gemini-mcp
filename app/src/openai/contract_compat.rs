@@ -295,6 +295,10 @@ pub(crate) fn parse_image_quality(
 pub(crate) fn parse_allowed_tools_choice(
     obj: &Map<String, Value>,
     tools: &[Value],
+    namespace_identities: &std::collections::BTreeMap<
+        String,
+        crate::openai::tool_namespaces::NamespaceIdentity,
+    >,
 ) -> Result<ToolChoice, GatewayFault> {
     let invalid = || GatewayFault::bad_request("INVALID_TOOL_CHOICE").with_param("tool_choice");
     let inner = obj
@@ -333,6 +337,9 @@ pub(crate) fn parse_allowed_tools_choice(
             .and_then(Value::as_str)
             .filter(|n| !n.is_empty())
             .ok_or_else(invalid)?;
+        if namespace_identities.contains_key(name) {
+            return Err(GatewayFault::bad_request("UNDECLARED_TOOL").with_param("tool_choice"));
+        }
         if !has_tool(name) {
             return Err(invalid());
         }

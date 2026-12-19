@@ -81,7 +81,7 @@ fn has_confirmed_subscription(acc: &Value) -> bool {
 
 /// Parses a minimal RFC-3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.sss]Z`) into epoch milliseconds
 /// so Node-written `state.json` `subscription.updatedAt` values enforce staleness cleanly.
-fn parse_iso_timestamp_ms(raw: &str) -> Option<u64> {
+pub(crate) fn parse_iso_timestamp_ms(raw: &str) -> Option<u64> {
     let trimmed = raw.trim().strip_suffix('Z')?;
     let (date_part, time_part) = trimmed.split_once('T')?;
     let mut d_it = date_part.split('-');
@@ -268,6 +268,7 @@ pub(crate) const MAX_IN_FLIGHT_PER_ACCOUNT: usize = 2;
 /// RAII guard decrementing an account's live in-flight request count on drop.
 pub(crate) struct AccountInFlightGuard {
     in_flight: Arc<Mutex<BTreeMap<String, usize>>>,
+    slot_epoch: Arc<tokio::sync::watch::Sender<u64>>,
     capacity_cb: Arc<Mutex<Option<crate::gateway::account_stats::CapacityCallback>>>,
     account_id: String,
 }
@@ -295,7 +296,8 @@ impl Drop for AccountInFlightGuard {
                 }
             }
         }
-        // Invoke capacity wakeup strictly AFTER releasing `in_flight` lock to prevent lock inversion.
+        // Wake slot waiters and admission strictly AFTER releasing `in_flight` lock.
+        self.slot_epoch.send_modify(|v| *v = v.wrapping_add(1));
         let cb = self.capacity_cb.lock().ok().and_then(|g| g.clone());
         if let Some(f) = cb {
             f();
@@ -307,6 +309,7 @@ impl Drop for AccountInFlightGuard {
 pub struct AccountPool {
     pub policy: PoolPolicy,
     in_flight: Arc<Mutex<BTreeMap<String, usize>>>,
+    slot_epoch: Arc<tokio::sync::watch::Sender<u64>>,
     capacity_cb: Arc<Mutex<Option<crate::gateway::account_stats::CapacityCallback>>>,
     stats: EphemeralAccountStats,
 }
@@ -326,6 +329,7 @@ impl AccountPool {
         Self {
             policy,
             in_flight: Arc::new(Mutex::new(BTreeMap::new())),
+            slot_epoch: Arc::new(tokio::sync::watch::channel(0u64).0),
             capacity_cb: Arc::new(Mutex::new(None)),
             stats: EphemeralAccountStats::new(),
         }
@@ -350,6 +354,7 @@ impl AccountPool {
             map.remove(account_id);
         }
         self.stats.forget_account(account_id);
+        self.slot_epoch.send_modify(|v| *v = v.wrapping_add(1));
         let cb = self.capacity_cb.lock().ok().and_then(|g| g.clone());
         if let Some(f) = cb {
             f();
@@ -379,6 +384,7 @@ impl AccountPool {
                 ..self.policy.clone()
             },
             in_flight: Arc::clone(&self.in_flight),
+            slot_epoch: Arc::clone(&self.slot_epoch),
             capacity_cb: Arc::clone(&self.capacity_cb),
             stats: self.stats.clone(),
         }
@@ -394,28 +400,53 @@ impl AccountPool {
     }
 
     #[must_use]
-    pub(crate) fn acquire_account_slot(&self, account_id: &str) -> AccountInFlightGuard {
+    pub(crate) fn subscribe_slot_release(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.slot_epoch.subscribe()
+    }
+
+    #[must_use]
+    pub(crate) fn has_free_candidate(
+        &self,
+        candidates: &[crate::gateway::provider::CandidateAccount],
+    ) -> bool {
+        let map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        candidates
+            .iter()
+            .any(|c| map.get(&c.id).copied().unwrap_or(0) < MAX_IN_FLIGHT_PER_ACCOUNT)
+    }
+
+    #[must_use]
+    pub(crate) fn acquire_account_slot(&self, account_id: &str) -> Option<AccountInFlightGuard> {
         let mut map = self
             .in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *map.entry(account_id.to_string()).or_insert(0) += 1;
-        AccountInFlightGuard {
+        let entry = map.entry(account_id.to_string()).or_insert(0);
+        if *entry >= MAX_IN_FLIGHT_PER_ACCOUNT {
+            return None;
+        }
+        *entry += 1;
+        Some(AccountInFlightGuard {
             in_flight: Arc::clone(&self.in_flight),
+            slot_epoch: Arc::clone(&self.slot_epoch),
             capacity_cb: Arc::clone(&self.capacity_cb),
             account_id: account_id.to_string(),
-        }
+        })
     }
 
-    /// Returns `true` if either no eligible account exists (so the caller immediately gets
-    /// `503 NO_AVAILABLE_ACCOUNTS`) or at least one eligible account for `model_id` has free
-    /// in-flight capacity (`in_flight < MAX_IN_FLIGHT_PER_ACCOUNT`) and is not currently paced.
+    /// Returns `true` if either no eligible account exists for `target` (so the caller immediately
+    /// gets `503 NO_AVAILABLE_ACCOUNTS`) or at least one eligible account in the request's routing
+    /// scope has free in-flight capacity (`in_flight < MAX_IN_FLIGHT_PER_ACCOUNT`) and is not paced.
     #[must_use]
-    pub(crate) fn has_dispatchable_account(
+    pub(crate) fn has_dispatchable_account_for(
         &self,
         store: &StateStore,
-        model_id: Option<&str>,
+        target: &crate::gateway::admission::DispatchTarget,
     ) -> bool {
+        let model_id = target.model.as_deref();
         let mid = model_id.unwrap_or("");
         let in_flight_map = self
             .in_flight
@@ -426,8 +457,22 @@ impl AccountPool {
             let Some(id) = acc.get("id").and_then(Value::as_str) else {
                 continue;
             };
-            if !self.is_account_routable(acc, false) {
-                continue;
+            if let Some(forced) = target.forced_account.as_deref() {
+                if id != forced {
+                    continue;
+                }
+                if !self.is_account_routable(acc, true) {
+                    continue;
+                }
+            } else {
+                if !self.is_account_routable(acc, false) {
+                    continue;
+                }
+                if let Some(bound) = target.bound_accounts.as_ref()
+                    && !bound.contains(id)
+                {
+                    continue;
+                }
             }
             if let Some(m) = model_id
                 && !account_supports_model(acc, m)
@@ -438,7 +483,7 @@ impl AccountPool {
             if in_flight_map.get(id).copied().unwrap_or(0) >= MAX_IN_FLIGHT_PER_ACCOUNT {
                 continue;
             }
-            if mid.is_empty() || !self.stats.is_paced(id, mid) {
+            if target.forced_account.is_some() || mid.is_empty() || !self.stats.is_paced(id, mid) {
                 return true;
             }
         }
@@ -672,7 +717,11 @@ mod tests {
         assert_eq!(disjoint.policy.routing_account_ids, Some(BTreeSet::new()));
         assert!(!disjoint.is_account_routable(&account("a"), false));
 
-        let _slot = narrowed.acquire_account_slot("a");
+        let slot1 = narrowed.acquire_account_slot("a").unwrap();
         assert_eq!(global.in_flight_count("a"), 1);
+        let _slot2 = narrowed.acquire_account_slot("a").unwrap();
+        assert!(narrowed.acquire_account_slot("a").is_none());
+        drop(slot1);
+        assert!(narrowed.acquire_account_slot("a").is_some());
     }
 }

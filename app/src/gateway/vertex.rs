@@ -126,14 +126,22 @@ impl GatewayApp {
 
         let settings = self.store.lock()?.settings();
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(1_048_576);
-        let raw_body = self.read_json_body(headers, body, limit, true).await?;
+        let (raw_body, raw_body_bytes) = self
+            .read_json_body_with_len(headers, body, limit, true)
+            .await?;
         let is_stream = parsed_route.action == VertexAction::StreamGenerateContent;
         let mapped = self.mapped_model(&parsed_route.raw_model)?;
         let raw_model = mapped
             .as_ref()
             .map_or(&parsed_route.raw_model, |m| &m.model);
-        let mut compiled =
-            translate_vertex_request(raw_model, &raw_body, is_stream, settings.thinking_policy())?;
+        let tool_limits = crate::gateway::environment::prompt_tool_limits_from_env(&self.env)?;
+        let mut compiled = translate_vertex_request(
+            raw_model,
+            &raw_body,
+            is_stream,
+            settings.thinking_policy(),
+            tool_limits,
+        )?;
         if let Some(mapped) = mapped {
             compiled.response_model = mapped.echo;
         }
@@ -151,7 +159,17 @@ impl GatewayApp {
         }
         let pool = grant.pool(&self.pool);
 
-        let slot = self.acquire_concurrency_slot(grant.owner()).await?;
+        let slot = self
+            .acquire_concurrency_slot_for(
+                grant.owner(),
+                raw_body_bytes,
+                crate::gateway::admission::DispatchTarget {
+                    model: Some(compiled.normalized.model.id.to_string()),
+                    bound_accounts: grant.bound_account_ids().cloned(),
+                    forced_account: None,
+                },
+            )
+            .await?;
         let started = Instant::now();
 
         let alt_sse = query.is_some_and(|q| {
@@ -449,6 +467,8 @@ impl GatewayApp {
                 keepalive_interval: resolve_sse_keepalive_interval(&self.env),
                 sse,
                 active_guard,
+                session_lease: None,
+                max_prompt_bytes: prep.max_prompt_bytes,
                 normalized: compiled.normalized,
                 declared_schemas: prep.declared_schemas,
                 tool_nonce: prep.tool_nonce,

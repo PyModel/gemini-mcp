@@ -96,18 +96,21 @@ impl GatewayApp {
             telemetry_path,
             None,
             raw_body,
+            0,
             grant,
             forced_account_id,
         ))
         .await
     }
 
+    #[expect(clippy::too_many_arguments, reason = "internal route renderer")]
     pub(in crate::gateway) async fn render_chat_or_responses_with_headers(
         &self,
         route: &str,
         telemetry_path: &str,
         req_headers: Option<&HeaderMap>,
         raw_body: &Value,
+        raw_body_bytes: usize,
         grant: &ApiGrant,
         forced_account_id: Option<&str>,
     ) -> Result<Response, GatewayFault> {
@@ -171,19 +174,22 @@ impl GatewayApp {
             None
         };
 
-        let raw_body_bytes = req_headers
-            .and_then(|h| h.get(http::header::CONTENT_LENGTH))
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(0);
         let slot = self
-            .acquire_concurrency_slot_for(grant.owner(), raw_body_bytes, Some(normalized.model.id))
+            .acquire_concurrency_slot_for(
+                grant.owner(),
+                raw_body_bytes,
+                crate::gateway::admission::DispatchTarget {
+                    model: Some(normalized.model.id.to_string()),
+                    bound_accounts: grant.bound_account_ids().cloned(),
+                    forced_account: forced_account_id.map(str::to_string),
+                },
+            )
             .await?;
         let started = Instant::now();
         let canonical_model_id = normalized.model.id;
 
         if normalized.stream {
-            return match start_streaming_chat_or_responses(
+            return match Box::pin(start_streaming_chat_or_responses(
                 route.to_string(),
                 telemetry_path.to_string(),
                 Arc::clone(&self.store),
@@ -198,7 +204,8 @@ impl GatewayApp {
                 forced_account_id,
                 slot,
                 grant.usage_credit(),
-            )
+                session_lease,
+            ))
             .await
             {
                 Ok(resp) => Ok(resp),
@@ -248,7 +255,12 @@ impl GatewayApp {
             Err(err) => {
                 abort_guard.recorded = true;
                 if let Some(lease) = session_lease {
-                    lease.record_failure(err.account_id.as_deref(), normalized.model.id, false);
+                    let benign = matches!(
+                        err.fault.kind(),
+                        crate::gateway::error::FaultKind::Client
+                            | crate::gateway::error::FaultKind::Abandoned
+                    );
+                    lease.record_failure(err.account_id.as_deref(), normalized.model.id, benign);
                 }
                 return self.record_turn_error_response(
                     telemetry_path,
@@ -360,7 +372,9 @@ impl GatewayApp {
                 let s = self.store.lock()?.settings();
                 usize::try_from(s.max_body_bytes).unwrap_or(usize::MAX)
             };
-            let parsed = self.read_json_body(headers, body, limit, false).await?;
+            let (parsed, raw_len) = self
+                .read_json_body_with_len(headers, body, limit, false)
+                .await?;
             let route = if path == "/v1/responses" {
                 "responses"
             } else {
@@ -371,6 +385,7 @@ impl GatewayApp {
                 path,
                 Some(headers),
                 &parsed,
+                raw_len,
                 &grant,
                 None,
             ))

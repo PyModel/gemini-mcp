@@ -77,6 +77,27 @@ fn alloc_alias(
     }
 }
 
+fn json_escaped_str_len(s: &str) -> usize {
+    s.bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        })
+        .sum()
+}
+
+fn effective_responses_message_role<'a>(
+    etype: Option<&str>,
+    io: &'a Map<String, Value>,
+) -> &'a str {
+    if matches!(etype, Some("input_text" | "input_image" | "input_file")) {
+        "user"
+    } else {
+        io.get("role").and_then(Value::as_str).unwrap_or("user")
+    }
+}
+
 /// Flattens Responses `type: "namespace"` tool declarations and flat `{ type: "function", name }`
 /// items into canonical Chat-style `{ type: "function", function: { ... } }` declarations.
 pub(crate) fn flatten_responses_tools(
@@ -87,15 +108,19 @@ pub(crate) fn flatten_responses_tools(
     let Some(arr) = tools.as_array() else {
         return Err(GatewayFault::bad_request("INVALID_TOOL_DECLARATION"));
     };
-    if arr.len() > limits.max_tools {
+    if arr.len() > limits.max_tools() {
         return Err(GatewayFault::bad_request("TOOL_SIZE_LIMIT").with_param("tools.count"));
     }
-    let raw_bytes = serde_json::to_string(tools)
-        .map_err(|_| GatewayFault::bad_request("INVALID_TOOL_DECLARATION"))?
-        .len();
-    if raw_bytes > limits.max_declaration_bytes {
-        return Err(GatewayFault::bad_request("TOOL_SIZE_LIMIT").with_param("tools.bytes"));
-    }
+    let mut expanded_bytes = 2usize;
+    let max_decl_bytes = limits.max_declaration_bytes();
+    let mut charge_bytes = |add: usize| -> Result<(), GatewayFault> {
+        let next = expanded_bytes.saturating_add(add);
+        if next > max_decl_bytes {
+            return Err(GatewayFault::bad_request("TOOL_SIZE_LIMIT").with_param("tools.bytes"));
+        }
+        expanded_bytes = next;
+        Ok(())
+    };
 
     let mut reserved = HashSet::new();
     for item in arr {
@@ -152,6 +177,7 @@ pub(crate) fn flatten_responses_tools(
                 let Some(ns_desc) = obj.get("description").and_then(Value::as_str) else {
                     return Err(GatewayFault::bad_request("INVALID_TOOL_DECLARATION"));
                 };
+                let ns_desc_json_len = json_escaped_str_len(ns_desc);
                 let Some(children) = obj
                     .get("tools")
                     .and_then(Value::as_array)
@@ -184,6 +210,18 @@ pub(crate) fn flatten_responses_tools(
                             return Err(GatewayFault::bad_request("INVALID_TOOL_DECLARATION"));
                         }
                     };
+                    if out.len() >= limits.max_tools() {
+                        return Err(
+                            GatewayFault::bad_request("TOOL_SIZE_LIMIT").with_param("tools.count")
+                        );
+                    }
+                    let min_child_bytes = usize::from(!out.is_empty())
+                        .saturating_add(116)
+                        .saturating_add(ns_name.len())
+                        .saturating_add(fn_name.len())
+                        .saturating_add(ns_desc_json_len)
+                        .saturating_add(json_escaped_str_len(fn_desc));
+                    charge_bytes(min_child_bytes)?;
                     let alias = alloc_alias(
                         ns_name,
                         fn_name,
@@ -202,15 +240,29 @@ pub(crate) fn flatten_responses_tools(
                             fn_map.insert(key.into(), v.clone());
                         }
                     }
-                    if out.len() >= limits.max_tools {
-                        return Err(
-                            GatewayFault::bad_request("TOOL_SIZE_LIMIT").with_param("tools.count")
-                        );
-                    }
                     out.push(json!({ "type": "function", "function": Value::Object(fn_map) }));
                 }
             }
             Some("function") if !obj.contains_key("function") => {
+                if out.len() >= limits.max_tools() {
+                    return Err(
+                        GatewayFault::bad_request("TOOL_SIZE_LIMIT").with_param("tools.count")
+                    );
+                }
+                let name_len = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map_or(0, json_escaped_str_len);
+                let desc_len = obj
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map_or(0, json_escaped_str_len);
+                charge_bytes(
+                    usize::from(!out.is_empty())
+                        .saturating_add(34)
+                        .saturating_add(name_len)
+                        .saturating_add(desc_len),
+                )?;
                 let mut fn_map = Map::new();
                 for key in ["name", "description", "parameters", "strict"] {
                     if let Some(v) = obj.get(key) {
@@ -228,19 +280,29 @@ pub(crate) fn flatten_responses_tools(
                         wrapper.insert(k.clone(), v.clone());
                     }
                 }
-                if out.len() >= limits.max_tools {
-                    return Err(
-                        GatewayFault::bad_request("TOOL_SIZE_LIMIT").with_param("tools.count")
-                    );
-                }
                 out.push(Value::Object(wrapper));
             }
             _ => {
-                if out.len() >= limits.max_tools {
+                if out.len() >= limits.max_tools() {
                     return Err(
                         GatewayFault::bad_request("TOOL_SIZE_LIMIT").with_param("tools.count")
                     );
                 }
+                let fn_obj = obj.get("function").and_then(Value::as_object);
+                let name_len = fn_obj
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .map_or(0, json_escaped_str_len);
+                let desc_len = fn_obj
+                    .and_then(|f| f.get("description"))
+                    .and_then(Value::as_str)
+                    .map_or(0, json_escaped_str_len);
+                charge_bytes(
+                    usize::from(!out.is_empty())
+                        .saturating_add(2)
+                        .saturating_add(name_len)
+                        .saturating_add(desc_len),
+                )?;
                 out.push(item.clone());
             }
         }
@@ -320,7 +382,7 @@ pub(crate) fn validate_chat_tool_pairing(messages: &[Value]) -> Result<(), Gatew
         }
 
         if role == "assistant"
-            && let Some(tc_val) = mo.get("tool_calls")
+            && let Some(tc_val) = mo.get("tool_calls").filter(|v| !v.is_null())
         {
             let Some(calls) = tc_val.as_array() else {
                 return Err(GatewayFault::bad_request("INVALID_TOOL_CALL"));
@@ -461,10 +523,11 @@ pub(crate) fn validate_responses_tool_pairing(items: &[Value]) -> Result<(), Gat
                 }
             }
             _ => {
-                // Interleaved assistant text while open_calls is non-empty is allowed (coalesced);
-                // any other non-tool item while calls remain open is rejected.
-                let role = io.get("role").and_then(Value::as_str);
-                if !open_calls.is_empty() && role != Some("assistant") {
+                // Interleaved assistant text while open_calls is non-empty is allowed (preserved in replay order);
+                // any other non-tool item (including input_text/input_image/input_file that replay as user) is rejected.
+                if !open_calls.is_empty()
+                    && effective_responses_message_role(etype, io) != "assistant"
+                {
                     return Err(GatewayFault::bad_request("PENDING_TOOL_CALLS"));
                 }
             }
@@ -497,7 +560,6 @@ pub fn build_turn_messages_with_namespaces(
         Some(Value::String(s)) => out.push(json!({ "role": "user", "content": s })),
         Some(Value::Array(items)) => {
             let mut pending_tool_images: Vec<Value> = Vec::new();
-            let mut open_call_ids: HashSet<String> = HashSet::new();
             let flush_tool_images = |out: &mut Vec<Value>, imgs: &mut Vec<Value>| {
                 if !imgs.is_empty() {
                     out.push(json!({
@@ -530,7 +592,6 @@ pub fn build_turn_messages_with_namespaces(
                             .and_then(Value::as_str)
                             .and_then(|ns| lookup_namespace_alias(identities, ns, raw_name))
                             .unwrap_or(raw_name);
-                        open_call_ids.insert(call_id.to_string());
                         let call_obj = if etype == Some("custom_tool_call") {
                             let input_val = item
                                 .get("input")
@@ -556,14 +617,10 @@ pub fn build_turn_messages_with_namespaces(
                         };
                         if let Some(last) = out.last_mut().and_then(Value::as_object_mut)
                             && last.get("role").and_then(Value::as_str) == Some("assistant")
-                        {
-                            if let Some(arr) =
+                            && let Some(arr) =
                                 last.get_mut("tool_calls").and_then(Value::as_array_mut)
-                            {
-                                arr.push(call_obj);
-                            } else {
-                                last.insert("tool_calls".into(), json!([call_obj]));
-                            }
+                        {
+                            arr.push(call_obj);
                         } else {
                             out.push(json!({
                                 "role": "assistant",
@@ -574,7 +631,6 @@ pub fn build_turn_messages_with_namespaces(
                     }
                     Some("function_call_output" | "custom_tool_call_output") => {
                         let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
-                        open_call_ids.remove(call_id);
                         let mut item_image_idx = 0usize;
                         let output = match item.get("output") {
                             Some(Value::String(s)) => s.clone(),
@@ -619,26 +675,7 @@ pub fn build_turn_messages_with_namespaces(
                             .or_else(|| item.get("text"))
                             .cloned()
                             .unwrap_or_else(|| Value::String(String::new()));
-                        if role == "assistant"
-                            && !open_call_ids.is_empty()
-                            && let Some(last) = out.last_mut().and_then(Value::as_object_mut)
-                            && last.get("role").and_then(Value::as_str) == Some("assistant")
-                            && let (Some(prev), Some(next)) = (
-                                last.get("content").and_then(Value::as_str),
-                                content.as_str(),
-                            )
-                        {
-                            let joined = if prev.is_empty() {
-                                next.to_string()
-                            } else if next.is_empty() {
-                                prev.to_string()
-                            } else {
-                                format!("{prev}\n{next}")
-                            };
-                            last.insert("content".into(), Value::String(joined));
-                        } else {
-                            out.push(json!({ "role": role, "content": content }));
-                        }
+                        out.push(json!({ "role": role, "content": content }));
                     }
                 }
             }

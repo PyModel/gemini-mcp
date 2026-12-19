@@ -1,9 +1,9 @@
 //! Fair per-owner round-robin concurrency admission queue with priority tiers, direct
 //! `oneshot` handoff (no barging or cancel-swallowed wakeups), and graceful idle drain (`Wave 2`).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -16,7 +16,15 @@ pub const MAX_QUEUED_RAW_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum combined `active + queued` requests permitted to enqueue.
 pub const MAX_TOTAL_SOCKETS: u64 = 96;
 
-pub(crate) type DispatchPredicate = Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>;
+/// Request-scoped routing target evaluated by the admission dispatch predicate.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DispatchTarget {
+    pub model: Option<String>,
+    pub bound_accounts: Option<BTreeSet<String>>,
+    pub forced_account: Option<String>,
+}
+
+pub(crate) type DispatchPredicate = Arc<dyn Fn(&DispatchTarget) -> bool + Send + Sync>;
 
 /// Owned active-request slot guard that stays alive for the duration of a request/stream
 /// and hands its slot directly to the next queued waiter (or decrements `active`) on drop.
@@ -48,7 +56,7 @@ impl Drop for OwnedActiveGuard {
 struct Waiter {
     id: u64,
     raw_bytes: usize,
-    model: Option<String>,
+    target: DispatchTarget,
     tx: oneshot::Sender<OwnedActiveGuard>,
 }
 
@@ -125,6 +133,8 @@ struct QueueState {
     next_id: u64,
     total_pending: u64,
     queued_bytes: usize,
+    configured_cap: Option<u64>,
+    queue_disabled: bool,
     high: RoundRobinTier,
     normal: RoundRobinTier,
 }
@@ -164,6 +174,7 @@ struct AdmissionInner {
     total_queued: AtomicU64,
     total_timed_out: AtomicU64,
     total_rejected_full: AtomicU64,
+    total_rejected_drained: AtomicU64,
     total_cancelled_while_queued: AtomicU64,
     shutting_down: Arc<AtomicBool>,
     max_concurrent: AtomicU64,
@@ -190,6 +201,7 @@ impl AdmissionInner {
             total_queued: AtomicU64::new(0),
             total_timed_out: AtomicU64::new(0),
             total_rejected_full: AtomicU64::new(0),
+            total_rejected_drained: AtomicU64::new(0),
             total_cancelled_while_queued: AtomicU64::new(0),
             shutting_down: Arc::new(AtomicBool::new(false)),
             max_concurrent: AtomicU64::new(1),
@@ -213,7 +225,7 @@ impl AdmissionInner {
                 if w.tx.is_closed() {
                     return true;
                 }
-                dispatch_pred.as_ref().is_none_or(|f| f(w.model.as_deref()))
+                dispatch_pred.as_ref().is_none_or(|f| f(&w.target))
             }) else {
                 break;
             };
@@ -251,7 +263,7 @@ impl AdmissionInner {
                 if w.tx.is_closed() {
                     return true;
                 }
-                dispatch_pred.as_ref().is_none_or(|f| f(w.model.as_deref()))
+                dispatch_pred.as_ref().is_none_or(|f| f(&w.target))
             }) {
                 self.pending_queue
                     .store(state.total_pending, Ordering::Release);
@@ -317,6 +329,18 @@ impl Drop for WaiterCleanup<'_> {
     }
 }
 
+/// Weak handle to [`AdmissionQueue`] for breaking `AccountPool` callback ownership cycles.
+#[derive(Debug, Clone)]
+pub(crate) struct WeakAdmissionQueue(Weak<AdmissionInner>);
+
+impl WeakAdmissionQueue {
+    pub(crate) fn pump(&self) {
+        if let Some(inner) = self.0.upgrade() {
+            AdmissionQueue { inner }.pump();
+        }
+    }
+}
+
 /// Cloneable fair per-owner admission queue.
 #[derive(Debug, Clone)]
 pub struct AdmissionQueue {
@@ -350,14 +374,22 @@ impl AdmissionQueue {
         }
     }
 
+    #[must_use]
+    pub(crate) fn downgrade(&self) -> WeakAdmissionQueue {
+        WeakAdmissionQueue(Arc::downgrade(&self.inner))
+    }
+
     /// Attempts to dispatch any queued waiters whose model now has capacity.
     pub(crate) fn pump(&self) {
-        let cap = self.inner.max_concurrent.load(Ordering::Acquire).max(1);
         let mut state = self
             .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cap = state
+            .configured_cap
+            .unwrap_or_else(|| self.inner.max_concurrent.load(Ordering::Acquire))
+            .max(1);
         self.inner.dispatch_waiters_locked(&mut state, cap);
     }
 
@@ -371,6 +403,11 @@ impl AdmissionQueue {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.inner.shutting_down.store(true, Ordering::Release);
             let list = state.drain_all();
+            let live = u64::try_from(list.iter().filter(|w| !w.tx.is_closed()).count())
+                .unwrap_or(u64::MAX);
+            self.inner
+                .total_rejected_drained
+                .fetch_add(live, Ordering::Relaxed);
             self.inner.pending_queue.store(0, Ordering::Release);
             self.inner.queued_bytes.store(0, Ordering::Release);
             list
@@ -387,9 +424,16 @@ impl AdmissionQueue {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.configured_cap = Some(cap);
+            state.queue_disabled = queue_wait_ms == 0;
             self.inner.max_concurrent.store(cap, Ordering::Release);
             if queue_wait_ms == 0 {
                 let list = state.drain_all();
+                let live = u64::try_from(list.iter().filter(|w| !w.tx.is_closed()).count())
+                    .unwrap_or(u64::MAX);
+                self.inner
+                    .total_rejected_drained
+                    .fetch_add(live, Ordering::Relaxed);
                 self.inner.pending_queue.store(0, Ordering::Release);
                 self.inner.queued_bytes.store(0, Ordering::Release);
                 list
@@ -412,6 +456,7 @@ impl AdmissionQueue {
             "totalQueued": self.inner.total_queued.load(Ordering::Relaxed),
             "totalTimedOut": self.inner.total_timed_out.load(Ordering::Relaxed),
             "totalRejectedFull": self.inner.total_rejected_full.load(Ordering::Relaxed),
+            "totalRejectedDrained": self.inner.total_rejected_drained.load(Ordering::Relaxed),
             "totalCancelledWhileQueued": self.inner.total_cancelled_while_queued.load(Ordering::Relaxed),
         })
     }
@@ -419,13 +464,16 @@ impl AdmissionQueue {
     /// Attempts to acquire a slot immediately without waiting or barging ahead of queued callers.
     #[must_use]
     pub(crate) fn try_acquire_now(&self, max_concurrent: u64) -> Option<OwnedActiveGuard> {
-        let cap = max_concurrent.max(1);
+        let req_cap = max_concurrent.max(1);
         let mut state = self
             .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.inner.max_concurrent.store(cap, Ordering::Release);
+        let cap = state.configured_cap.unwrap_or(req_cap).max(1);
+        if state.configured_cap.is_none() {
+            self.inner.max_concurrent.store(cap, Ordering::Release);
+        }
         if self.inner.shutting_down.load(Ordering::Acquire) {
             return None;
         }
@@ -451,10 +499,10 @@ impl AdmissionQueue {
         queue_wait_ms: u64,
         queue_max_pending: u64,
     ) -> Result<OwnedActiveGuard, GatewayFault> {
-        self.acquire_with(
+        self.acquire_with_target(
             owner,
             0,
-            None,
+            DispatchTarget::default(),
             max_concurrent,
             queue_wait_ms,
             queue_max_pending,
@@ -472,21 +520,48 @@ impl AdmissionQueue {
         queue_wait_ms: u64,
         queue_max_pending: u64,
     ) -> Result<OwnedActiveGuard, GatewayFault> {
-        let cap = max_concurrent.max(1);
+        self.acquire_with_target(
+            owner,
+            raw_bytes,
+            DispatchTarget {
+                model,
+                ..DispatchTarget::default()
+            },
+            max_concurrent,
+            queue_wait_ms,
+            queue_max_pending,
+        )
+        .await
+    }
+
+    /// Routing-scope-aware non-HoL admission with `16 MiB` queued raw-byte cap and `active + queued <= 96`.
+    pub(crate) async fn acquire_with_target(
+        &self,
+        owner: &str,
+        raw_bytes: usize,
+        target: DispatchTarget,
+        max_concurrent: u64,
+        queue_wait_ms: u64,
+        queue_max_pending: u64,
+    ) -> Result<OwnedActiveGuard, GatewayFault> {
+        let req_cap = max_concurrent.max(1);
         let (waiter_id, rx) = {
             let mut state = self
                 .inner
                 .state
                 .lock()
                 .map_err(|_| GatewayFault::new("INTERNAL_ERROR", 500))?;
-            self.inner.max_concurrent.store(cap, Ordering::Release);
+            let cap = state.configured_cap.unwrap_or(req_cap).max(1);
+            if state.configured_cap.is_none() {
+                self.inner.max_concurrent.store(cap, Ordering::Release);
+            }
             if self.inner.shutting_down.load(Ordering::Acquire) {
                 return Err(shutdown_fault());
             }
             self.inner.dispatch_waiters_locked(&mut state, cap);
             let active = self.inner.active.load(Ordering::Acquire);
             let pred = self.inner.pred_clone();
-            let model_dispatchable = pred.as_ref().is_none_or(|f| f(model.as_deref()));
+            let model_dispatchable = pred.as_ref().is_none_or(|f| f(&target));
             if active < cap && model_dispatchable {
                 self.inner.active.fetch_add(1, Ordering::AcqRel);
                 return Ok(OwnedActiveGuard::new(Arc::clone(&self.inner)));
@@ -494,6 +569,7 @@ impl AdmissionQueue {
             let fits_sockets = active.saturating_add(state.total_pending) < MAX_TOTAL_SOCKETS;
             let fits_bytes = state.queued_bytes.saturating_add(raw_bytes) <= MAX_QUEUED_RAW_BYTES;
             if queue_wait_ms == 0
+                || state.queue_disabled
                 || state.total_pending >= queue_max_pending
                 || !fits_sockets
                 || !fits_bytes
@@ -511,7 +587,7 @@ impl AdmissionQueue {
                 Waiter {
                     id,
                     raw_bytes,
-                    model,
+                    target,
                     tx,
                 },
             );
@@ -585,7 +661,7 @@ mod tests {
     #[tokio::test]
     async fn non_hol_dispatch_predicate_allows_ready_model_past_blocked_waiter() {
         let q = AdmissionQueue::new();
-        q.set_dispatch_predicate(Arc::new(|model| model != Some("blocked-model")));
+        q.set_dispatch_predicate(Arc::new(|t| t.model.as_deref() != Some("blocked-model")));
         let q_blocked = q.clone();
         let blocked = tokio::spawn(async move {
             q_blocked

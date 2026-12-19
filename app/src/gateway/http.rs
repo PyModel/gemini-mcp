@@ -56,7 +56,7 @@ pub use cors::CorsConfig;
 pub use helpers::{ApiPathAlias, resolve_api_alias};
 use helpers::{
     BODY_READ_TIMEOUT, InFlightBodyTracker, MIN_IN_FLIGHT_BODY_CAP_BYTES, bytes_response,
-    has_bad_uri_encoding, read_json_object_with_options,
+    has_bad_uri_encoding, read_json_object_with_len_and_options, read_json_object_with_options,
 };
 pub(super) use helpers::{
     empty_response, fault_response_headers, json_response, json_response_owned, only_keys,
@@ -175,21 +175,7 @@ impl GatewayApp {
         );
         let store_arc = Arc::new(Mutex::new(store));
         let metrics = GatewayMetrics::default();
-        {
-            let store_pred = Arc::clone(&store_arc);
-            let pool_pred = pool.clone();
-            metrics
-                .admission
-                .set_dispatch_predicate(Arc::new(move |model| {
-                    // Non-blocking try_lock prevents any lock-order cycle if a caller holds `store`.
-                    match store_pred.try_lock() {
-                        Ok(s) => pool_pred.has_dispatchable_account(&s, model),
-                        Err(_) => true,
-                    }
-                }));
-            let adm_cb = metrics.admission.clone();
-            pool.set_capacity_callback(Arc::new(move || adm_cb.pump()));
-        }
+        wire_admission_pool(&store_arc, &pool, &metrics);
         Self {
             store: store_arc,
             security: Mutex::new(security),
@@ -389,19 +375,7 @@ impl GatewayApp {
             sessions: crate::gateway::session_affinity::SessionAffinityTable::new(),
             quota_jobs: crate::gateway::quota_jobs::QuotaJobManager::new(),
         };
-        {
-            let store_pred = Arc::clone(&app.store);
-            let pool_pred = app.pool.clone();
-            app.metrics
-                .admission
-                .set_dispatch_predicate(Arc::new(move |model| match store_pred.try_lock() {
-                    Ok(s) => pool_pred.has_dispatchable_account(&s, model),
-                    Err(_) => true,
-                }));
-            let adm_cb = app.metrics.admission.clone();
-            app.pool
-                .set_capacity_callback(Arc::new(move || adm_cb.pump()));
-        }
+        wire_admission_pool(&app.store, &app.pool, &app.metrics);
         Ok(app)
     }
 
@@ -415,6 +389,24 @@ impl GatewayApp {
         distinguish_non_object: bool,
     ) -> Result<Value, GatewayFault> {
         read_json_object_with_options(
+            headers,
+            body,
+            limit,
+            distinguish_non_object,
+            self.body_read_timeout,
+            Some(&self.in_flight_body),
+        )
+        .await
+    }
+
+    pub(in crate::gateway) async fn read_json_body_with_len(
+        &self,
+        headers: &axum::http::HeaderMap,
+        body: &mut Option<Body>,
+        limit: usize,
+        distinguish_non_object: bool,
+    ) -> Result<(Value, usize), GatewayFault> {
+        read_json_object_with_len_and_options(
             headers,
             body,
             limit,
@@ -581,28 +573,21 @@ impl GatewayApp {
         self.metrics.wait_idle().await;
     }
 
-    pub(crate) async fn acquire_concurrency_slot(
-        &self,
-        owner: &str,
-    ) -> Result<OwnedActiveGuard, GatewayFault> {
-        self.acquire_concurrency_slot_for(owner, 0, None).await
-    }
-
     pub(crate) async fn acquire_concurrency_slot_for(
         &self,
         owner: &str,
         raw_bytes: usize,
-        model: Option<&str>,
+        target: crate::gateway::admission::DispatchTarget,
     ) -> Result<OwnedActiveGuard, GatewayFault> {
         let s = self.store.lock()?.settings();
         let eff_wait = s.queue_wait_ms.min(s.timeout_ms);
         let guard = self
             .metrics
             .admission
-            .acquire_with(
+            .acquire_with_target(
                 owner,
                 raw_bytes,
-                model.map(str::to_string),
+                target,
                 s.max_concurrent,
                 eff_wait,
                 s.queue_max_pending,
@@ -911,4 +896,24 @@ impl GatewayApp {
 
         Err(GatewayFault::new("ENDPOINT_NOT_FOUND", 404))
     }
+}
+
+fn wire_admission_pool(
+    store: &Arc<Mutex<StateStore>>,
+    pool: &AccountPool,
+    metrics: &GatewayMetrics,
+) {
+    let store_pred = Arc::clone(store);
+    let pool_pred = pool.clone();
+    metrics
+        .admission
+        .set_dispatch_predicate(Arc::new(move |target| {
+            // Non-blocking try_lock prevents any lock-order cycle if a caller holds `store`.
+            match store_pred.try_lock() {
+                Ok(s) => pool_pred.has_dispatchable_account_for(&s, target),
+                Err(_) => true,
+            }
+        }));
+    let adm_weak = metrics.admission.downgrade();
+    pool.set_capacity_callback(Arc::new(move || adm_weak.pump()));
 }

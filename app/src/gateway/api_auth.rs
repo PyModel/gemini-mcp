@@ -117,7 +117,11 @@ impl ApiGrant {
 
     /// `base` narrowed to the key's bound accounts.
     pub(crate) fn pool(&self, base: &AccountPool) -> AccountPool {
-        base.restricted_to(self.key.as_ref().and_then(|k| k.bound_account_ids.as_ref()))
+        base.restricted_to(self.bound_account_ids())
+    }
+
+    pub(crate) fn bound_account_ids(&self) -> Option<&std::collections::BTreeSet<String>> {
+        self.key.as_ref().and_then(|k| k.bound_account_ids.as_ref())
     }
 }
 

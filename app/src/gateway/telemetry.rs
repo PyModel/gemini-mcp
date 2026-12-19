@@ -344,6 +344,7 @@ pub struct TelemetryStore {
     by_account: BTreeMap<String, AccountStats>,
     account_lru: VecDeque<String>,
     forgotten_accounts: std::collections::HashSet<String>,
+    forgotten_order: VecDeque<String>,
     audit_seq: u64,
     /// Canned upstream replies treated as failures, by class. Counters, not samples, so an
     /// outage cannot evict other telemetry.
@@ -369,6 +370,7 @@ impl TelemetryStore {
             by_account: BTreeMap::new(),
             account_lru: VecDeque::new(),
             forgotten_accounts: std::collections::HashSet::new(),
+            forgotten_order: VecDeque::new(),
             audit_seq: 0,
             generic_replies: BTreeMap::new(),
         }
@@ -421,7 +423,6 @@ impl TelemetryStore {
                 .is_none_or(|s| Self::account_total_in_flight(s) == 0)
         {
             self.by_account.remove(account_id);
-            self.forgotten_accounts.remove(account_id);
             if let Some(pos) = self.account_lru.iter().position(|id| id == account_id) {
                 self.account_lru.remove(pos);
             }
@@ -429,10 +430,19 @@ impl TelemetryStore {
     }
 
     /// Removes per-account telemetry immediately if idle, or defers deletion until all in-flight
-    /// requests on `account_id` finish (preserving gateway-wide `by_model` totals).
+    /// requests on `account_id` finish (preserving gateway-wide `by_model` totals). Keeps a
+    /// bounded tombstone so late unary completions never recreate deleted account stats.
     pub fn forget_account(&mut self, account_id: &str) {
         if account_id.is_empty() {
             return;
+        }
+        if self.forgotten_accounts.insert(account_id.to_string()) {
+            self.forgotten_order.push_back(account_id.to_string());
+            while self.forgotten_order.len() > MAX_TELEMETRY_ACCOUNTS {
+                if let Some(oldest) = self.forgotten_order.pop_front() {
+                    self.forgotten_accounts.remove(&oldest);
+                }
+            }
         }
         if self
             .by_account
@@ -440,12 +450,9 @@ impl TelemetryStore {
             .is_none_or(|s| Self::account_total_in_flight(s) == 0)
         {
             self.by_account.remove(account_id);
-            self.forgotten_accounts.remove(account_id);
             if let Some(pos) = self.account_lru.iter().position(|id| id == account_id) {
                 self.account_lru.remove(pos);
             }
-        } else {
-            self.forgotten_accounts.insert(account_id.to_string());
         }
     }
 
@@ -491,12 +498,19 @@ impl TelemetryStore {
         if account_id.is_empty() {
             return;
         }
-        let acct = self.account_entry_mut(account_id);
-        let entry = acct.by_model.entry(model.to_string()).or_default();
         if delta > 0 {
+            if self.forgotten_accounts.contains(account_id) {
+                return;
+            }
+            let acct = self.account_entry_mut(account_id);
+            let entry = acct.by_model.entry(model.to_string()).or_default();
             entry.in_flight = entry.in_flight.saturating_add(1);
         } else {
-            entry.in_flight = entry.in_flight.saturating_sub(1);
+            if let Some(acct) = self.by_account.get_mut(account_id)
+                && let Some(entry) = acct.by_model.get_mut(model)
+            {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
+            }
             self.maybe_cleanup_forgotten(account_id);
         }
     }
@@ -545,6 +559,7 @@ impl TelemetryStore {
         }
         if let Some(ref acct_id) = sample.account_id
             && !acct_id.is_empty()
+            && !self.forgotten_accounts.contains(acct_id)
         {
             let entry = self.account_entry_mut(acct_id);
             entry.requests = entry.requests.saturating_add(1);

@@ -177,7 +177,7 @@ fn collect_per_tier_quota(accounts: &[Value]) -> (usize, usize, Vec<TierQuotaSum
                 }
             }
             if let Some(rows) = rows {
-                let mut seen_for_acct = std::collections::BTreeSet::new();
+                let mut acct_windows: BTreeMap<String, f64> = BTreeMap::new();
                 for row in rows {
                     let Some(raw_pct) = row.get("providerPercent").and_then(Value::as_f64) else {
                         continue;
@@ -196,11 +196,15 @@ fn collect_per_tier_quota(accounts: &[Value]) -> (usize, usize, Vec<TierQuotaSum
                     };
                     let raw_label = row.get("label").and_then(Value::as_str).unwrap_or("");
                     let key = normalize_window_key(raw_label);
-                    if !seen_for_acct.insert(key.clone()) {
-                        continue;
-                    }
+                    acct_windows
+                        .entry(key)
+                        .and_modify(|v| *v = v.min(remaining))
+                        .or_insert(remaining);
+                }
+                for (key, remaining) in acct_windows {
                     if !win_map.contains_key(&key) {
-                        if win_map.len() >= MAX_WINDOWS_PER_TIER {
+                        let is_canonical = matches!(key.as_str(), "current usage" | "weekly limit");
+                        if !is_canonical && unknown_counter >= MAX_WINDOWS_PER_TIER {
                             continue;
                         }
                         let (label, sort_group) = match key.as_str() {
@@ -242,6 +246,7 @@ fn collect_per_tier_quota(accounts: &[Value]) -> (usize, usize, Vec<TierQuotaSum
 
         let mut aggs: Vec<WindowAgg> = win_map.into_values().collect();
         aggs.sort_by_key(|a| (a.sort_group, a.order));
+        aggs.truncate(MAX_WINDOWS_PER_TIER);
         let windows: Vec<Value> = aggs
             .into_iter()
             .filter(|a| a.count > 0)

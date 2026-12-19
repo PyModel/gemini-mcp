@@ -265,6 +265,22 @@ pub async fn probe_account_quota(
     }))
 }
 
+/// Persists a freshly probed `GetUsageInfo` snapshot into `state.json` after flushing any staged
+/// rotated refresh token.
+pub(crate) fn persist_account_quota(
+    store_mu: &Mutex<StateStore>,
+    accounts_mu: &Mutex<AccountManager>,
+    id: &str,
+    quota_val: Value,
+) -> Result<Value, GatewayFault> {
+    let mut store = store_mu.lock()?;
+    let mut accts = accounts_mu.lock()?;
+    flush_rotated_rt(&mut store, &mut accts, id)?;
+    // GetUsageInfo.user_tier is untrusted (reports TIER1 even for Free accounts);
+    // only GetUserStatus may populate official subscription tier.
+    accts.record_quota(&mut store, id, quota_val)
+}
+
 /// Calls live Google `GetUsageInfo` to retrieve current 5-hour & weekly usage percentages,
 /// refresh window timestamps, and unit budgets, persisting the snapshot into `state.json`.
 pub async fn fetch_account_quota(
@@ -275,12 +291,7 @@ pub async fn fetch_account_quota(
     id: &str,
 ) -> Result<Value, GatewayFault> {
     let quota_val = probe_account_quota(store_mu, accounts_mu, endpoints, env, id).await?;
-    let mut store = store_mu.lock()?;
-    let mut accts = accounts_mu.lock()?;
-    flush_rotated_rt(&mut store, &mut accts, id)?;
-    // GetUsageInfo.user_tier is untrusted (reports TIER1 even for Free accounts);
-    // only GetUserStatus may populate official subscription tier.
-    accts.record_quota(&mut store, id, quota_val)
+    persist_account_quota(store_mu, accounts_mu, id, quota_val)
 }
 
 /// Calls live Google `GetTermsOfServiceVersion` + `AcceptTermsOfService` for `id`,
@@ -554,11 +565,10 @@ impl AccountManager {
             fault.code.as_str(),
             "NATIVE_QUOTA_EXHAUSTED" | "NATIVE_QUOTA_INSUFFICIENT"
         );
-        let is_downgrade = fault.code == "MODEL_DOWNGRADE_REJECTED";
         let is_auth = fault.code == "NATIVE_PERMISSION_OR_AUTH";
         let is_terms = fault.code == "NATIVE_TERMS_REQUIRED";
         let is_transient = fault.code == "NATIVE_UPSTREAM_UNAVAILABLE";
-        if !is_quota && !is_downgrade && !is_auth && !is_terms && !is_transient {
+        if !is_quota && !is_auth && !is_terms && !is_transient {
             return Ok(());
         }
         let now = now_ms();
@@ -602,7 +612,7 @@ impl AccountManager {
                     "cooldownUntil".into(),
                     Value::from(now.saturating_add(300_000)),
                 );
-            } else if !is_downgrade {
+            } else {
                 let shift = u32::try_from(prev_fails.min(4)).unwrap_or(4);
                 let base_ms: u64 = if is_quota { 15_000 } else { 10_000 };
                 let cap_ms: u64 = if is_quota { 300_000 } else { 60_000 };
@@ -740,6 +750,8 @@ impl AccountManager {
             .and_then(|ms| ms.get(model))
             .is_some_and(|entry| {
                 entry.get("state").and_then(Value::as_str) == Some("verified")
+                    && entry.get("lastErrorCode").is_none()
+                    && entry.get("lastErrorAt").is_none()
                     && entry
                         .get("checkedAt")
                         .and_then(Value::as_u64)

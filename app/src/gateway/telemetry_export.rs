@@ -293,7 +293,10 @@ impl GatewayApp {
                 return Err(GatewayFault::new("KEY_NOT_FOUND", 404));
             };
             let allowed = rec.allowed_models.as_ref().is_none_or(|list| {
-                canonical_key_model(spec.id).is_some_and(|c| list.iter().any(|a| a == c))
+                canonical_key_model(spec.id).is_some_and(|c| {
+                    list.iter()
+                        .any(|a| canonical_key_model(a).unwrap_or(a.as_str()) == c)
+                })
             });
             Some((rec.clone(), allowed))
         } else {

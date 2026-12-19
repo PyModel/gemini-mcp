@@ -531,59 +531,6 @@ pub(crate) fn active_candidate_wire(
     .map_err(|_| GatewayFault::new("PROMPT_TOO_LARGE", 413))
 }
 
-/// Runs a same-account pre-output stream reopen, counting each attempted transport reopen and
-/// consuming any remaining transport retry budget if reopening fails transiently.
-/// Returns `None` if the downstream SSE client disconnected.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared pre-output transport/downgrade reopen loop"
-)]
-pub(crate) async fn reopen_stream_with_retry_budget(
-    rc: &StreamReopenCtx<'_>,
-    candidate: &CandidateAccount,
-    initial_wait: Duration,
-    is_transport_retry: bool,
-    wire_bytes: Bytes,
-    transport_retries: &mut usize,
-    backoff_round: &mut usize,
-    progress_budget: Duration,
-    progress_ceiling: Instant,
-    deadline: &mut Instant,
-) -> Option<Result<H2Stream, GatewayFault>> {
-    let mut wait = initial_wait;
-    loop {
-        if is_transport_retry {
-            *transport_retries += 1;
-            *deadline = refreshed_attempt_deadline(progress_budget, progress_ceiling);
-        }
-        let res =
-            sleep_and_reopen_stream(rc, candidate, wait, wire_bytes.clone(), *deadline).await?;
-        match res {
-            Ok(stream) => {
-                if !is_transport_retry {
-                    *backoff_round += 1;
-                }
-                return Some(Ok(stream));
-            }
-            Err(e) => {
-                if is_transport_retry && is_transient_transport_fault(&e) {
-                    crate::wire::h2_pool::evict_all_for_origin(rc.rpc_url);
-                    if let Some(next_wait) = transport_retry_delay(
-                        *transport_retries,
-                        MAX_SAME_ACCOUNT_TRANSPORT_RETRIES,
-                        progress_budget,
-                        progress_ceiling,
-                    ) {
-                        wait = next_wait;
-                        continue;
-                    }
-                }
-                return Some(Err(e));
-            }
-        }
-    }
-}
-
 /// Handles origin H2 eviction, bounded same-account retry sleep, and verified partial retention
 /// & fallback for a unary turn hit by a transient transport fault.
 #[expect(
@@ -734,6 +681,7 @@ pub(crate) fn apply_native_tool_metadata(
     observed_thinking_level: Option<u64>,
     resolved_mode: Option<u64>,
     yt_cleaned_up: Option<bool>,
+    revision_count: u32,
 ) -> Result<(), GatewayFault> {
     let annotations = tracker.verify_and_build_annotations_with_mode(
         &turn.content,
@@ -776,7 +724,7 @@ pub(crate) fn apply_native_tool_metadata(
             "googleToolReported": reported,
             "googleToolStatusCount": tracker.google_tool_status_count,
             "googleFinalInvocationCount": tracker.google_final_invocation_count,
-            "revisionCount": tracker.revision_count,
+            "revisionCount": revision_count,
             "structuredCitationCount": tracker.citations.len(),
             "structuredSourceCount": tracker.web_sources.len(),
             "mappedAnnotationCount": mapped_count,
@@ -791,7 +739,7 @@ pub(crate) fn apply_native_tool_metadata(
             "youtubeToolReported": true,
             "youtubeToolStatusCount": tracker.youtube_tool_status_count,
             "youtubeFinalInvocationCount": tracker.youtube_final_invocation_count,
-            "revisionCount": tracker.revision_count,
+            "revisionCount": revision_count,
             "conversationCleanedUp": yt_cleaned_up,
         }));
     }

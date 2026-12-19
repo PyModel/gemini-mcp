@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::gateway::account_meta::fetch_account_quota;
+use crate::gateway::account_meta::{
+    fetch_account_subscription, persist_account_quota, probe_account_quota,
+};
 use crate::gateway::accounts::AccountManager;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
@@ -64,6 +66,22 @@ struct AccountJobRow {
     account_id: String,
     status: String,
     reason: Option<String>,
+    quota: Option<Value>,
+    subscription: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+struct AccountRefreshInput {
+    id: String,
+    is_disabled: bool,
+    has_rt: bool,
+    needs_sub_refresh: bool,
+}
+
+#[derive(Debug, Clone)]
+struct WorkItem {
+    account_id: String,
+    refresh_subscription: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -89,11 +107,20 @@ impl QuotaBatchJob {
             .results
             .iter()
             .map(|r| {
-                json!({
-                    "accountId": r.account_id,
-                    "status": r.status,
-                    "reason": r.reason,
-                })
+                let mut obj = serde_json::Map::new();
+                obj.insert("accountId".into(), Value::String(r.account_id.clone()));
+                obj.insert("status".into(), Value::String(r.status.clone()));
+                obj.insert(
+                    "reason".into(),
+                    r.reason.clone().map_or(Value::Null, Value::String),
+                );
+                if let Some(ref q) = r.quota {
+                    obj.insert("quota".into(), q.clone());
+                }
+                if let Some(ref s) = r.subscription {
+                    obj.insert("subscription".into(), s.clone());
+                }
+                Value::Object(obj)
             })
             .collect();
         json!({
@@ -121,6 +148,7 @@ struct QuotaJobsState {
     order: VecDeque<String>,
     active_job_id: Option<String>,
     last_refreshed_at: BTreeMap<String, u64>,
+    cancel_tx: Option<tokio::sync::watch::Sender<Option<&'static str>>>,
     closed: bool,
 }
 
@@ -159,7 +187,6 @@ impl QuotaJobsState {
 #[derive(Debug, Clone, Default)]
 pub struct QuotaJobManager {
     state: Arc<Mutex<QuotaJobsState>>,
-    cancel_tx: Arc<Mutex<Option<tokio::sync::watch::Sender<Option<&'static str>>>>>,
 }
 
 impl QuotaJobManager {
@@ -170,7 +197,7 @@ impl QuotaJobManager {
 
     /// Cancels any active batch job with `QUOTA_CANCELLED` and rejects future starts.
     pub fn close(&self) {
-        {
+        let cancel_tx = {
             let mut st = self
                 .state
                 .lock()
@@ -182,10 +209,9 @@ impl QuotaJobManager {
             {
                 mark_job_aborted(job, "QUOTA_CANCELLED");
             }
-        }
-        if let Ok(mut tx_guard) = self.cancel_tx.lock()
-            && let Some(tx) = tx_guard.take()
-        {
+            st.cancel_tx.take()
+        };
+        if let Some(tx) = cancel_tx {
             let _ = tx.send(Some("QUOTA_CANCELLED"));
         }
     }
@@ -235,7 +261,61 @@ impl QuotaJobManager {
         env: EnvSnapshot,
     ) -> Result<Value, GatewayFault> {
         let now = now_ms();
-        let (job_id, response_json, work_items) = {
+        {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.closed {
+                return Err(GatewayFault::new("QUOTA_CANCELLED", 503));
+            }
+            st.prune(now);
+            if let Some(active_id) = st.active_job_id.clone()
+                && let Some(job) = st.jobs.get(&active_id)
+                && job.status == "running"
+            {
+                return Ok(json!({ "job": job.to_json(), "reused": true }));
+            }
+        }
+
+        // Snapshot account inputs under `store` and release before taking `self.state`
+        // to eliminate lock-order inversion with `/admin/api/overview`.
+        let account_inputs: Vec<AccountRefreshInput> = {
+            let store = store_arc.lock()?;
+            store
+                .data
+                .accounts
+                .iter()
+                .filter_map(|acc| {
+                    let id = acc.get("id").and_then(Value::as_str)?.to_string();
+                    let enabled = acc.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                    let disabled_status = acc
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("disabled"));
+                    let has_rt = acc
+                        .get("refreshToken")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty());
+                    let official_sub = acc.get("subscription").is_some_and(|sub| {
+                        sub.get("source").and_then(Value::as_str) == Some("official")
+                            && sub
+                                .get("tier")
+                                .and_then(Value::as_str)
+                                .is_some_and(|t| !t.trim().is_empty())
+                    });
+                    Some(AccountRefreshInput {
+                        id,
+                        is_disabled: !enabled || disabled_status,
+                        has_rt,
+                        needs_sub_refresh: !official_sub,
+                    })
+                })
+                .collect()
+        };
+
+        let is_manual = trigger == "manual";
+        let (job_id, response_json, work_items, cancel_rx) = {
             let mut st = self
                 .state
                 .lock()
@@ -251,61 +331,58 @@ impl QuotaJobManager {
                 return Ok(json!({ "job": job.to_json(), "reused": true }));
             }
 
-            let store = store_arc.lock()?;
             let mut rows = Vec::new();
             let mut work = Vec::new();
             let mut skipped = 0usize;
 
-            for acc in &store.data.accounts {
-                let Some(id) = acc.get("id").and_then(Value::as_str).map(str::to_string) else {
-                    continue;
-                };
-                let enabled = acc.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                let disabled_status = acc
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("disabled"));
-                if !enabled || disabled_status {
+            for acc in account_inputs {
+                if acc.is_disabled {
                     skipped += 1;
                     rows.push(AccountJobRow {
-                        account_id: id,
+                        account_id: acc.id,
                         status: "skipped".into(),
                         reason: Some("ACCOUNT_DISABLED".into()),
+                        quota: None,
+                        subscription: None,
                     });
                     continue;
                 }
-                let has_rt = acc
-                    .get("refreshToken")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty());
-                if !has_rt {
+                if !acc.has_rt {
                     skipped += 1;
                     rows.push(AccountJobRow {
-                        account_id: id,
+                        account_id: acc.id,
                         status: "skipped".into(),
                         reason: Some("ACCOUNT_LOGIN_REQUIRED".into()),
+                        quota: None,
+                        subscription: None,
                     });
                     continue;
                 }
-                if let Some(&last_ts) = st.last_refreshed_at.get(&id)
+                if let Some(&last_ts) = st.last_refreshed_at.get(&acc.id)
                     && now.saturating_sub(last_ts) < PER_ACCOUNT_THROTTLE_MS
                 {
                     skipped += 1;
                     rows.push(AccountJobRow {
-                        account_id: id,
+                        account_id: acc.id,
                         status: "skipped".into(),
                         reason: Some("QUOTA_REFRESH_THROTTLED".into()),
+                        quota: None,
+                        subscription: None,
                     });
                     continue;
                 }
                 rows.push(AccountJobRow {
-                    account_id: id.clone(),
+                    account_id: acc.id.clone(),
                     status: "queued".into(),
                     reason: None,
+                    quota: None,
+                    subscription: None,
                 });
-                work.push(id);
+                work.push(WorkItem {
+                    account_id: acc.id,
+                    refresh_subscription: is_manual || acc.needs_sub_refresh,
+                });
             }
-            drop(store);
 
             let job_id = new_quota_job_id();
             let total = rows.len();
@@ -332,28 +409,28 @@ impl QuotaJobManager {
             let snap = job.to_json();
             st.jobs.insert(job_id.clone(), job);
             st.order.push_back(job_id.clone());
-            if !immediate_done {
+            let rx = if immediate_done {
+                None
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
                 st.active_job_id = Some(job_id.clone());
-            }
+                st.cancel_tx = Some(tx);
+                Some(rx)
+            };
             st.prune(now);
-            (job_id, json!({ "job": snap, "reused": false }), work)
+            (job_id, json!({ "job": snap, "reused": false }), work, rx)
         };
 
         if let Ok(mut telem) = telemetry_arc.lock() {
             telem.record_audit("quota.batch.started", &format!("{job_id} ({trigger})"));
         }
 
-        if work_items.is_empty() {
+        let Some(rx) = cancel_rx else {
             if let Ok(mut telem) = telemetry_arc.lock() {
                 telem.record_audit("quota.batch.completed", &format!("{job_id} (0 queued)"));
             }
             return Ok(response_json);
-        }
-
-        let (tx, rx) = tokio::sync::watch::channel(None);
-        if let Ok(mut guard) = self.cancel_tx.lock() {
-            *guard = Some(tx);
-        }
+        };
 
         let mgr = self.clone();
         tokio::spawn(async move {
@@ -377,7 +454,7 @@ impl QuotaJobManager {
     async fn run_batch(
         self,
         job_id: String,
-        work_items: Vec<String>,
+        work_items: Vec<WorkItem>,
         store_arc: Arc<Mutex<StateStore>>,
         accounts_arc: Arc<Mutex<AccountManager>>,
         telemetry_arc: Arc<Mutex<TelemetryStore>>,
@@ -387,7 +464,7 @@ impl QuotaJobManager {
     ) {
         let sem = Arc::new(Semaphore::new(QUOTA_REFRESH_CONCURRENCY));
         let mut join_set: JoinSet<()> = JoinSet::new();
-        for acct_id in work_items {
+        for item in work_items {
             let sem_c = Arc::clone(&sem);
             let st_arc = Arc::clone(&self.state);
             let store_c = Arc::clone(&store_arc);
@@ -395,39 +472,67 @@ impl QuotaJobManager {
             let ep_c = endpoints.clone();
             let env_c = env.clone();
             let jid = job_id.clone();
+            let cancel_w = cancel_rx.clone();
             join_set.spawn(async move {
                 let Ok(_permit) = sem_c.acquire_owned().await else {
                     return;
                 };
-                update_row_status(&st_arc, &jid, &acct_id, "running", None);
-                let outcome =
-                    fetch_account_quota(&store_c, &accts_c, &ep_c, &env_c, &acct_id).await;
-                let (status, reason) = match outcome {
-                    Ok(quota_val) => {
-                        let ok = quota_val.get("status").and_then(Value::as_str) == Some("ok");
-                        let has_pct = quota_val
-                            .get("usageRows")
-                            .and_then(Value::as_array)
-                            .is_some_and(|rows| {
-                                rows.iter().any(|r| {
-                                    r.get("providerPercent")
-                                        .and_then(Value::as_f64)
-                                        .is_some_and(f64::is_finite)
-                                })
-                            })
-                            || quota_val
-                                .get("remainingPercent")
-                                .and_then(Value::as_f64)
-                                .is_some_and(f64::is_finite);
-                        if ok && has_pct {
-                            ("updated", None)
-                        } else {
-                            ("missing", Some("QUOTA_DATA_MISSING".to_string()))
+                if cancel_w.borrow().is_some() || !is_job_running(&st_arc, &jid) {
+                    return;
+                }
+                update_row_status(&st_arc, &jid, &item.account_id, "running", None);
+                let mut sub_opt = None;
+                if item.refresh_subscription {
+                    if let Ok(sub) = fetch_account_subscription(
+                        &store_c,
+                        &accts_c,
+                        &ep_c,
+                        &env_c,
+                        &item.account_id,
+                    )
+                    .await
+                    {
+                        sub_opt = Some(sub);
+                    }
+                    if cancel_w.borrow().is_some() || !is_job_running(&st_arc, &jid) {
+                        return;
+                    }
+                }
+                let probe_res =
+                    probe_account_quota(&store_c, &accts_c, &ep_c, &env_c, &item.account_id).await;
+                if cancel_w.borrow().is_some() || !is_job_running(&st_arc, &jid) {
+                    return;
+                }
+                let (status, reason, saved_quota) = match probe_res {
+                    Ok(raw_quota) => {
+                        let fresh_ok = quota_has_fresh_pct(&raw_quota);
+                        match persist_account_quota(&store_c, &accts_c, &item.account_id, raw_quota)
+                        {
+                            Ok(persisted) => {
+                                if fresh_ok {
+                                    ("updated", None, Some(persisted))
+                                } else {
+                                    (
+                                        "missing",
+                                        Some("QUOTA_DATA_MISSING".to_string()),
+                                        Some(persisted),
+                                    )
+                                }
+                            }
+                            Err(e) => ("failed", Some(e.code), None),
                         }
                     }
-                    Err(e) => ("failed", Some(e.code)),
+                    Err(e) => ("failed", Some(e.code), None),
                 };
-                finish_row(&st_arc, &jid, &acct_id, status, reason);
+                finish_row(
+                    &st_arc,
+                    &jid,
+                    &item.account_id,
+                    status,
+                    reason,
+                    saved_quota,
+                    sub_opt,
+                );
             });
         }
 
@@ -451,6 +556,7 @@ impl QuotaJobManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if st.active_job_id.as_deref() == Some(job_id.as_str()) {
                 st.active_job_id = None;
+                st.cancel_tx = None;
             }
             if let Some(job) = st.jobs.get_mut(&job_id) {
                 if let Some(reason) = abort_reason {
@@ -492,12 +598,42 @@ fn update_row_status(
     }
 }
 
+fn is_job_running(state: &Arc<Mutex<QuotaJobsState>>, job_id: &str) -> bool {
+    let st = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    !st.closed && st.jobs.get(job_id).is_some_and(|j| j.status == "running")
+}
+
+fn quota_has_fresh_pct(quota_val: &Value) -> bool {
+    let ok = quota_val.get("status").and_then(Value::as_str) == Some("ok");
+    if !ok {
+        return false;
+    }
+    quota_val
+        .get("usageRows")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter().any(|r| {
+                r.get("providerPercent")
+                    .and_then(Value::as_f64)
+                    .is_some_and(f64::is_finite)
+            })
+        })
+        || quota_val
+            .get("remainingPercent")
+            .and_then(Value::as_f64)
+            .is_some_and(f64::is_finite)
+}
+
 fn finish_row(
     state: &Arc<Mutex<QuotaJobsState>>,
     job_id: &str,
     account_id: &str,
     status: &str,
     reason: Option<String>,
+    quota: Option<Value>,
+    subscription: Option<Value>,
 ) {
     let now = now_ms();
     let mut st = state
@@ -512,6 +648,8 @@ fn finish_row(
     {
         row.status = status.to_string();
         row.reason = reason;
+        row.quota = quota;
+        row.subscription = subscription;
         job.completed = job.completed.saturating_add(1);
         match status {
             "updated" => job.updated = job.updated.saturating_add(1),

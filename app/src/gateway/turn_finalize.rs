@@ -609,6 +609,280 @@ pub(crate) fn record_completed_turn_account(
     }
 }
 
+/// Drains terminal HTTP/2 trailers on a unary turn, verifies strict gRPC status, captures any
+/// late `conversation_id`, and spawns detached idle cleanup when the stream exited idle without one.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "shared unary trailer drain and idle cleanup helper"
+)]
+pub(crate) async fn drain_and_verify_unary_trailers(
+    mut stream: crate::wire::transport::H2Stream,
+    buf: &mut bytes::BytesMut,
+    hit_eof: bool,
+    exited_via_idle: bool,
+    use_temp: bool,
+    candidate_finished: bool,
+    final_text: &str,
+    completed: &mut bool,
+    stream_err: &mut Option<GatewayFault>,
+    bg_cleanup: &mut Option<crate::gateway::media_turn::BackgroundCleanupGuard>,
+) {
+    let mut tail = if !use_temp && !hit_eof {
+        std::mem::take(buf)
+    } else {
+        bytes::BytesMut::new()
+    };
+    let trailer_res = if hit_eof {
+        stream.trailers().await
+    } else if *completed && !exited_via_idle {
+        stream
+            .drain_terminal_trailers_with_tail(
+                crate::gateway::provider::TERMINAL_TRAILER_DRAIN_TIMEOUT,
+                (!use_temp).then_some(&mut tail),
+            )
+            .await
+    } else {
+        Ok(None)
+    };
+    if !use_temp
+        && let Some(guard) = bg_cleanup.as_mut()
+        && !guard.has_cid()
+        && let Some(cid) = crate::wire::robin::extract_conversation_id_from_grpc_bytes(&tail)
+    {
+        guard.arm(cid);
+    }
+    match trailer_res {
+        Ok(trailers) => {
+            match crate::gateway::provider::extract_grpc_status_strict(
+                &stream.headers,
+                trailers.as_ref(),
+            ) {
+                Ok(Some(code)) if code != 0 => {
+                    let msg = crate::gateway::provider::extract_grpc_message(
+                        &stream.headers,
+                        trailers.as_ref(),
+                    );
+                    *stream_err = Some(crate::gateway::provider::map_grpc_status_with_message(
+                        code,
+                        msg.as_deref(),
+                    ));
+                }
+                Ok(_) => {
+                    if hit_eof && candidate_finished && !final_text.is_empty() {
+                        *completed = true;
+                    }
+                }
+                Err(e) => *stream_err = Some(e),
+            }
+        }
+        Err(e) => *stream_err = Some(e),
+    }
+    if exited_via_idle
+        && !use_temp
+        && let Some(guard) = bg_cleanup.take()
+        && !guard.has_cid()
+    {
+        crate::gateway::media_turn::spawn_detached_idle_cid_cleanup(stream, tail, guard);
+    }
+}
+
+/// Drains terminal HTTP/2 trailers on a streaming turn while capturing any late `conversation_id`.
+pub(crate) async fn drain_stream_trailers_observing_cid(
+    h2_stream: &mut crate::wire::transport::H2Stream,
+    buf: &mut bytes::BytesMut,
+    hit_eof: bool,
+    drain_completed: bool,
+    temporary_chat: bool,
+    conv_id: &mut Option<String>,
+) -> Result<Option<http::HeaderMap>, GatewayFault> {
+    let mut tail = if !temporary_chat && !hit_eof {
+        std::mem::take(buf)
+    } else {
+        bytes::BytesMut::new()
+    };
+    let res = if hit_eof {
+        h2_stream.trailers().await
+    } else if drain_completed {
+        h2_stream
+            .drain_terminal_trailers_with_tail(
+                crate::gateway::provider::TERMINAL_TRAILER_DRAIN_TIMEOUT,
+                (!temporary_chat).then_some(&mut tail),
+            )
+            .await
+    } else {
+        Ok(None)
+    };
+    if !temporary_chat
+        && conv_id.is_none()
+        && let Some(cid) = crate::wire::robin::extract_conversation_id_from_grpc_bytes(&tail)
+    {
+        *conv_id = Some(cid);
+    }
+    res
+}
+
+/// Drains terminal HTTP/2 trailers on a streaming turn, validates strict gRPC status, evicts
+/// stale media cache keys if rejected before output, and captures any late `conversation_id`.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "internal streaming trailer verifier"
+)]
+pub(crate) async fn drain_and_verify_stream_trailers(
+    h2_stream: &mut crate::wire::transport::H2Stream,
+    buf: &mut bytes::BytesMut,
+    hit_eof: bool,
+    drain_completed: bool,
+    temporary_chat: bool,
+    candidate_finished: bool,
+    final_text: &str,
+    accounts_mu: &std::sync::Arc<Mutex<AccountManager>>,
+    used_cached_keys: &mut Vec<crate::gateway::media_upload::ScottyCacheKey>,
+    completed: &mut bool,
+    stream_err: &mut Option<GatewayFault>,
+    cleanup_guard: &mut crate::gateway::media_turn::BackgroundCleanupGuard,
+) {
+    let mut conv_id = None;
+    let trailer_res = drain_stream_trailers_observing_cid(
+        h2_stream,
+        buf,
+        hit_eof,
+        drain_completed,
+        temporary_chat,
+        &mut conv_id,
+    )
+    .await;
+    if let Some(cid) = conv_id {
+        cleanup_guard.arm(cid);
+    }
+    match trailer_res {
+        Ok(trailers) => {
+            match crate::gateway::provider::extract_grpc_status_strict(
+                &h2_stream.headers,
+                trailers.as_ref(),
+            ) {
+                Ok(Some(code)) if code != 0 => {
+                    let msg = crate::gateway::provider::extract_grpc_message(
+                        &h2_stream.headers,
+                        trailers.as_ref(),
+                    );
+                    let fault = crate::gateway::provider::map_grpc_status_with_message(
+                        code,
+                        msg.as_deref(),
+                    );
+                    if final_text.is_empty()
+                        && !used_cached_keys.is_empty()
+                        && crate::gateway::media_upload::is_stale_blob_rejection(&fault.code)
+                        && let Ok(accts) = accounts_mu.lock()
+                    {
+                        accts.blob_cache().evict_keys(used_cached_keys);
+                        used_cached_keys.clear();
+                    }
+                    *stream_err = Some(fault);
+                }
+                Ok(_) => {
+                    if hit_eof && candidate_finished && !final_text.is_empty() {
+                        *completed = true;
+                    }
+                }
+                Err(e) => *stream_err = Some(e),
+            }
+        }
+        Err(e) => *stream_err = Some(e),
+    }
+}
+
+/// Populates `incomplete`, `incomplete_details` (preserving `"upstream_stream_closed_early"` as
+/// `reason` and adding `"code"`), and `output_error` on a partial-fallback turn.
+pub(crate) fn apply_partial_fallback_turn(
+    turn: &mut TurnResult,
+    partial_err: Option<&GatewayFault>,
+    include_output_error: bool,
+) {
+    turn.incomplete = true;
+    if let Some(pe) = partial_err {
+        turn.incomplete_details = Some(json!({
+            "reason": "upstream_stream_closed_early",
+            "code": pe.code,
+        }));
+        if include_output_error {
+            turn.output_error = pe.to_error_payload().get("error").cloned();
+        }
+    } else {
+        turn.incomplete_details = Some(json!({ "reason": "upstream_stream_closed_early" }));
+    }
+}
+
+pub(crate) fn sum_stream_retries(counts: &[usize]) -> u64 {
+    u64::try_from(counts.iter().copied().fold(0usize, usize::saturating_add)).unwrap_or(u64::MAX)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "internal post-stream turn resolver"
+)]
+pub(crate) fn resolve_stream_turn_result(
+    stream_err: Option<GatewayFault>,
+    pre_finalized_turn: Option<TurnResult>,
+    effective_final: &str,
+    thought: Option<&str>,
+    completed: bool,
+    declared_schemas: &BTreeMap<String, Value>,
+    tool_nonce: Option<&str>,
+    normalized: &NormalizedChatRequest,
+    prompt_chars: usize,
+    splice_mode: bool,
+    emitted_text: &str,
+    partial_fallback: bool,
+    partial_err: Option<&GatewayFault>,
+    include_partial_err: bool,
+) -> Result<TurnResult, GatewayFault> {
+    if let Some(err) = stream_err {
+        return Err(err);
+    }
+    let mut turn = match pre_finalized_turn {
+        Some(t) => t,
+        None => finalize_turn_result(
+            effective_final,
+            thought,
+            completed,
+            declared_schemas,
+            tool_nonce,
+            normalized,
+            prompt_chars,
+        )?,
+    };
+    if splice_mode && !emitted_text.is_empty() {
+        emitted_text.clone_into(&mut turn.content);
+    }
+    if partial_fallback {
+        apply_partial_fallback_turn(&mut turn, partial_err, include_partial_err);
+    }
+    Ok(turn)
+}
+
+/// Persists per-account/per-model failure metadata and records ephemeral provider failure stats.
+pub(crate) fn record_stream_account_failure(
+    store_mu: &std::sync::Arc<Mutex<StateStore>>,
+    accounts_mu: &std::sync::Arc<Mutex<AccountManager>>,
+    pool: &AccountPool,
+    account_id: &str,
+    model_id: &str,
+    err: &GatewayFault,
+) {
+    crate::gateway::provider::record_account_turn_failure_for_model(
+        store_mu,
+        accounts_mu,
+        account_id,
+        model_id,
+        err,
+    );
+    pool.stats()
+        .record_provider_failure(account_id, model_id, err);
+}
+
 #[cfg(test)]
 mod tests {
     use crate::gateway::provider_pool::map_grpc_status_with_message;

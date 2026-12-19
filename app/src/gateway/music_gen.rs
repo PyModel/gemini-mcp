@@ -293,294 +293,330 @@ pub async fn execute_music_generation_with_limit(
     let mut last_err = GatewayFault::new("NO_AVAILABLE_ACCOUNTS", 503);
     let mut prev_failed: Option<(String, String)> = None;
 
-    for candidate in candidates.iter().take(max_accounts) {
-        let _acct_slot = pool.acquire_account_slot(&candidate.id);
-        if remaining_budget(deadline).is_err() {
-            let d = MediaDiagnostics::new();
-            return Err(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504)
-                .with_public_message(format_media_timeout_message("music", &d))
-                .with_media_diagnostics(d.snapshot()));
-        }
-        if let Some((from_id, reason)) = prev_failed.take()
-            && from_id != candidate.id
-            && let Some(telem) = telemetry_mu
-        {
-            telem
-                .lock()?
-                .record_failover(&from_id, &candidate.id, &reason, "music_gen");
-        }
+    let selected: Vec<&_> = candidates.iter().take(max_accounts).collect();
+    let mut tried_failed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut saw_busy_ever = false;
+    let mut any_attempted = false;
 
-        let attempt_res: Result<GeneratedMusic, GatewayFault> = async {
-            let mut diag = MediaDiagnostics::new();
-            diag.set_phase(MediaPhase::Open);
-            let open_budget = remaining_budget(deadline).map_err(|_| {
-                GatewayFault::new("NATIVE_TURN_TIMEOUT", 504)
-                    .with_public_message(format_media_timeout_message("music", &diag))
-                    .with_media_diagnostics(diag.snapshot())
-            })?;
-            let stream = open_h2_with_token_retry(
-                accounts_mu,
-                profile.as_ref(),
-                candidate,
-                &endpoints.token_endpoint,
-                &rpc_url,
-                &wire_bytes,
-                open_budget,
-                env,
-            )
-            .await
-            .map_err(|e| {
-                if e.code == "NATIVE_TURN_TIMEOUT" {
+    loop {
+        let mut slot_rx = pool.subscribe_slot_release();
+        let mut saw_busy = false;
+        let mut stop_all = false;
+
+        for candidate in &selected {
+            if tried_failed.contains(&candidate.id) {
+                continue;
+            }
+            if remaining_budget(deadline).is_err() {
+                let d = MediaDiagnostics::new();
+                return Err(GatewayFault::new("NATIVE_TURN_TIMEOUT", 504)
+                    .with_public_message(format_media_timeout_message("music", &d))
+                    .with_media_diagnostics(d.snapshot()));
+            }
+            let Some(_acct_slot) = pool.acquire_account_slot(&candidate.id) else {
+                saw_busy = true;
+                saw_busy_ever = true;
+                continue;
+            };
+            any_attempted = true;
+            if let Some((from_id, reason)) = prev_failed.take()
+                && from_id != candidate.id
+                && let Some(telem) = telemetry_mu
+            {
+                telem
+                    .lock()?
+                    .record_failover(&from_id, &candidate.id, &reason, "music_gen");
+            }
+
+            let attempt_res: Result<GeneratedMusic, GatewayFault> = async {
+                let mut diag = MediaDiagnostics::new();
+                diag.set_phase(MediaPhase::Open);
+                let open_budget = remaining_budget(deadline).map_err(|_| {
                     GatewayFault::new("NATIVE_TURN_TIMEOUT", 504)
                         .with_public_message(format_media_timeout_message("music", &diag))
                         .with_media_diagnostics(diag.snapshot())
-                } else {
-                    e
-                }
-            })?;
-
-            let resp_headers = stream.headers.clone();
-            let mut latest_track: Option<DecodedMusicTrack> = None;
-            let mut malformed = false;
-            let mut downgrade_reason: Option<u64> = None;
-            let mut latest_text = String::new();
-            let mut attribution: Option<String> = None;
-            let mut model_display: Option<String> = None;
-            let want_mp4 = req.format == "mp4";
-
-            let consumed = consume_native_media_turn(
-                stream,
-                deadline,
-                "music",
-                Some(DEFAULT_MEDIA_POST_COMPLETE_GRACE),
-                Some(DEFAULT_MEDIA_POST_ASSET_IDLE),
-                &mut diag,
-                |frame| {
-                    let decoded = match decode_generated_music_detailed(frame) {
-                        Ok(Some(d)) => d,
-                        Ok(None) => return Ok(MediaFrameState::default()),
-                        Err(_) => {
-                            malformed = true;
-                            return Ok(MediaFrameState::default());
-                        }
-                    };
-                    if decoded.malformed {
-                        malformed = true;
-                    }
-                    if decoded.downgrade_reason.is_some() {
-                        downgrade_reason = decoded.downgrade_reason;
-                    }
-                    if decoded.attribution.is_some() {
-                        attribution = decoded.attribution;
-                    }
-                    if decoded.model_display_name.is_some() {
-                        model_display = decoded.model_display_name;
-                    }
-                    let saw_text = decoded.text.is_some();
-                    if let Some(text) = decoded.text {
-                        latest_text = text;
-                    }
-                    if let Some(track) = decoded.tracks.into_iter().last() {
-                        latest_track = Some(track);
-                    }
-                    let req_url = latest_track.as_ref().and_then(|t| {
-                        if want_mp4 {
-                            t.video_url.as_ref()
-                        } else {
-                            t.audio_url.as_ref()
-                        }
-                    });
-                    let asset_sig = req_url.map(|u| {
-                        let cov = latest_track
-                            .as_ref()
-                            .and_then(|t| t.cover_url.as_deref())
-                            .unwrap_or("");
-                        format!("{u}|{cov}")
-                    });
-                    let cleaned = strip_music_placeholders(&latest_text);
-                    let has_terminal_text = saw_text.then_some(!cleaned.is_empty());
-                    Ok(MediaFrameState {
-                        has_evidence: decoded.has_generated_track_evidence,
-                        has_asset: req_url.is_some(),
-                        asset_signature: asset_sig,
-                        has_terminal_text,
-                        model_completed: decoded.completed,
-                    })
-                },
-            )
-            .await?;
-
-            let committed = consumed.committed;
-            if consumed.exit_reason == MediaExitReason::WireEnd {
-                let grpc_code =
-                    extract_grpc_status_strict(&resp_headers, consumed.trailers.as_ref())
-                        .map_err(|e| e.with_generation_committed(committed))?;
-                let Some(grpc_code) = grpc_code else {
-                    return Err(GatewayFault::new("NATIVE_INVALID_STATUS", 502)
-                        .with_generation_committed(committed));
-                };
-                if grpc_code != 0 {
-                    let msg = extract_grpc_message(&resp_headers, consumed.trailers.as_ref());
-                    let mapped = map_grpc_status_with_message(grpc_code, msg.as_deref());
-                    return Err(if committed {
-                        mapped.with_generation_committed(true)
-                    } else {
-                        mapped
-                    });
-                }
-            }
-            if !committed {
-                match downgrade_reason {
-                    Some(8) => return Err(GatewayFault::new("NATIVE_QUOTA_INSUFFICIENT", 429)),
-                    Some(2 | 3 | 6) => {
-                        return Err(GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429));
-                    }
-                    _ => {}
-                }
-            }
-            let Some(track) = latest_track else {
-                if malformed {
-                    return Err(GatewayFault::new("NATIVE_MUSIC_RESPONSE_INVALID", 502)
-                        .with_generation_committed(committed));
-                }
-                let cleaned = strip_music_placeholders(&latest_text);
-                if let Some(refusal) = sanitize_upstream_message(Some(&cleaned)) {
-                    return Err(GatewayFault::new("MUSIC_GENERATION_NO_TRACK", 422)
-                        .with_public_message(refusal)
-                        .with_generation_committed(committed));
-                }
-                return Err(GatewayFault::new("MUSIC_GENERATION_NO_TRACK", 502)
-                    .with_generation_committed(committed));
-            };
-            let (raw_url, raw_filename, expected_mime, default_cap) = if want_mp4 {
-                (
-                    track.video_url.as_deref(),
-                    track.video_filename.as_deref(),
-                    "video/mp4",
-                    MAX_MUSIC_MP4_BYTES,
-                )
-            } else {
-                (
-                    track.audio_url.as_deref(),
-                    track.audio_filename.as_deref(),
-                    "audio/mpeg",
-                    MAX_MUSIC_MP3_BYTES,
-                )
-            };
-            let max_bytes = max_download_bytes.map_or(default_cap, |lim| lim.min(default_cap));
-            let Some(raw_url) = raw_url else {
-                return Err(GatewayFault::new("MUSIC_FORMAT_UNAVAILABLE", 502)
-                    .with_generation_committed(true));
-            };
-            let dl_url = validate_contribution_download_url(
-                raw_url,
-                endpoints.allow_insecure_test_downloads,
-            )?;
-            let track_bytes = download_contribution_media_committed(
-                accounts_mu,
-                profile.as_ref(),
-                candidate,
-                &endpoints.token_endpoint,
-                &dl_url,
-                expected_mime,
-                max_bytes,
-                MUSIC_DOWNLOAD_CAP,
-                deadline,
-                "music",
-                Some(&mut diag),
-                env,
-            )
-            .await?;
-
-            // Optional cover art: strictly bounded supplemental budget; never discards committed track.
-            let mut cover_b64_json = None;
-            let mut cover_mime_type = None;
-            let mut cover_width = None;
-            let mut cover_height = None;
-            if req.include_cover
-                && let Some(ref cov_raw) = track.cover_url
-                && let Ok(rem) = remaining_budget(deadline)
-                && rem > MIN_SUPPLEMENTAL_BUDGET
-                && let Ok(cov_url) = validate_generated_image_url_opts(
-                    cov_raw,
-                    endpoints.allow_insecure_test_downloads,
-                    false,
-                )
-            {
-                let cov_cap = (rem / 2)
-                    .min(COVER_SUPPLEMENTAL_CAP)
-                    .max(MIN_SUPPLEMENTAL_BUDGET);
-                let cov_deadline = Instant::now() + cov_cap;
-                if let Ok(cov) = download_lh3_image_committed(
+                })?;
+                let stream = open_h2_with_token_retry(
                     accounts_mu,
                     profile.as_ref(),
                     candidate,
                     &endpoints.token_endpoint,
-                    &cov_url,
-                    MAX_MUSIC_COVER_BYTES,
-                    cov_cap,
-                    cov_deadline,
-                    None,
-                    "music",
-                    None,
+                    &rpc_url,
+                    &wire_bytes,
+                    open_budget,
                     env,
                 )
                 .await
-                {
-                    cover_b64_json =
-                        Some(base64::engine::general_purpose::STANDARD.encode(&cov.bytes));
-                    cover_mime_type = Some(cov.mime_type);
-                    cover_width = Some(cov.width);
-                    cover_height = Some(cov.height);
+                .map_err(|e| {
+                    if e.code == "NATIVE_TURN_TIMEOUT" {
+                        GatewayFault::new("NATIVE_TURN_TIMEOUT", 504)
+                            .with_public_message(format_media_timeout_message("music", &diag))
+                            .with_media_diagnostics(diag.snapshot())
+                    } else {
+                        e
+                    }
+                })?;
+
+                let resp_headers = stream.headers.clone();
+                let mut latest_track: Option<DecodedMusicTrack> = None;
+                let mut malformed = false;
+                let mut downgrade_reason: Option<u64> = None;
+                let mut latest_text = String::new();
+                let mut attribution: Option<String> = None;
+                let mut model_display: Option<String> = None;
+                let want_mp4 = req.format == "mp4";
+
+                let consumed = consume_native_media_turn(
+                    stream,
+                    deadline,
+                    "music",
+                    Some(DEFAULT_MEDIA_POST_COMPLETE_GRACE),
+                    Some(DEFAULT_MEDIA_POST_ASSET_IDLE),
+                    &mut diag,
+                    |frame| {
+                        let decoded = match decode_generated_music_detailed(frame) {
+                            Ok(Some(d)) => d,
+                            Ok(None) => return Ok(MediaFrameState::default()),
+                            Err(_) => {
+                                malformed = true;
+                                return Ok(MediaFrameState::default());
+                            }
+                        };
+                        if decoded.malformed {
+                            malformed = true;
+                        }
+                        if decoded.downgrade_reason.is_some() {
+                            downgrade_reason = decoded.downgrade_reason;
+                        }
+                        if decoded.attribution.is_some() {
+                            attribution = decoded.attribution;
+                        }
+                        if decoded.model_display_name.is_some() {
+                            model_display = decoded.model_display_name;
+                        }
+                        let saw_text = decoded.text.is_some();
+                        if let Some(text) = decoded.text {
+                            latest_text = text;
+                        }
+                        if let Some(track) = decoded.tracks.into_iter().last() {
+                            latest_track = Some(track);
+                        }
+                        let req_url = latest_track.as_ref().and_then(|t| {
+                            if want_mp4 {
+                                t.video_url.as_ref()
+                            } else {
+                                t.audio_url.as_ref()
+                            }
+                        });
+                        let asset_sig = req_url.map(|u| {
+                            let cov = latest_track
+                                .as_ref()
+                                .and_then(|t| t.cover_url.as_deref())
+                                .unwrap_or("");
+                            format!("{u}|{cov}")
+                        });
+                        let cleaned = strip_music_placeholders(&latest_text);
+                        let has_terminal_text = saw_text.then_some(!cleaned.is_empty());
+                        Ok(MediaFrameState {
+                            has_evidence: decoded.has_generated_track_evidence,
+                            has_asset: req_url.is_some(),
+                            asset_signature: asset_sig,
+                            has_terminal_text,
+                            model_completed: decoded.completed,
+                        })
+                    },
+                )
+                .await?;
+
+                let committed = consumed.committed;
+                if consumed.exit_reason == MediaExitReason::WireEnd {
+                    let grpc_code =
+                        extract_grpc_status_strict(&resp_headers, consumed.trailers.as_ref())
+                            .map_err(|e| e.with_generation_committed(committed))?;
+                    let Some(grpc_code) = grpc_code else {
+                        return Err(GatewayFault::new("NATIVE_INVALID_STATUS", 502)
+                            .with_generation_committed(committed));
+                    };
+                    if grpc_code != 0 {
+                        let msg = extract_grpc_message(&resp_headers, consumed.trailers.as_ref());
+                        let mapped = map_grpc_status_with_message(grpc_code, msg.as_deref());
+                        return Err(if committed {
+                            mapped.with_generation_committed(true)
+                        } else {
+                            mapped
+                        });
+                    }
                 }
-            }
-
-            let created = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let final_attr =
-                attribution.or_else(|| model_display.map(|d| format!("Used {d} model")));
-            Ok(GeneratedMusic {
-                account_id: candidate.id.clone(),
-                created,
-                b64_json: base64::engine::general_purpose::STANDARD.encode(&track_bytes),
-                format: req.format.clone(),
-                mime_type: expected_mime,
-                filename: sanitize_music_filename(raw_filename, &req.format),
-                bytes_len: track_bytes.len(),
-                duration_ms: track.duration_ms,
-                cover_b64_json,
-                cover_mime_type,
-                cover_width,
-                cover_height,
-                model: req.model.clone(),
-                attribution: final_attr,
-            })
-        }
-        .await;
-
-        match attempt_res {
-            Ok(music) => {
-                record_account_turn_success(
-                    store_mu,
+                if !committed {
+                    match downgrade_reason {
+                        Some(8) => return Err(GatewayFault::new("NATIVE_QUOTA_INSUFFICIENT", 429)),
+                        Some(2 | 3 | 6) => {
+                            return Err(GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429));
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(track) = latest_track else {
+                    if malformed {
+                        return Err(GatewayFault::new("NATIVE_MUSIC_RESPONSE_INVALID", 502)
+                            .with_generation_committed(committed));
+                    }
+                    let cleaned = strip_music_placeholders(&latest_text);
+                    if let Some(refusal) = sanitize_upstream_message(Some(&cleaned)) {
+                        return Err(GatewayFault::new("MUSIC_GENERATION_NO_TRACK", 422)
+                            .with_public_message(refusal)
+                            .with_generation_committed(committed));
+                    }
+                    return Err(GatewayFault::new("MUSIC_GENERATION_NO_TRACK", 502)
+                        .with_generation_committed(committed));
+                };
+                let (raw_url, raw_filename, expected_mime, default_cap) = if want_mp4 {
+                    (
+                        track.video_url.as_deref(),
+                        track.video_filename.as_deref(),
+                        "video/mp4",
+                        MAX_MUSIC_MP4_BYTES,
+                    )
+                } else {
+                    (
+                        track.audio_url.as_deref(),
+                        track.audio_filename.as_deref(),
+                        "audio/mpeg",
+                        MAX_MUSIC_MP3_BYTES,
+                    )
+                };
+                let max_bytes = max_download_bytes.map_or(default_cap, |lim| lim.min(default_cap));
+                let Some(raw_url) = raw_url else {
+                    return Err(GatewayFault::new("MUSIC_FORMAT_UNAVAILABLE", 502)
+                        .with_generation_committed(true));
+                };
+                let dl_url = validate_contribution_download_url(
+                    raw_url,
+                    endpoints.allow_insecure_test_downloads,
+                )?;
+                let track_bytes = download_contribution_media_committed(
                     accounts_mu,
-                    &candidate.id,
-                    &candidate.refresh_token,
-                );
-                return Ok(music);
-            }
-            Err(e) => {
-                if !e.is_generation_committed() {
-                    record_account_turn_failure(store_mu, accounts_mu, &candidate.id, &e);
+                    profile.as_ref(),
+                    candidate,
+                    &endpoints.token_endpoint,
+                    &dl_url,
+                    expected_mime,
+                    max_bytes,
+                    MUSIC_DOWNLOAD_CAP,
+                    deadline,
+                    "music",
+                    Some(&mut diag),
+                    env,
+                )
+                .await?;
+
+                // Optional cover art: strictly bounded supplemental budget; never discards committed track.
+                let mut cover_b64_json = None;
+                let mut cover_mime_type = None;
+                let mut cover_width = None;
+                let mut cover_height = None;
+                if req.include_cover
+                    && let Some(ref cov_raw) = track.cover_url
+                    && let Ok(rem) = remaining_budget(deadline)
+                    && rem > MIN_SUPPLEMENTAL_BUDGET
+                    && let Ok(cov_url) = validate_generated_image_url_opts(
+                        cov_raw,
+                        endpoints.allow_insecure_test_downloads,
+                        false,
+                    )
+                {
+                    let cov_cap = (rem / 2)
+                        .min(COVER_SUPPLEMENTAL_CAP)
+                        .max(MIN_SUPPLEMENTAL_BUDGET);
+                    let cov_deadline = Instant::now() + cov_cap;
+                    if let Ok(cov) = download_lh3_image_committed(
+                        accounts_mu,
+                        profile.as_ref(),
+                        candidate,
+                        &endpoints.token_endpoint,
+                        &cov_url,
+                        MAX_MUSIC_COVER_BYTES,
+                        cov_cap,
+                        cov_deadline,
+                        None,
+                        "music",
+                        None,
+                        env,
+                    )
+                    .await
+                    {
+                        cover_b64_json =
+                            Some(base64::engine::general_purpose::STANDARD.encode(&cov.bytes));
+                        cover_mime_type = Some(cov.mime_type);
+                        cover_width = Some(cov.width);
+                        cover_height = Some(cov.height);
+                    }
                 }
-                let retryable = should_failover_fault(&pool.policy, &e);
-                prev_failed = Some((candidate.id.clone(), e.code.clone()));
-                last_err = e;
-                if !retryable {
-                    break;
+
+                let created = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let final_attr =
+                    attribution.or_else(|| model_display.map(|d| format!("Used {d} model")));
+                Ok(GeneratedMusic {
+                    account_id: candidate.id.clone(),
+                    created,
+                    b64_json: base64::engine::general_purpose::STANDARD.encode(&track_bytes),
+                    format: req.format.clone(),
+                    mime_type: expected_mime,
+                    filename: sanitize_music_filename(raw_filename, &req.format),
+                    bytes_len: track_bytes.len(),
+                    duration_ms: track.duration_ms,
+                    cover_b64_json,
+                    cover_mime_type,
+                    cover_width,
+                    cover_height,
+                    model: req.model.clone(),
+                    attribution: final_attr,
+                })
+            }
+            .await;
+
+            match attempt_res {
+                Ok(music) => {
+                    record_account_turn_success(
+                        store_mu,
+                        accounts_mu,
+                        &candidate.id,
+                        &candidate.refresh_token,
+                    );
+                    return Ok(music);
+                }
+                Err(e) => {
+                    if !e.is_generation_committed() {
+                        record_account_turn_failure(store_mu, accounts_mu, &candidate.id, &e);
+                    }
+                    let retryable = should_failover_fault(&pool.policy, &e);
+                    prev_failed = Some((candidate.id.clone(), e.code.clone()));
+                    last_err = e;
+                    tried_failed.insert(candidate.id.clone());
+                    if !retryable {
+                        stop_all = true;
+                        break;
+                    }
                 }
             }
         }
+        if stop_all {
+            break;
+        }
+        if saw_busy
+            && selected.iter().any(|c| !tried_failed.contains(&c.id))
+            && let Ok(rem) = remaining_budget(deadline)
+        {
+            let _ = tokio::time::timeout(rem, slot_rx.changed()).await;
+            continue;
+        }
+        break;
+    }
+
+    if !any_attempted && saw_busy_ever {
+        return Err(GatewayFault::new("ACCOUNT_BUSY", 409));
     }
 
     Err(last_err)

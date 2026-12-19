@@ -5,13 +5,13 @@
 //! HTTP/HTTPS proxy support, and loopback `http://` h2c support for offline testing.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, StatusCode};
-use http_body_util::{BodyExt, Empty, Full, Limited};
+use http_body_util::Empty;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
@@ -592,10 +592,80 @@ pub async fn send_http1_request(
 pub async fn send_http1_request_checked<F>(
     target: &Url,
     method: Method,
+    headers: HeaderMap,
+    payload: Bytes,
+    timeout: Duration,
+    max_bytes: usize,
+    env: &EnvSnapshot,
+    pinned_addr: Option<SocketAddr>,
+    on_headers: F,
+) -> Result<H2UnaryResponse, GatewayFault>
+where
+    F: FnOnce(StatusCode, &HeaderMap) -> Result<(), GatewayFault>,
+{
+    send_http1_request_checked_inner(
+        target,
+        method,
+        headers,
+        payload,
+        timeout,
+        max_bytes,
+        None,
+        env,
+        pinned_addr,
+        on_headers,
+    )
+    .await
+}
+
+/// Executes a bounded HTTP/1.1 request that charges `shared_budget` incrementally per received
+/// chunk so concurrent workers cannot overshoot a shared batch memory cap.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared pinned/checked HTTP/1.1 transport with shared budget"
+)]
+pub(crate) async fn send_http1_request_checked_with_budget<F>(
+    target: &Url,
+    method: Method,
+    headers: HeaderMap,
+    payload: Bytes,
+    timeout: Duration,
+    max_bytes: usize,
+    shared_budget: &AtomicUsize,
+    env: &EnvSnapshot,
+    pinned_addr: Option<SocketAddr>,
+    on_headers: F,
+) -> Result<H2UnaryResponse, GatewayFault>
+where
+    F: FnOnce(StatusCode, &HeaderMap) -> Result<(), GatewayFault>,
+{
+    send_http1_request_checked_inner(
+        target,
+        method,
+        headers,
+        payload,
+        timeout,
+        max_bytes,
+        Some(shared_budget),
+        env,
+        pinned_addr,
+        on_headers,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pinned/checked HTTP/1.1 transport"
+)]
+async fn send_http1_request_checked_inner<F>(
+    target: &Url,
+    method: Method,
     mut headers: HeaderMap,
     payload: Bytes,
     timeout: Duration,
     max_bytes: usize,
+    shared_budget: Option<&AtomicUsize>,
     env: &EnvSnapshot,
     pinned_addr: Option<SocketAddr>,
     on_headers: F,
@@ -639,7 +709,7 @@ where
                     .await
                     .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
                     .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
-            run_http1_over_stream(
+            crate::wire::http1_stream::run_http1_over_stream(
                 tls,
                 method,
                 &path_and_query,
@@ -647,6 +717,7 @@ where
                 headers,
                 payload,
                 max_bytes,
+                shared_budget,
                 deadline,
                 on_headers,
             )
@@ -660,7 +731,7 @@ where
             .await
             .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
             .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
-            run_http1_over_stream(
+            crate::wire::http1_stream::run_http1_over_stream(
                 tls,
                 method,
                 &path_and_query,
@@ -668,6 +739,7 @@ where
                 headers,
                 payload,
                 max_bytes,
+                shared_budget,
                 deadline,
                 on_headers,
             )
@@ -686,7 +758,7 @@ where
                     .await
                     .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
                     .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
-            run_http1_over_stream(
+            crate::wire::http1_stream::run_http1_over_stream(
                 tls,
                 method,
                 &path_and_query,
@@ -694,6 +766,7 @@ where
                 headers,
                 payload,
                 max_bytes,
+                shared_budget,
                 deadline,
                 on_headers,
             )
@@ -715,7 +788,7 @@ where
             .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?,
         };
         let _ = tcp.set_nodelay(true);
-        run_http1_over_stream(
+        crate::wire::http1_stream::run_http1_over_stream(
             tcp,
             method,
             &path_and_query,
@@ -723,85 +796,12 @@ where
             headers,
             payload,
             max_bytes,
+            shared_budget,
             deadline,
             on_headers,
         )
         .await
     }
-}
-
-#[expect(clippy::too_many_arguments, reason = "internal HTTP/1.1 runner")]
-async fn run_http1_over_stream<S, F>(
-    stream: S,
-    method: Method,
-    request_target: &str,
-    host_header: &str,
-    headers: HeaderMap,
-    payload: Bytes,
-    max_bytes: usize,
-    deadline: Instant,
-    on_headers: F,
-) -> Result<H2UnaryResponse, GatewayFault>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    F: FnOnce(StatusCode, &HeaderMap) -> Result<(), GatewayFault>,
-{
-    let (mut sender, conn) = tokio::time::timeout(
-        remaining(deadline)?,
-        http1::Builder::new().handshake(TokioIo::new(stream)),
-    )
-    .await
-    .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
-    .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
-    let _conn_guard = AbortOnDrop::new(tokio::spawn(async move {
-        let _ = conn.await;
-    }));
-
-    let mut req_builder = Request::builder()
-        .method(method)
-        .uri(request_target)
-        .header(http::header::HOST, host_header);
-    for (k, v) in &headers {
-        if k != http::header::HOST {
-            req_builder = req_builder.header(k, v);
-        }
-    }
-    let req = req_builder
-        .body(Full::new(payload))
-        .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
-    let resp = tokio::time::timeout(remaining(deadline)?, sender.send_request(req))
-        .await
-        .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
-        .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
-    let status = resp.status();
-    let resp_headers = resp.headers().clone();
-    on_headers(status, &resp_headers)?;
-    if let Some(cl) = resp_headers
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        && cl > max_bytes
-    {
-        return Err(GatewayFault::new("RESPONSE_TOO_LARGE", 502));
-    }
-    let limited = Limited::new(resp.into_body(), max_bytes);
-    let collected = tokio::time::timeout(remaining(deadline)?, limited.collect())
-        .await
-        .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
-        .map_err(|err| {
-            if err.is::<http_body_util::LengthLimitError>() {
-                GatewayFault::new("RESPONSE_TOO_LARGE", 502)
-            } else {
-                GatewayFault::new("NATIVE_STREAM_FAILED", 502)
-            }
-        })?;
-    let body = collected.to_bytes();
-    Ok(H2UnaryResponse {
-        status,
-        headers: resp_headers,
-        trailers: None,
-        body: body.to_vec(),
-    })
 }
 
 pub(super) fn remaining(deadline: Instant) -> Result<Duration, GatewayFault> {

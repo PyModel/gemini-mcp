@@ -152,6 +152,8 @@ struct SessionEntry {
 struct SessionInner {
     entries: BTreeMap<String, SessionEntry>,
     lru: VecDeque<String>,
+    epoch: u64,
+    deleted_accounts: BTreeMap<String, u64>,
 }
 
 impl SessionInner {
@@ -199,41 +201,54 @@ pub struct SessionLease {
     inner: Arc<Mutex<SessionInner>>,
     key: String,
     seq: u64,
+    start_epoch: u64,
     finished: bool,
 }
 
 impl SessionLease {
-    /// Records a successful account assignment for this turn if no newer turn already completed.
+    /// Records a successful account assignment for this turn if no newer turn already completed
+    /// and the account was not deleted while this lease was active.
     pub fn record_success(mut self, account_id: &str) {
         self.finished = true;
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deleted = guard
+            .deleted_accounts
+            .get(account_id)
+            .is_some_and(|&ep| ep > self.start_epoch);
         if let Some(entry) = guard.entries.get_mut(&self.key) {
             entry.active_requests = entry.active_requests.saturating_sub(1);
             entry.last_used_ms = now_ms();
-            if self.seq >= entry.outcome_seq {
+            entry.turns = entry.turns.saturating_add(1);
+            if !deleted && self.seq >= entry.outcome_seq {
                 entry.outcome_seq = self.seq;
                 entry.account_id = Some(account_id.to_string());
                 entry.last_failure_account = None;
                 entry.last_failure_model = None;
-                entry.turns = entry.turns.saturating_add(1);
             }
         }
     }
 
-    /// Records a non-benign provider failure for `(account_id, model)` so the next turn avoids it.
+    /// Records a non-benign provider failure for `(account_id, model)` so the next turn avoids it,
+    /// unless the account was deleted while this lease was active.
     pub fn record_failure(mut self, account_id: Option<&str>, model: &str, benign: bool) {
         self.finished = true;
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deleted = account_id.is_some_and(|acct| {
+            guard
+                .deleted_accounts
+                .get(acct)
+                .is_some_and(|&ep| ep > self.start_epoch)
+        });
         if let Some(entry) = guard.entries.get_mut(&self.key) {
             entry.active_requests = entry.active_requests.saturating_sub(1);
             entry.last_used_ms = now_ms();
-            if !benign && self.seq >= entry.outcome_seq {
+            if !benign && !deleted && self.seq >= entry.outcome_seq {
                 entry.outcome_seq = self.seq;
                 if let Some(acct) = account_id {
                     entry.last_failure_account = Some(acct.to_string());
@@ -313,6 +328,7 @@ impl SessionAffinityTable {
             );
         }
         guard.touch(&key);
+        let start_epoch = guard.epoch;
         let entry = guard
             .entries
             .get_mut(&key)
@@ -335,6 +351,7 @@ impl SessionAffinityTable {
                 inner: Arc::clone(&self.inner),
                 key,
                 seq,
+                start_epoch,
                 finished: false,
             },
             hint,
@@ -376,6 +393,18 @@ impl SessionAffinityTable {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.epoch = guard.epoch.saturating_add(1);
+        let ep = guard.epoch;
+        guard.deleted_accounts.insert(account_id.to_string(), ep);
+        if guard.deleted_accounts.len() > 1_024
+            && let Some(oldest_key) = guard
+                .deleted_accounts
+                .iter()
+                .min_by_key(|(_, v)| **v)
+                .map(|(k, _)| k.clone())
+        {
+            guard.deleted_accounts.remove(&oldest_key);
+        }
         for entry in guard.entries.values_mut() {
             if entry.account_id.as_deref() == Some(account_id) {
                 entry.account_id = None;

@@ -70,6 +70,8 @@ pub(crate) struct StreamEngineContext {
     pub keepalive_interval: Duration,
     pub sse: SseSender,
     pub active_guard: OwnedActiveGuard,
+    pub session_lease: Option<crate::gateway::session_affinity::SessionLease>,
+    pub max_prompt_bytes: usize,
     pub normalized: NormalizedChatRequest,
     pub declared_schemas: BTreeMap<String, Value>,
     pub tool_nonce: Option<String>,

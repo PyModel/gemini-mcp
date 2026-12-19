@@ -18,20 +18,17 @@ pub const MAX_TOOL_DECLARATION_NODES: usize = 32_768;
 /// Configurable tool declaration limits for [`crate::compile_prompt_tools_with_limits`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromptToolLimits {
-    /// Maximum number of tools in one declaration array (`1..=512`, default `256`).
-    pub max_tools: usize,
-    /// Maximum serialized byte size of the declaration array (`16_384..=1_048_576`, default `524_288`).
-    pub max_declaration_bytes: usize,
-    /// Maximum aggregate JSON node count across the declaration array (`floor(bytes / 32).min(32_768)`).
-    pub max_declaration_nodes: usize,
+    tools: usize,
+    declaration_bytes: usize,
+    declaration_nodes: usize,
 }
 
 impl Default for PromptToolLimits {
     fn default() -> Self {
         Self {
-            max_tools: LIMIT_TOOLS,
-            max_declaration_bytes: LIMIT_DECLARATION_BYTES,
-            max_declaration_nodes: LIMIT_DECLARATION_NODES,
+            tools: LIMIT_TOOLS,
+            declaration_bytes: LIMIT_DECLARATION_BYTES,
+            declaration_nodes: LIMIT_DECLARATION_NODES,
         }
     }
 }
@@ -63,11 +60,29 @@ impl PromptToolLimits {
                 None,
             ));
         }
-        let max_declaration_nodes = (max_declaration_bytes / 32).min(MAX_TOOL_DECLARATION_NODES);
+        let declaration_nodes = (max_declaration_bytes / 32).min(MAX_TOOL_DECLARATION_NODES);
         Ok(Self {
-            max_tools,
-            max_declaration_bytes,
-            max_declaration_nodes,
+            tools: max_tools,
+            declaration_bytes: max_declaration_bytes,
+            declaration_nodes,
         })
+    }
+
+    /// Maximum number of tools allowed in one declaration array (`1..=512`).
+    #[must_use]
+    pub const fn max_tools(self) -> usize {
+        self.tools
+    }
+
+    /// Maximum serialized byte size allowed for the declaration array (`16_384..=1_048_576`).
+    #[must_use]
+    pub const fn max_declaration_bytes(self) -> usize {
+        self.declaration_bytes
+    }
+
+    /// Maximum aggregate JSON node count across the declaration array (`floor(bytes / 32).min(32_768)`).
+    #[must_use]
+    pub const fn max_declaration_nodes(self) -> usize {
+        self.declaration_nodes
     }
 }

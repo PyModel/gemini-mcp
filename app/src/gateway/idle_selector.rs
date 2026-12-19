@@ -78,8 +78,8 @@ pub fn select_idle_deadline(facts: &IdleFacts, now: Instant) -> Option<(IdleKind
         return Some((IdleKind::PostToolError, dur));
     }
 
-    // 2. Model complete with text.
-    if facts.model_complete && facts.has_text {
+    // 2. Model complete with text (never preempt an open tool envelope).
+    if facts.model_complete && facts.has_text && !facts.streaming_tool {
         let dur = remaining_since(facts.model_complete_at, facts.post_complete_grace, now)?;
         return Some((IdleKind::PostComplete, dur));
     }

@@ -104,7 +104,7 @@ pub fn build_mcp_tool_definitions(youtube_mode: YoutubeToolMode) -> Value {
                     },
                     "model": {
                         "type": "string",
-                        "enum": ["gemini-neon", "gemini-carbon", "gemini-helium", "gemini-flash-lite"],
+                        "enum": ["gemini-neon", "gemini-carbon", "gemini-helium", "gemini-hydrogen", "gemini-flash-lite"],
                         "description": "Model ID (omit to use default): gemini-neon (256k), gemini-carbon (Pro/Ultra, 256k), gemini-helium (fast, 256k; alias: gemini-hydrogen), gemini-flash-lite (128k)."
                     },
                     "thinking_level": {
@@ -154,8 +154,8 @@ pub fn build_mcp_tool_definitions(youtube_mode: YoutubeToolMode) -> Value {
                     },
                     "model": {
                         "type": "string",
-                        "enum": ["gemini-helium", "gemini-neon"],
-                        "description": "gemini-helium (default) or gemini-neon."
+                        "enum": ["gemini-helium", "gemini-hydrogen", "gemini-neon"],
+                        "description": "gemini-helium (default; alias: gemini-hydrogen) or gemini-neon."
                     },
                     "thinking_level": {
                         "oneOf": [
@@ -197,8 +197,8 @@ pub fn build_mcp_tool_definitions(youtube_mode: YoutubeToolMode) -> Value {
                     },
                     "model": {
                         "type": "string",
-                        "enum": ["gemini-helium", "gemini-neon"],
-                        "description": "gemini-helium (default) or gemini-neon (thinking 2)."
+                        "enum": ["gemini-helium", "gemini-hydrogen", "gemini-neon"],
+                        "description": "gemini-helium (default; alias: gemini-hydrogen) or gemini-neon (thinking 2)."
                     },
                     "thinking_level": {
                         "oneOf": [
@@ -333,14 +333,14 @@ fn annotate_mcp_tool(tool: &mut Value) {
         .unwrap_or("")
         .to_string();
     let (title, ro, destr, idem, open_world) = match name.as_str() {
-        "ask_gemini" => ("Ask Gemini", true, false, false, false),
+        "ask_gemini" => ("Ask Gemini", true, false, false, true),
         "gemini_search" => ("Gemini Web Search", true, false, false, true),
         "gemini_youtube" => ("Analyze YouTube Video", true, false, false, true),
         "gemini_generate_image" => ("Generate Image", false, false, false, false),
         "gemini_generate_music" => ("Generate Music", false, false, false, false),
         "gemini_generate_video" => ("Generate Video", false, false, false, false),
         "gemini_quota" => ("Check Gateway Quota", true, false, true, false),
-        "gemini_task_start" => ("Start Async Task", false, false, false, false),
+        "gemini_task_start" => ("Start Async Task", false, false, false, true),
         "gemini_task_status" => ("Check Async Task Status", true, false, true, false),
         "gemini_task_cancel" => ("Cancel Async Task", false, false, true, false),
         _ => return,
@@ -396,6 +396,7 @@ fn annotate_mcp_tool(tool: &mut Value) {
                 "updatedAt": { "type": "string" },
                 "completedAt": { "type": ["string", "null"] },
                 "output": { "type": ["string", "null"] },
+                "nativeSearch": { "type": ["object", "null"] },
                 "errorCode": { "type": ["string", "null"] },
                 "errorMessage": { "type": ["string", "null"] },
                 "durationMs": { "type": "integer" }
@@ -432,15 +433,46 @@ pub(crate) fn build_mcp_tool_definitions_for_grant(
             "gemini_generate_music" => grant.allows_model(music_native_model("")),
             "gemini_generate_video" => grant.allows_model(VIDEO_NATIVE_MODEL),
             "ask_gemini" | "gemini_search" | "gemini_task_start" | "gemini_youtube" => {
-                if let Some(arr) = tool
+                let default_model = match name.as_str() {
+                    "gemini_search" | "gemini_youtube" => "gemini-helium",
+                    _ => "gemini-neon",
+                };
+                let allowed_models: Vec<String> = if let Some(arr) = tool
                     .pointer_mut("/inputSchema/properties/model/enum")
                     .and_then(Value::as_array_mut)
                 {
                     arr.retain(|v| v.as_str().is_some_and(|m| grant.allows_model(m)));
-                    !arr.is_empty()
+                    if arr.is_empty() {
+                        return false;
+                    }
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
                 } else {
-                    true
+                    return true;
+                };
+                if !grant.allows_model(default_model) {
+                    if let Some(req) = tool
+                        .pointer_mut("/inputSchema/required")
+                        .and_then(Value::as_array_mut)
+                        && !req.iter().any(|v| v.as_str() == Some("model"))
+                    {
+                        req.push(Value::String("model".into()));
+                    }
+                    if let Some(prop) = tool
+                        .pointer_mut("/inputSchema/properties/model")
+                        .and_then(Value::as_object_mut)
+                    {
+                        prop.insert(
+                            "description".into(),
+                            Value::String(format!(
+                                "Required model ID for this key (allowed: {}).",
+                                allowed_models.join(", ")
+                            )),
+                        );
+                    }
                 }
+                true
             }
             _ => true,
         }

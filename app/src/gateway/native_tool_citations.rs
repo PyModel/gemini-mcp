@@ -424,6 +424,7 @@ pub(crate) fn decode_citation(
     let mut start_index = None;
     let mut end_index = None;
     let mut link = None;
+    let mut seen_field_3 = false;
     let mut untrusted_html_title = None;
     let mut citation_type = None;
     let mut citation_id = None;
@@ -455,9 +456,10 @@ pub(crate) fn decode_citation(
                 if f.payload.len() > MAX_URL_BYTES {
                     return Err("METADATA_STRING_TOO_LONG");
                 }
-                if link.is_some() {
+                if seen_field_3 {
                     return Err("METADATA_DUPLICATE_FIELD");
                 }
+                seen_field_3 = true;
                 let s = std::str::from_utf8(f.payload).map_err(|_| "METADATA_INVALID_UTF8")?;
                 if is_safe_web_url(s) {
                     link = Some(s.to_string());
@@ -672,6 +674,9 @@ pub(crate) fn decode_renderable_source(
             8 => {
                 if f.wire != 2 {
                     return Err("METADATA_INVALID_WIRE_TYPE");
+                }
+                if web_action_payload.is_some() {
+                    return Err("METADATA_DUPLICATE_FIELD");
                 }
                 web_action_payload = Some(f.payload);
             }

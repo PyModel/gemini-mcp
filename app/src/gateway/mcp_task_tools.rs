@@ -290,6 +290,7 @@ impl crate::gateway::http::GatewayApp {
                                 &task_id_bg,
                                 Some(out.account_id),
                                 out.turn.content,
+                                out.turn.native_search,
                                 ms,
                             );
                         }

@@ -4,6 +4,7 @@
 //! responses returning `text/event-stream` can forward `notifications/progress`
 //! live to stdout and reset idle timeouts on `: keepalive` frames for 10+ minute tasks.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -22,7 +23,9 @@ use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
 use crate::wire::h2_pool::AbortOnDrop;
 use crate::wire::proxy::resolve_proxy_for_url;
-use crate::wire::transport::{build_http1_tls_config, establish_connect_tunnel, remaining};
+use crate::wire::transport::{
+    H2UnaryResponse, build_http1_tls_config, establish_connect_tunnel, remaining,
+};
 use crate::wire::user_agent::outbound_user_agent_header;
 
 /// Open HTTP/1.1 response stream whose body can be consumed incrementally or collected bounded.
@@ -343,6 +346,149 @@ impl SseEventDecoder {
         self.line_buf.clear();
         result
     }
+}
+
+struct SharedBudgetGuard<'a> {
+    budget: &'a AtomicUsize,
+    charged: usize,
+}
+
+impl<'a> SharedBudgetGuard<'a> {
+    const fn new(budget: &'a AtomicUsize) -> Self {
+        Self { budget, charged: 0 }
+    }
+
+    fn charge(&mut self, n: usize) -> Result<(), GatewayFault> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut cur = self.budget.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_sub(n) else {
+                return Err(GatewayFault::new("RESPONSE_TOO_LARGE", 502));
+            };
+            match self
+                .budget
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    self.charged = self.charged.saturating_add(n);
+                    return Ok(());
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn commit(mut self) {
+        self.charged = 0;
+    }
+}
+
+impl Drop for SharedBudgetGuard<'_> {
+    fn drop(&mut self) {
+        if self.charged > 0 {
+            self.budget.fetch_add(self.charged, Ordering::AcqRel);
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal HTTP/1.1 runner")]
+pub(super) async fn run_http1_over_stream<S, F>(
+    stream: S,
+    method: Method,
+    request_target: &str,
+    host_header: &str,
+    headers: HeaderMap,
+    payload: Bytes,
+    max_bytes: usize,
+    shared_budget: Option<&AtomicUsize>,
+    deadline: Instant,
+    on_headers: F,
+) -> Result<H2UnaryResponse, GatewayFault>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: FnOnce(StatusCode, &HeaderMap) -> Result<(), GatewayFault>,
+{
+    let (mut sender, conn) = tokio::time::timeout(
+        remaining(deadline)?,
+        http1::Builder::new().handshake(TokioIo::new(stream)),
+    )
+    .await
+    .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
+    .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+    let _conn_guard = AbortOnDrop::new(tokio::spawn(async move {
+        let _ = conn.await;
+    }));
+
+    let mut req_builder = Request::builder()
+        .method(method)
+        .uri(request_target)
+        .header(http::header::HOST, host_header);
+    for (k, v) in &headers {
+        if k != http::header::HOST {
+            req_builder = req_builder.header(k, v);
+        }
+    }
+    let req = req_builder
+        .body(Full::new(payload))
+        .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+    let resp = tokio::time::timeout(remaining(deadline)?, sender.send_request(req))
+        .await
+        .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
+        .map_err(|_| GatewayFault::new("NATIVE_CONNECTION_FAILED", 502))?;
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    on_headers(status, &resp_headers)?;
+    if let Some(cl) = resp_headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        && cl > max_bytes
+    {
+        return Err(GatewayFault::new("RESPONSE_TOO_LARGE", 502));
+    }
+    let body = if let Some(budget) = shared_budget {
+        let mut guard = SharedBudgetGuard::new(budget);
+        let mut incoming = resp.into_body();
+        let mut out = Vec::new();
+        while let Some(frame_res) = tokio::time::timeout(remaining(deadline)?, incoming.frame())
+            .await
+            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
+        {
+            let frame = frame_res.map_err(|_| GatewayFault::new("NATIVE_STREAM_FAILED", 502))?;
+            if let Ok(data) = frame.into_data()
+                && !data.is_empty()
+            {
+                if out.len().saturating_add(data.len()) > max_bytes {
+                    return Err(GatewayFault::new("RESPONSE_TOO_LARGE", 502));
+                }
+                guard.charge(data.len())?;
+                out.extend_from_slice(&data);
+            }
+        }
+        guard.commit();
+        out
+    } else {
+        let limited = Limited::new(resp.into_body(), max_bytes);
+        let collected = tokio::time::timeout(remaining(deadline)?, limited.collect())
+            .await
+            .map_err(|_| GatewayFault::new("NATIVE_TURN_TIMEOUT", 504))?
+            .map_err(|err| {
+                if err.is::<http_body_util::LengthLimitError>() {
+                    GatewayFault::new("RESPONSE_TOO_LARGE", 502)
+                } else {
+                    GatewayFault::new("NATIVE_STREAM_FAILED", 502)
+                }
+            })?;
+        collected.to_bytes().to_vec()
+    };
+    Ok(H2UnaryResponse {
+        status,
+        headers: resp_headers,
+        trailers: None,
+        body,
+    })
 }
 
 #[cfg(test)]

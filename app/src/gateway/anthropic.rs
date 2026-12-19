@@ -100,10 +100,14 @@ impl GatewayApp {
             (store.settings(), PoolTierCaps { has_ultra, has_pro })
         };
         let limit = usize::try_from(settings.max_body_bytes).unwrap_or(1_048_576);
-        let raw_body = self.read_json_body(headers, body, limit, true).await?;
+        let (raw_body, raw_body_bytes) = self
+            .read_json_body_with_len(headers, body, limit, true)
+            .await?;
         let mapped = self.map_body_model(&raw_body, MappedTarget::WithThinking)?;
         let body = mapped.as_ref().map_or(&raw_body, |(body, _)| body);
-        let mut compiled = translate_anthropic_request(body, caps, settings.thinking_policy())?;
+        let tool_limits = crate::gateway::environment::prompt_tool_limits_from_env(&self.env)?;
+        let mut compiled =
+            translate_anthropic_request(body, caps, settings.thinking_policy(), tool_limits)?;
         if let Some((_, echo)) = mapped {
             compiled.response_model = echo;
         }
@@ -120,7 +124,17 @@ impl GatewayApp {
             return Err(GatewayFault::new("TOKEN_SCOPE_INSUFFICIENT", 403));
         }
 
-        let slot = self.acquire_concurrency_slot(grant.owner()).await?;
+        let slot = self
+            .acquire_concurrency_slot_for(
+                grant.owner(),
+                raw_body_bytes,
+                crate::gateway::admission::DispatchTarget {
+                    model: Some(compiled.normalized.model.id.to_string()),
+                    bound_accounts: grant.bound_account_ids().cloned(),
+                    forced_account: None,
+                },
+            )
+            .await?;
         let started = Instant::now();
         let msg_id = format!("msg_{}", random_hex(12));
 
@@ -414,6 +428,8 @@ impl GatewayApp {
                 keepalive_interval: resolve_sse_keepalive_interval(&self.env),
                 sse,
                 active_guard,
+                session_lease: None,
+                max_prompt_bytes: prep.max_prompt_bytes,
                 normalized: compiled.normalized,
                 declared_schemas: prep.declared_schemas,
                 tool_nonce: prep.tool_nonce,

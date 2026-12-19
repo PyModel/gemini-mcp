@@ -321,7 +321,7 @@ pub(crate) fn eligible_candidates_with_opts(
     let mut out: Vec<crate::gateway::provider::CandidateAccount> =
         healthy.into_iter().map(|(_, c)| c).collect();
     out.extend(cooling.into_iter().map(|(_, c)| c));
-    if out.is_empty() && !busy.is_empty() {
+    if !busy.is_empty() {
         busy.sort_by_key(|(tier_rank, c)| (pool.in_flight_count(&c.id), *tier_rank, c.priority));
         out.extend(busy.into_iter().map(|(_, c)| c));
     }

@@ -720,7 +720,7 @@ fn compile_prompt_tools_inner(tools: &Value, limits: PromptToolLimits) -> Result
     let Some(items) = tools_ref.as_array() else {
         return Err(SchemaErr::decl("Tools must be an array"));
     };
-    if items.len() > limits.max_tools {
+    if items.len() > limits.max_tools() {
         return Err(SchemaErr::new(
             "TOOL_SIZE_LIMIT",
             "TOOL_SIZE_LIMIT",
@@ -731,12 +731,12 @@ fn compile_prompt_tools_inner(tools: &Value, limits: PromptToolLimits) -> Result
     check_tree(
         tools_ref,
         LIMIT_DEPTH * 3 + 4,
-        limits.max_declaration_nodes,
-        limits.max_declaration_bytes,
+        limits.max_declaration_nodes(),
+        limits.max_declaration_bytes(),
     )?;
     let bytes = js_json_byte_len(tools_ref)
         .map_err(|()| SchemaErr::decl("Tools are not JSON serializable"))?;
-    if bytes > limits.max_declaration_bytes {
+    if bytes > limits.max_declaration_bytes() {
         return Err(SchemaErr::new(
             "TOOL_SIZE_LIMIT",
             "TOOL_SIZE_LIMIT",

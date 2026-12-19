@@ -443,6 +443,9 @@ pub(crate) struct OpenedCandidateStream {
     pub attempts: usize,
     pub failover_events: Vec<(String, String, String)>,
     pub retained: FailedAttemptRetention,
+    pub open_started: Instant,
+    pub headers_at: Instant,
+    pub credential_generation: u64,
 }
 
 /// Opens the first reachable streaming candidate starting at `start_idx`, uploading per-account
@@ -458,46 +461,212 @@ pub(crate) async fn open_streaming_candidate(
     let mut prev_failed = initial_prev_failed;
     let mut last_account_id: Option<String> = None;
     let mut retained = FailedAttemptRetention::new();
+    let mut tried_failed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut saw_busy_ever = false;
 
-    for (idx, candidate) in candidates.iter().enumerate().skip(start_idx) {
-        // Check deadline before recording a failover or attempt (`A-023`).
-        let budget = match remaining_budget(ctx.deadline) {
-            Ok(b) => b,
-            Err(e) => {
-                return Err(StreamOpenFailure {
-                    fault: e,
-                    attempts,
-                    account_id: last_account_id,
-                    opened: false,
-                    failover_events,
-                });
+    loop {
+        let mut slot_rx = ctx.pool.subscribe_slot_release();
+        let mut saw_busy = false;
+        let mut stop_all = false;
+
+        for (idx, candidate) in candidates.iter().enumerate().skip(start_idx) {
+            if tried_failed.contains(&candidate.id) {
+                continue;
             }
-        };
-        if let Some((from_id, reason)) = prev_failed.take()
-            && from_id != candidate.id
-        {
-            failover_events.push((from_id, candidate.id.clone(), reason));
-        }
-        attempts += 1;
-        last_account_id = Some(candidate.id.clone());
-        let account_slot = ctx.pool.acquire_account_slot(&candidate.id);
-        let mut uploaded_resolved = if ctx.media_items.is_empty() {
-            ResolvedAttachments::default()
-        } else {
-            match upload_turn_media_for_candidate_detailed(
-                ctx.accounts_mu,
-                ctx.profile,
-                candidate,
-                ctx.token_endpoint,
-                ctx.allow_insecure_test_downloads,
-                ctx.media_items,
-                false,
-                budget.min(crate::gateway::media_batch::MAX_UPLOAD_TIMEOUT_CAP),
-                ctx.env,
-            )
-            .await
+            // Check deadline before recording a failover or attempt (`A-023`).
+            let budget = match remaining_budget(ctx.deadline) {
+                Ok(b) => b,
+                Err(e) => {
+                    return Err(StreamOpenFailure {
+                        fault: e,
+                        attempts,
+                        account_id: last_account_id,
+                        opened: false,
+                        failover_events,
+                    });
+                }
+            };
+            let Some(account_slot) = ctx.pool.acquire_account_slot(&candidate.id) else {
+                saw_busy = true;
+                saw_busy_ever = true;
+                continue;
+            };
+            if let Some((from_id, reason)) = prev_failed.take()
+                && from_id != candidate.id
             {
-                Ok(r) => r,
+                failover_events.push((from_id, candidate.id.clone(), reason));
+            }
+            attempts += 1;
+            last_account_id = Some(candidate.id.clone());
+            let cred_gen = ctx
+                .accounts_mu
+                .lock()
+                .map_or(0, |a| a.credential_generation(&candidate.id));
+            let mut uploaded_resolved = if ctx.media_items.is_empty() {
+                ResolvedAttachments::default()
+            } else {
+                match upload_turn_media_for_candidate_detailed(
+                    ctx.accounts_mu,
+                    ctx.profile,
+                    candidate,
+                    ctx.token_endpoint,
+                    ctx.allow_insecure_test_downloads,
+                    ctx.media_items,
+                    false,
+                    budget.min(crate::gateway::media_batch::MAX_UPLOAD_TIMEOUT_CAP),
+                    ctx.env,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        record_account_turn_failure(
+                            ctx.store_mu,
+                            ctx.accounts_mu,
+                            &candidate.id,
+                            &e,
+                        );
+                        ctx.pool
+                            .stats()
+                            .record_provider_failure(&candidate.id, ctx.model_id, &e);
+                        let retryable = should_failover_fault(&ctx.pool.policy, &e);
+                        prev_failed = Some((candidate.id.clone(), e.code.clone()));
+                        retained.record_open_failure(e, Some(candidate.id.clone()));
+                        drop(account_slot);
+                        tried_failed.insert(candidate.id.clone());
+                        if !retryable {
+                            stop_all = true;
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            };
+            let mut stale_blob_retried = false;
+            let mut open_transport_retries = 0usize;
+            let open_started = Instant::now();
+            let open_res = loop {
+                let wire_for_cand = if uploaded_resolved.attachments.is_empty() {
+                    ctx.wire_bytes.clone()
+                } else {
+                    match build_turn_wire(&TurnWireOptions {
+                        user_text: ctx.base_user_text.to_string(),
+                        system_text: None,
+                        images: uploaded_resolved.attachments.clone(),
+                        mode_category: ctx.mode_category,
+                        thinking_level: ctx.thinking_level,
+                        temporary_chat: ctx.temporary_chat,
+                        allow_native_tools: ctx.allow_native_tools,
+                        image_generation: false,
+                    }) {
+                        Ok(w) => Bytes::from(w),
+                        Err(_) => {
+                            return Err(StreamOpenFailure {
+                                fault: GatewayFault::new("PROMPT_TOO_LARGE", 413),
+                                attempts,
+                                account_id: last_account_id,
+                                opened: false,
+                                failover_events,
+                            });
+                        }
+                    }
+                };
+                let step_budget = match remaining_budget(ctx.deadline) {
+                    Ok(b) => b,
+                    Err(e) => break Err(e),
+                };
+                let grpc_timeout = ctx.grpc_timeout.unwrap_or(step_budget);
+                match open_h2_with_token_retry_stream(
+                    ctx.accounts_mu,
+                    ctx.profile,
+                    candidate,
+                    ctx.token_endpoint,
+                    ctx.rpc_url,
+                    wire_for_cand,
+                    step_budget,
+                    grpc_timeout,
+                    ctx.env,
+                )
+                .await
+                {
+                    Ok(stream) => {
+                        crate::gateway::transport_recovery::flush_account_rotated_token(
+                            ctx.store_mu,
+                            ctx.accounts_mu,
+                            &candidate.id,
+                        );
+                        break Ok(stream);
+                    }
+                    Err(e)
+                        if !stale_blob_retried
+                            && !uploaded_resolved.used_cached_keys.is_empty()
+                            && is_stale_blob_rejection(&e.code) =>
+                    {
+                        if let Ok(accts) = ctx.accounts_mu.lock() {
+                            accts
+                                .blob_cache()
+                                .evict_keys(&uploaded_resolved.used_cached_keys);
+                        }
+                        stale_blob_retried = true;
+                        let Ok(retry_budget) = remaining_budget(ctx.deadline) else {
+                            break Err(e);
+                        };
+                        match upload_turn_media_for_candidate_detailed(
+                            ctx.accounts_mu,
+                            ctx.profile,
+                            candidate,
+                            ctx.token_endpoint,
+                            ctx.allow_insecure_test_downloads,
+                            ctx.media_items,
+                            true,
+                            retry_budget,
+                            ctx.env,
+                        )
+                        .await
+                        {
+                            Ok(fresh) => uploaded_resolved = fresh,
+                            Err(up_err) => break Err(up_err),
+                        }
+                    }
+                    Err(e)
+                        if crate::gateway::transport_recovery::maybe_retry_open_transport(
+                            &e,
+                            ctx.rpc_url,
+                            &mut open_transport_retries,
+                            ctx.deadline.saturating_duration_since(Instant::now()),
+                            ctx.deadline,
+                        )
+                        .await => {}
+                    Err(e) => break Err(e),
+                }
+            };
+            match open_res {
+                Ok(stream) => {
+                    let headers_at = Instant::now();
+                    let head_ms = u64::try_from(
+                        headers_at
+                            .saturating_duration_since(open_started)
+                            .as_millis(),
+                    )
+                    .unwrap_or(u64::MAX);
+                    ctx.pool
+                        .stats()
+                        .record_head(&candidate.id, ctx.model_id, head_ms);
+                    return Ok(OpenedCandidateStream {
+                        candidate_idx: idx,
+                        candidate: candidate.clone(),
+                        stream,
+                        uploaded_media: uploaded_resolved.attachments,
+                        used_cached_keys: uploaded_resolved.used_cached_keys,
+                        account_slot,
+                        attempts,
+                        failover_events,
+                        retained,
+                        open_started,
+                        headers_at,
+                        credential_generation: cred_gen,
+                    });
+                }
                 Err(e) => {
                     record_account_turn_failure(ctx.store_mu, ctx.accounts_mu, &candidate.id, &e);
                     ctx.pool
@@ -507,143 +676,38 @@ pub(crate) async fn open_streaming_candidate(
                     prev_failed = Some((candidate.id.clone(), e.code.clone()));
                     retained.record_open_failure(e, Some(candidate.id.clone()));
                     drop(account_slot);
+                    tried_failed.insert(candidate.id.clone());
                     if !retryable {
+                        stop_all = true;
                         break;
                     }
-                    continue;
-                }
-            }
-        };
-        let mut stale_blob_retried = false;
-        let mut open_transport_retries = 0usize;
-        let open_started = Instant::now();
-        let open_res = loop {
-            let wire_for_cand = if uploaded_resolved.attachments.is_empty() {
-                ctx.wire_bytes.clone()
-            } else {
-                match build_turn_wire(&TurnWireOptions {
-                    user_text: ctx.base_user_text.to_string(),
-                    system_text: None,
-                    images: uploaded_resolved.attachments.clone(),
-                    mode_category: ctx.mode_category,
-                    thinking_level: ctx.thinking_level,
-                    temporary_chat: ctx.temporary_chat,
-                    allow_native_tools: ctx.allow_native_tools,
-                    image_generation: false,
-                }) {
-                    Ok(w) => Bytes::from(w),
-                    Err(_) => {
-                        return Err(StreamOpenFailure {
-                            fault: GatewayFault::new("PROMPT_TOO_LARGE", 413),
-                            attempts,
-                            account_id: last_account_id,
-                            opened: false,
-                            failover_events,
-                        });
-                    }
-                }
-            };
-            let step_budget = match remaining_budget(ctx.deadline) {
-                Ok(b) => b,
-                Err(e) => break Err(e),
-            };
-            let grpc_timeout = ctx.grpc_timeout.unwrap_or(step_budget);
-            match open_h2_with_token_retry_stream(
-                ctx.accounts_mu,
-                ctx.profile,
-                candidate,
-                ctx.token_endpoint,
-                ctx.rpc_url,
-                wire_for_cand,
-                step_budget,
-                grpc_timeout,
-                ctx.env,
-            )
-            .await
-            {
-                Ok(stream) => {
-                    crate::gateway::transport_recovery::flush_account_rotated_token(
-                        ctx.store_mu,
-                        ctx.accounts_mu,
-                        &candidate.id,
-                    );
-                    break Ok(stream);
-                }
-                Err(e)
-                    if !stale_blob_retried
-                        && !uploaded_resolved.used_cached_keys.is_empty()
-                        && is_stale_blob_rejection(&e.code) =>
-                {
-                    if let Ok(accts) = ctx.accounts_mu.lock() {
-                        accts
-                            .blob_cache()
-                            .evict_keys(&uploaded_resolved.used_cached_keys);
-                    }
-                    stale_blob_retried = true;
-                    let Ok(retry_budget) = remaining_budget(ctx.deadline) else {
-                        break Err(e);
-                    };
-                    match upload_turn_media_for_candidate_detailed(
-                        ctx.accounts_mu,
-                        ctx.profile,
-                        candidate,
-                        ctx.token_endpoint,
-                        ctx.allow_insecure_test_downloads,
-                        ctx.media_items,
-                        true,
-                        retry_budget,
-                        ctx.env,
-                    )
-                    .await
-                    {
-                        Ok(fresh) => uploaded_resolved = fresh,
-                        Err(up_err) => break Err(up_err),
-                    }
-                }
-                Err(e)
-                    if crate::gateway::transport_recovery::maybe_retry_open_transport(
-                        &e,
-                        ctx.rpc_url,
-                        &mut open_transport_retries,
-                        ctx.deadline.saturating_duration_since(Instant::now()),
-                        ctx.deadline,
-                    )
-                    .await => {}
-                Err(e) => break Err(e),
-            }
-        };
-        match open_res {
-            Ok(stream) => {
-                let head_ms = u64::try_from(open_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                ctx.pool
-                    .stats()
-                    .record_head(&candidate.id, ctx.model_id, head_ms);
-                return Ok(OpenedCandidateStream {
-                    candidate_idx: idx,
-                    candidate: candidate.clone(),
-                    stream,
-                    uploaded_media: uploaded_resolved.attachments,
-                    used_cached_keys: uploaded_resolved.used_cached_keys,
-                    account_slot,
-                    attempts,
-                    failover_events,
-                    retained,
-                });
-            }
-            Err(e) => {
-                record_account_turn_failure(ctx.store_mu, ctx.accounts_mu, &candidate.id, &e);
-                ctx.pool
-                    .stats()
-                    .record_provider_failure(&candidate.id, ctx.model_id, &e);
-                let retryable = should_failover_fault(&ctx.pool.policy, &e);
-                prev_failed = Some((candidate.id.clone(), e.code.clone()));
-                retained.record_open_failure(e, Some(candidate.id.clone()));
-                drop(account_slot);
-                if !retryable {
-                    break;
                 }
             }
         }
+        if stop_all {
+            break;
+        }
+        if saw_busy
+            && candidates
+                .iter()
+                .skip(start_idx)
+                .any(|c| !tried_failed.contains(&c.id))
+            && let Ok(rem) = remaining_budget(ctx.deadline)
+        {
+            let _ = tokio::time::timeout(rem, slot_rx.changed()).await;
+            continue;
+        }
+        break;
+    }
+
+    if attempts == 0 && saw_busy_ever {
+        return Err(StreamOpenFailure {
+            fault: GatewayFault::new("ACCOUNT_BUSY", 409),
+            attempts,
+            account_id: last_account_id,
+            opened: false,
+            failover_events,
+        });
     }
 
     let (fault, account_id, opened) = retained.into_parts(last_account_id);
@@ -842,7 +906,9 @@ fn check_upstream_http_status(
     {
         fault = fault.with_retry_after_secs(secs);
     }
-    Err(fault.with_upstream_response())
+    Err(fault
+        .with_upstream_response()
+        .with_upstream_status(status.as_u16()))
 }
 
 /// Centralized retry / failover eligibility across HTTP, streaming, and media paths (`A-011`, `A-023`).

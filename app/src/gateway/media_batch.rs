@@ -179,9 +179,13 @@ pub(crate) async fn resolve_media_batch_concurrent(
             let budget_c = Arc::clone(&remaining_bytes);
             let env_c = env.clone();
             join_set.spawn(async move {
-                let _permit = sem_c
-                    .acquire_owned()
+                let sem_rem = batch_deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                    .ok_or_else(|| GatewayFault::new("IMAGE_DOWNLOAD_TIMEOUT", 504))?;
+                let _permit = tokio::time::timeout(sem_rem, sem_c.acquire_owned())
                     .await
+                    .map_err(|_| GatewayFault::new("IMAGE_DOWNLOAD_TIMEOUT", 504))?
                     .map_err(|_| GatewayFault::new("MEDIA_FETCH_FAILED", 502))?;
                 let (b, ct) = fetch_remote_media_with_budget(
                     &url_str,

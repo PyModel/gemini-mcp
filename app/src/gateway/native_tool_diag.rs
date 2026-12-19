@@ -222,8 +222,8 @@ pub struct NativeToolTurnTracker {
     pub youtube_tool_status_count: usize,
     pub youtube_final_invocation_count: usize,
     pub other_tool_status_count: usize,
+    pub raw_citation_count: usize,
     pub raw_source_count: usize,
-    pub revision_count: u32,
     pub has_tool_operations_flag: bool,
     pub conversation_id: Option<String>,
     pub conversation_id_ambiguous: bool,
@@ -250,8 +250,8 @@ impl NativeToolTurnTracker {
             youtube_tool_status_count: 0,
             youtube_final_invocation_count: 0,
             other_tool_status_count: 0,
+            raw_citation_count: 0,
             raw_source_count: 0,
-            revision_count: 0,
             has_tool_operations_flag: false,
             conversation_id: None,
             conversation_id_ambiguous: false,
@@ -267,6 +267,7 @@ impl NativeToolTurnTracker {
     pub fn has_ambiguous_google_trace(&self) -> bool {
         self.google_tool_status_count > 0
             || !self.citations.is_empty()
+            || self.raw_citation_count > 0
             || !self.web_sources.is_empty()
             || self.raw_source_count > 0
             || !self.excluded_urls.is_empty()
@@ -475,6 +476,8 @@ impl NativeToolTurnTracker {
             }
             for cf in mr_fields.iter().filter(|f| f.number == 6 && f.wire == 2) {
                 frame_cits += 1;
+                frame_had_meta = true;
+                self.raw_citation_count = self.raw_citation_count.saturating_add(1);
                 if frame_cits > MAX_ITEMS_PER_FRAME || self.citations.len() >= MAX_CUMULATIVE_ITEMS
                 {
                     self.set_fault("NATIVE_RESPONSE_LIMIT", 502);
@@ -482,7 +485,6 @@ impl NativeToolTurnTracker {
                 }
                 match decode_citation(cf.payload, self.frame_index) {
                     Ok(Some(cit)) => {
-                        frame_had_meta = true;
                         self.citations.push(cit);
                     }
                     Ok(None) => {}
@@ -494,6 +496,7 @@ impl NativeToolTurnTracker {
             }
             for sf in mr_fields.iter().filter(|f| f.number == 14 && f.wire == 2) {
                 frame_srcs += 1;
+                frame_had_meta = true;
                 self.raw_source_count = self.raw_source_count.saturating_add(1);
                 if frame_srcs > MAX_ITEMS_PER_FRAME
                     || self
@@ -507,7 +510,6 @@ impl NativeToolTurnTracker {
                 }
                 match decode_renderable_source(sf.payload, self.frame_index) {
                     Ok(Some(src)) => {
-                        frame_had_meta = true;
                         if src.force_account {
                             self.excluded_urls.push(src.url);
                         } else {

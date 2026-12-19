@@ -365,15 +365,31 @@ pub fn build_turn_wire_with_instance_id(
 /// 5-byte-framed gRPC messages in `raw`, ignoring incomplete trailing bytes or malformed frames.
 #[must_use]
 pub fn extract_conversation_id_from_grpc_bytes(raw: &[u8]) -> Option<String> {
-    let mut buf = BytesMut::from(raw);
-    let frames = decode_grpc_frames_bytes(&mut buf).ok()?;
+    let mut offset = 0usize;
     let mut found = None;
-    for frame in frames {
-        if let Ok(Some(decoded)) = decode_process_query_frame(&frame)
+    while let Some(header) = raw.get(offset..offset.saturating_add(5)) {
+        let compressed = header.first().copied().unwrap_or(1);
+        if compressed != 0 {
+            break;
+        }
+        let len_bytes: [u8; 4] = header.get(1..5)?.try_into().ok()?;
+        let frame_len = u32::from_be_bytes(len_bytes) as usize;
+        if frame_len > MAX_MESSAGE_BYTES {
+            break;
+        }
+        let start = offset.saturating_add(5);
+        let Some(end) = start.checked_add(frame_len) else {
+            break;
+        };
+        let Some(frame) = raw.get(start..end) else {
+            break;
+        };
+        if let Ok(Some(decoded)) = decode_process_query_frame(frame)
             && let Some(cid) = decoded.conversation_id
         {
             found = Some(cid);
         }
+        offset = end;
     }
     found
 }

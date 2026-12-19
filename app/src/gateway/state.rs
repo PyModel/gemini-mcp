@@ -523,6 +523,9 @@ impl StateStore {
             return Err(GatewayFault::bad_request("INVALID_SETTINGS"));
         }
         validate_settings_value(&loaded.settings, SettingsScope::Full)?;
+        for key in &mut loaded.keys {
+            key_usage::canonicalize_usage(&mut key.token_usage);
+        }
         self.data = loaded;
         Ok(())
     }

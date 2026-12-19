@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::gateway::accounts::AccountManager;
 use crate::gateway::api_auth::UsageCredit;
@@ -20,15 +20,16 @@ use crate::gateway::state::StateStore;
 use crate::gateway::streaming_format::{AbortTelemetryGuard, SseSender, ThoughtAccumulator};
 use crate::gateway::streaming_protocol::StreamProtocol;
 use crate::gateway::telemetry::TelemetryStore;
-use crate::gateway::turn_finalize::{finalize_turn_result, record_completed_turn_account};
-use crate::openai::caller_result::find_caller_result_match_offset;
+use crate::gateway::turn_finalize::{
+    finalize_turn_result, record_completed_turn_account, record_stream_account_failure,
+};
 use crate::openai::contract::{NormalizedChatRequest, ToolChoice};
 use crate::openai::response::TurnResult;
 use crate::openai::text_filter::{StreamingTextFilter, strip_grounding_span_markers};
 use crate::openai::tool_nonce::{
     ToolDriftCheck, ToolDriftReason, build_midstream_tool_splice_prompt,
     build_tool_drift_retry_prompt, detect_tool_drift_reason, extract_nonce_tool_calls,
-    strip_builtin_code_exec_tail,
+    has_caller_result_after_closed_tool_calls, strip_builtin_code_exec_tail,
 };
 use crate::openai::tool_repair::{
     build_tool_malformed_retry_prompt, has_unclosed_tool_envelope, is_recoverable_tool_fault,
@@ -86,10 +87,18 @@ pub(crate) fn apply_streaming_snapshot(
     text: &str,
     committed: bool,
     published_content: &str,
-) -> Result<(), GatewayFault> {
-    match snapshot.observe_frame(response_id, text, committed, published_content, |s| {
-        strip_grounding_span_markers(s).text
-    })? {
+    continuation_prefix: Option<&str>,
+    continuation_overlap: Option<usize>,
+) -> Result<SnapshotUpdate, GatewayFault> {
+    let update = snapshot.observe_frame(response_id, text, committed, published_content, |s| {
+        let combined = crate::gateway::transport_recovery::combine_continuation_text(
+            continuation_prefix,
+            continuation_overlap,
+            s,
+        );
+        strip_grounding_span_markers(&combined).text
+    })?;
+    match update {
         SnapshotUpdate::ResetUncommitted => {
             idle_tracker.reset_on_revision();
             thought_acc.reset();
@@ -99,7 +108,7 @@ pub(crate) fn apply_streaming_snapshot(
         SnapshotUpdate::Append | SnapshotUpdate::Rebased => {}
     }
     idle_tracker.on_text_progress(Instant::now());
-    Ok(())
+    Ok(update)
 }
 
 /// Returns `true` when client tools are active and `text` already contains closed valid tool calls.
@@ -133,14 +142,10 @@ pub(crate) fn should_early_stop_caller_result(
     declared_schemas: &BTreeMap<String, Value>,
     parallel_tool_calls: bool,
 ) -> bool {
-    tool_nonce.is_some()
-        && find_caller_result_match_offset(text).is_some()
-        && has_completed_streaming_tool_calls(
-            text,
-            tool_nonce,
-            declared_schemas,
-            parallel_tool_calls,
-        )
+    let Some(nonce) = tool_nonce else {
+        return false;
+    };
+    has_caller_result_after_closed_tool_calls(text, nonce, declared_schemas, parallel_tool_calls)
 }
 
 /// Evaluates streaming tool-drift and malformed tool-call recovery, returning `Ok(Some((prompt,
@@ -254,6 +259,7 @@ pub(crate) fn check_pre_commit_structured_output(
     normalized: &NormalizedChatRequest,
     prompt_chars: usize,
     base_user_text: &str,
+    max_prompt_bytes: usize,
     same_account_output_retries: usize,
     deadline: Instant,
 ) -> StructuredCheckOutcome {
@@ -274,7 +280,7 @@ pub(crate) fn check_pre_commit_structured_output(
                     crate::gateway::output_recovery::append_structured_output_recovery(
                         base_user_text,
                         &e.code,
-                        usize::MAX,
+                        max_prompt_bytes,
                     )
             {
                 StructuredCheckOutcome::RetryPrompt(retry_prompt)
@@ -285,9 +291,79 @@ pub(crate) fn check_pre_commit_structured_output(
     }
 }
 
+/// Reopen mode distinguishing transport retries, downgrade backoff, and output recovery so output
+/// retries never consume the downgrade backoff counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamReopenMode {
+    Transport,
+    DowngradeBackoff,
+    OutputRecovery,
+}
+
+/// Runs a same-account pre-output stream reopen, counting each attempted transport reopen and
+/// consuming any remaining transport retry budget if reopening fails transiently.
+/// Returns `None` if the downstream SSE client disconnected.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared pre-output transport/downgrade/output reopen loop"
+)]
+async fn reopen_stream_with_retry_budget(
+    rc: &crate::gateway::transport_recovery::StreamReopenCtx<'_>,
+    candidate: &crate::gateway::provider::CandidateAccount,
+    initial_wait: Duration,
+    mode: StreamReopenMode,
+    wire_bytes: bytes::Bytes,
+    transport_retries: &mut usize,
+    backoff_round: &mut usize,
+    progress_budget: Duration,
+    progress_ceiling: Instant,
+    deadline: &mut Instant,
+) -> Option<Result<(crate::wire::transport::H2Stream, Instant, Instant), GatewayFault>> {
+    use crate::gateway::transport_recovery::{
+        MAX_SAME_ACCOUNT_TRANSPORT_RETRIES, is_transient_transport_fault,
+        refreshed_attempt_deadline, sleep_and_reopen_stream, transport_retry_delay,
+    };
+
+    let is_transport_retry = mode == StreamReopenMode::Transport;
+    let mut wait = initial_wait;
+    loop {
+        if is_transport_retry {
+            *transport_retries += 1;
+            *deadline = refreshed_attempt_deadline(progress_budget, progress_ceiling);
+        }
+        let open_started = Instant::now();
+        let res =
+            sleep_and_reopen_stream(rc, candidate, wait, wire_bytes.clone(), *deadline).await?;
+        let headers_at = Instant::now();
+        match res {
+            Ok(stream) => {
+                if mode == StreamReopenMode::DowngradeBackoff {
+                    *backoff_round += 1;
+                }
+                return Some(Ok((stream, open_started, headers_at)));
+            }
+            Err(e) => {
+                if is_transport_retry && is_transient_transport_fault(&e) {
+                    crate::wire::h2_pool::evict_all_for_origin(rc.rpc_url);
+                    if let Some(next_wait) = transport_retry_delay(
+                        *transport_retries,
+                        MAX_SAME_ACCOUNT_TRANSPORT_RETRIES,
+                        progress_budget,
+                        progress_ceiling,
+                    ) {
+                        wait = next_wait;
+                        continue;
+                    }
+                }
+                return Some(Err(e));
+            }
+        }
+    }
+}
+
 /// Result of attempting a pre-output same-account retry (output recovery, transport, or backoff).
 pub(crate) enum SameAccountRetryResult {
-    Reopened(crate::wire::transport::H2Stream, bool),
+    Reopened(crate::wire::transport::H2Stream, bool, Instant, Instant),
     ClientClosed,
     Failed(GatewayFault),
     NotApplicable,
@@ -325,9 +401,7 @@ pub(crate) async fn try_pre_output_same_account_retry(
     progress_ceiling: Instant,
     deadline: &mut Instant,
 ) -> SameAccountRetryResult {
-    use crate::gateway::transport_recovery::{
-        active_candidate_wire, pre_output_reopen_plan, reopen_stream_with_retry_budget,
-    };
+    use crate::gateway::transport_recovery::{active_candidate_wire, pre_output_reopen_plan};
 
     if let Some(delay) = crate::gateway::output_recovery::should_retry_same_account_output(
         err,
@@ -356,7 +430,7 @@ pub(crate) async fn try_pre_output_same_account_retry(
             reopen_ctx,
             active_candidate,
             Duration::ZERO,
-            false,
+            StreamReopenMode::OutputRecovery,
             reopen_wire,
             transport_retries,
             backoff_round,
@@ -368,9 +442,9 @@ pub(crate) async fn try_pre_output_same_account_retry(
         else {
             return SameAccountRetryResult::ClientClosed;
         };
-        if let Ok(reopened) = open_res {
+        if let Ok((reopened, open_started, headers_at)) = open_res {
             *same_account_output_retries += 1;
-            return SameAccountRetryResult::Reopened(reopened, false);
+            return SameAccountRetryResult::Reopened(reopened, false, open_started, headers_at);
         }
     }
     if let Some((wait, is_tr)) = pre_output_reopen_plan(
@@ -407,11 +481,16 @@ pub(crate) async fn try_pre_output_same_account_retry(
             Ok(w) => w,
             Err(e) => return SameAccountRetryResult::Failed(e),
         };
+        let mode = if is_tr {
+            StreamReopenMode::Transport
+        } else {
+            StreamReopenMode::DowngradeBackoff
+        };
         let Some(reopen_res) = reopen_stream_with_retry_budget(
             reopen_ctx,
             active_candidate,
             wait,
-            is_tr,
+            mode,
             reopen_wire,
             transport_retries,
             backoff_round,
@@ -424,157 +503,340 @@ pub(crate) async fn try_pre_output_same_account_retry(
             return SameAccountRetryResult::ClientClosed;
         };
         return match reopen_res {
-            Ok(reopened) => SameAccountRetryResult::Reopened(reopened, is_tr),
+            Ok((reopened, open_started, headers_at)) => {
+                SameAccountRetryResult::Reopened(reopened, is_tr, open_started, headers_at)
+            }
             Err(e) => SameAccountRetryResult::Failed(e),
         };
     }
     SameAccountRetryResult::NotApplicable
 }
 
-/// Populates `incomplete`, `incomplete_details` (preserving `"upstream_stream_closed_early"` as
-/// `reason` and adding `"code"`), and `output_error` on a partial-fallback turn.
-pub(crate) fn apply_partial_fallback_turn(
-    turn: &mut TurnResult,
-    partial_err: Option<&GatewayFault>,
-    include_output_error: bool,
-) {
-    turn.incomplete = true;
-    if let Some(pe) = partial_err {
-        turn.incomplete_details = Some(json!({
-            "reason": "upstream_stream_closed_early",
-            "code": pe.code,
-        }));
-        if include_output_error {
-            turn.output_error = pe.to_error_payload().get("error").cloned();
-        }
-    } else {
-        turn.incomplete_details = Some(json!({ "reason": "upstream_stream_closed_early" }));
-    }
+/// Outcome of attempting pre-output account failover in the streaming engine.
+pub(crate) enum StreamFailoverOutcome {
+    Switched(Box<crate::gateway::provider::OpenedCandidateStream>),
+    Exhausted(GatewayFault, String),
+    ClientClosed,
 }
 
-/// Drains terminal HTTP/2 trailers on a streaming turn while capturing any late `conversation_id`
-/// (`ClientGenerateResponse.2.1`) from post-completion frames and scheduling background cleanup.
-pub(crate) async fn drain_stream_trailers_observing_cid(
-    h2_stream: &mut crate::wire::transport::H2Stream,
-    buf: &mut bytes::BytesMut,
-    hit_eof: bool,
-    drain_completed: bool,
-    temporary_chat: bool,
-    conv_id: &mut Option<String>,
-) -> Result<Option<http::HeaderMap>, GatewayFault> {
-    let mut tail = if !temporary_chat && !hit_eof {
-        std::mem::take(buf)
-    } else {
-        bytes::BytesMut::new()
-    };
-    let res = if hit_eof {
-        h2_stream.trailers().await
-    } else if drain_completed {
-        h2_stream
-            .drain_terminal_trailers_with_tail(
-                crate::gateway::provider::TERMINAL_TRAILER_DRAIN_TIMEOUT,
-                (!temporary_chat).then_some(&mut tail),
-            )
-            .await
-    } else {
-        Ok(None)
-    };
-    if !temporary_chat
-        && conv_id.is_none()
-        && let Some(cid) = crate::wire::robin::extract_conversation_id_from_grpc_bytes(&tail)
-    {
-        *conv_id = Some(cid);
-    }
-    res
-}
-
-pub(crate) fn maybe_cleanup_stream_conversation(
-    temporary_chat: bool,
-    conv_id: Option<String>,
+/// Records the current account failure and attempts to open the next streaming candidate while
+/// keeping downstream SSE alive with keepalive frames.
+#[expect(clippy::too_many_arguments, reason = "streaming failover helper")]
+pub(crate) async fn try_stream_account_failover(
+    sse: &SseSender,
+    keepalive_interval: Duration,
+    keepalive_frame: &'static [u8],
+    store_mu: &Arc<Mutex<StateStore>>,
     accounts_mu: &Arc<Mutex<AccountManager>>,
-    reopen_ctx: &crate::gateway::transport_recovery::StreamReopenCtx<'_>,
-    candidate: &crate::gateway::provider::CandidateAccount,
-) {
-    if !temporary_chat && let Some(cid) = conv_id {
-        crate::gateway::media_turn::spawn_background_conversation_cleanup(
-            accounts_mu,
-            reopen_ctx.profile,
-            candidate,
-            reopen_ctx.rpc_url,
-            reopen_ctx.token_endpoint,
-            &cid,
-            reopen_ctx.env,
-        );
+    telemetry_mu: &Arc<Mutex<TelemetryStore>>,
+    pool_bg: &AccountPool,
+    request_id: &str,
+    model_id: &str,
+    account_id: &str,
+    err: &GatewayFault,
+    retained: &mut FailedAttemptRetention,
+    retry_ctx: &crate::gateway::provider::StreamOpenContext<'_>,
+    selected_candidates: &[crate::gateway::provider::CandidateAccount],
+    next_start_idx: usize,
+) -> StreamFailoverOutcome {
+    record_stream_account_failure(store_mu, accounts_mu, pool_bg, account_id, model_id, err);
+    let (prev_id, prev_code) = (account_id.to_string(), err.code.clone());
+    retained.record(err.clone(), Some(prev_id.clone()), true);
+    let Some(fo_res) = sse
+        .drive_with_keepalive(
+            crate::gateway::provider::open_streaming_candidate(
+                retry_ctx,
+                selected_candidates,
+                next_start_idx,
+                Some((prev_id, prev_code)),
+            ),
+            keepalive_interval,
+            keepalive_frame,
+        )
+        .await
+    else {
+        return StreamFailoverOutcome::ClientClosed;
+    };
+    match fo_res {
+        Ok(next) => {
+            if let Ok(mut telem) = telemetry_mu.lock() {
+                for (from_id, to_id, reason) in &next.failover_events {
+                    telem.record_failover(from_id, to_id, reason, request_id);
+                }
+            }
+            StreamFailoverOutcome::Switched(Box::new(next))
+        }
+        Err(crate::gateway::provider::StreamOpenFailure {
+            fault: final_err,
+            account_id: failed_acct,
+            opened: fail_opened,
+            failover_events: fo_events,
+            ..
+        }) => {
+            if let Ok(mut telem) = telemetry_mu.lock() {
+                for (from_id, to_id, reason) in &fo_events {
+                    telem.record_failover(from_id, to_id, reason, request_id);
+                }
+            }
+            let mut resolved_acct = account_id.to_string();
+            let resolved =
+                retained.resolve_into(final_err, failed_acct, fail_opened, &mut resolved_acct);
+            StreamFailoverOutcome::Exhausted(resolved, resolved_acct)
+        }
     }
 }
 
-pub(crate) fn sum_stream_retries(counts: &[usize]) -> u64 {
-    u64::try_from(counts.iter().copied().fold(0usize, usize::saturating_add)).unwrap_or(u64::MAX)
+/// Outcome of checking and optionally retrying pre-commit structured output on a stream.
+pub(crate) enum StructuredRetryOutcome {
+    Done(Box<TurnResult>),
+    Reopened(crate::wire::transport::H2Stream, Instant),
+    Failed(GatewayFault),
+    KeepCurrent,
+    ClientClosed,
 }
 
+/// Validates pre-commit structured output and executes the one-shot recovery reopen if eligible.
 #[expect(
     clippy::too_many_arguments,
-    clippy::fn_params_excessive_bools,
-    reason = "internal post-stream turn resolver"
+    reason = "streaming structured-output recovery helper"
 )]
-pub(crate) fn resolve_stream_turn_result(
-    stream_err: Option<GatewayFault>,
-    pre_finalized_turn: Option<TurnResult>,
-    effective_final: &str,
-    thought: Option<&str>,
+pub(crate) async fn check_and_retry_structured_output(
+    eff: &str,
+    thoughts: Option<&str>,
     completed: bool,
     declared_schemas: &BTreeMap<String, Value>,
     tool_nonce: Option<&str>,
     normalized: &NormalizedChatRequest,
     prompt_chars: usize,
-    splice_mode: bool,
-    emitted_text: &str,
-    partial_fallback: bool,
-    partial_err: Option<&GatewayFault>,
-    include_partial_err: bool,
-) -> Result<TurnResult, GatewayFault> {
-    if let Some(err) = stream_err {
-        return Err(err);
+    base_user_text: &str,
+    max_prompt_bytes: usize,
+    same_account_output_retries: usize,
+    deadline: Instant,
+    reopen_ctx: &crate::gateway::transport_recovery::StreamReopenCtx<'_>,
+    active_candidate: &crate::gateway::provider::CandidateAccount,
+    uploaded_media: &[crate::wire::robin::NativeAttachment],
+    temporary_chat: bool,
+    allow_native_tools: bool,
+) -> StructuredRetryOutcome {
+    match check_pre_commit_structured_output(
+        eff,
+        thoughts,
+        completed,
+        declared_schemas,
+        tool_nonce,
+        normalized,
+        prompt_chars,
+        base_user_text,
+        max_prompt_bytes,
+        same_account_output_retries,
+        deadline,
+    ) {
+        StructuredCheckOutcome::Done(turn) => StructuredRetryOutcome::Done(turn),
+        StructuredCheckOutcome::RetryPrompt(retry_prompt) => {
+            let struct_start = Instant::now();
+            let Some(open_res) = crate::gateway::transport_recovery::reopen_stream_with_prompt(
+                reopen_ctx,
+                active_candidate,
+                retry_prompt,
+                uploaded_media,
+                normalized.model.mode_category,
+                normalized.thinking_level,
+                temporary_chat,
+                allow_native_tools,
+                deadline,
+            )
+            .await
+            else {
+                return StructuredRetryOutcome::ClientClosed;
+            };
+            match open_res {
+                Ok(reopened) => StructuredRetryOutcome::Reopened(reopened, struct_start),
+                Err(_) => StructuredRetryOutcome::KeepCurrent,
+            }
+        }
+        StructuredCheckOutcome::Failed(e) => StructuredRetryOutcome::Failed(e),
     }
-    let mut turn = match pre_finalized_turn {
-        Some(t) => t,
-        None => finalize_turn_result(
-            effective_final,
-            thought,
-            completed,
-            declared_schemas,
-            tool_nonce,
-            normalized,
-            prompt_chars,
-        )?,
-    };
-    if splice_mode && !emitted_text.is_empty() {
-        emitted_text.clone_into(&mut turn.content);
-    }
-    if partial_fallback {
-        apply_partial_fallback_turn(&mut turn, partial_err, include_partial_err);
-    }
-    Ok(turn)
 }
 
-/// Persists per-account/per-model failure metadata and records ephemeral provider failure stats.
-pub(crate) fn record_stream_account_failure(
-    store_mu: &Arc<Mutex<StateStore>>,
-    accounts_mu: &Arc<Mutex<AccountManager>>,
-    pool: &AccountPool,
-    account_id: &str,
-    model_id: &str,
+/// Outcome of attempting streaming tool-drift / malformed-tool-call recovery.
+pub(crate) enum ToolRetryOutcome {
+    Reopened(crate::wire::transport::H2Stream, Instant, bool),
+    NoRetry,
+    Failed(GatewayFault),
+    ClientClosed,
+}
+
+/// Evaluates and, when eligible, executes a streaming tool-drift or malformed-tool-call reopen.
+#[expect(clippy::too_many_arguments, reason = "streaming tool retry helper")]
+pub(crate) async fn try_streaming_tool_retry(
+    final_text: &str,
+    nonce: &str,
+    declared_schemas: &BTreeMap<String, Value>,
+    normalized: &NormalizedChatRequest,
+    base_user_text: &str,
+    emitted_text: &str,
+    saw_code_exec: bool,
+    drift_retries: usize,
+    deadline: Instant,
+    reopen_ctx: &crate::gateway::transport_recovery::StreamReopenCtx<'_>,
+    active_candidate: &crate::gateway::provider::CandidateAccount,
+    uploaded_media: &[crate::wire::robin::NativeAttachment],
+    temporary_chat: bool,
+    allow_native_tools: bool,
+) -> ToolRetryOutcome {
+    match plan_streaming_tool_retry(
+        final_text,
+        nonce,
+        declared_schemas,
+        normalized,
+        base_user_text,
+        emitted_text,
+        saw_code_exec,
+        drift_retries,
+        deadline,
+    ) {
+        Ok(Some((prompt, enter_splice))) => {
+            let reopen_start = Instant::now();
+            let Some(open_res) = crate::gateway::transport_recovery::reopen_stream_with_prompt(
+                reopen_ctx,
+                active_candidate,
+                prompt,
+                uploaded_media,
+                normalized.model.mode_category,
+                normalized.thinking_level,
+                temporary_chat,
+                allow_native_tools,
+                deadline,
+            )
+            .await
+            else {
+                return ToolRetryOutcome::ClientClosed;
+            };
+            match open_res {
+                Ok(new_stream) => {
+                    ToolRetryOutcome::Reopened(new_stream, reopen_start, enter_splice)
+                }
+                Err(e) => ToolRetryOutcome::Failed(e),
+            }
+        }
+        Ok(None) => ToolRetryOutcome::NoRetry,
+        Err(e) => ToolRetryOutcome::Failed(e),
+    }
+}
+
+/// Outcome of handling a post-commit streaming transport failure.
+pub(crate) enum PostCommitTransportAction {
+    Reopened(crate::wire::transport::H2Stream, Instant),
+    PartialFallback(GatewayFault),
+    Unhandled,
+    ClientClosed,
+}
+
+/// Handles post-commit streaming transport failure: attempts one-shot continuation reopen or
+/// verified partial fallback when eligible.
+#[expect(clippy::too_many_arguments, reason = "streaming post-commit recovery")]
+pub(crate) async fn handle_post_commit_stream_transport_error(
     err: &GatewayFault,
-) {
-    crate::gateway::provider::record_account_turn_failure_for_model(
-        store_mu,
-        accounts_mu,
-        account_id,
-        model_id,
+    reopen_ctx: &crate::gateway::transport_recovery::StreamReopenCtx<'_>,
+    active_candidate: &crate::gateway::provider::CandidateAccount,
+    base_user_text: &str,
+    current_user_text: &str,
+    emitted_text: &str,
+    uploaded_media: &[crate::wire::robin::NativeAttachment],
+    normalized: &NormalizedChatRequest,
+    temporary_chat: bool,
+    allow_native_tools: bool,
+    tool_open: bool,
+    verify_in: &crate::gateway::provider::OutputVerifyInput<'_>,
+    generic_replies: &crate::gateway::generic_replies::GenericReplies,
+    sse: &SseSender,
+    progress_budget: Duration,
+    progress_ceiling: Instant,
+    deadline: &mut Instant,
+    continuation_retries: usize,
+) -> PostCommitTransportAction {
+    if continuation_retries == 0
+        && normalized.response_format.is_none()
+        && !tool_open
+        && !sse.is_closed()
+    {
+        let cont_start = Instant::now();
+        let Some(cont_res) = crate::gateway::transport_recovery::try_reopen_continuation(
+            reopen_ctx,
+            active_candidate,
+            base_user_text,
+            emitted_text,
+            uploaded_media,
+            normalized.model.mode_category,
+            normalized.thinking_level,
+            temporary_chat,
+            allow_native_tools,
+            progress_budget,
+            progress_ceiling,
+            deadline,
+        )
+        .await
+        else {
+            return PostCommitTransportAction::ClientClosed;
+        };
+        if let Some(reopened) = cont_res {
+            return PostCommitTransportAction::Reopened(reopened, cont_start);
+        }
+    }
+    if crate::gateway::transport_recovery::can_deliver_verified_partial(
         err,
-    );
-    pool.stats()
-        .record_provider_failure(account_id, model_id, err);
+        emitted_text,
+        normalized.response_format.is_some(),
+        tool_open,
+        verify_in,
+        generic_replies,
+        current_user_text,
+    ) {
+        return PostCommitTransportAction::PartialFallback(err.clone());
+    }
+    PostCommitTransportAction::Unhandled
+}
+
+/// Handles a streaming `IdleTimeout` poll: returns `Some(true)` to break out as idle-completed,
+/// `Some(false)` after sending a keepalive frame, or `None` if the downstream client closed.
+#[expect(clippy::too_many_arguments, reason = "streaming idle timeout helper")]
+pub(crate) async fn handle_stream_idle_timeout(
+    hold_for_tools: bool,
+    final_text: &str,
+    tool_nonce: Option<&str>,
+    candidate_finished: bool,
+    completed: &mut bool,
+    exited_via_idle: &mut bool,
+    idle_completed: &mut bool,
+    sse: &SseSender,
+    keepalive_frame: &'static [u8],
+) -> Option<bool> {
+    let tool_open = hold_for_tools && has_unclosed_tool_envelope(final_text, tool_nonce);
+    if !final_text.is_empty() && !tool_open {
+        *completed = true;
+        *exited_via_idle = true;
+        if !candidate_finished {
+            *idle_completed = true;
+        }
+        return Some(true);
+    }
+    if !sse.send(bytes::Bytes::from_static(keepalive_frame)).await {
+        return None;
+    }
+    Some(false)
+}
+
+/// Records the first time-to-first-byte sample if unset.
+pub(crate) fn record_stream_ttfb(
+    started: Instant,
+    ttfb_ms: &mut Option<u64>,
+    abort_telem: &mut AbortTelemetryGuard,
+) {
+    if ttfb_ms.is_none() {
+        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        *ttfb_ms = Some(ms);
+        abort_telem.ttfb_ms = Some(ms);
+    }
 }
 
 /// Persists account outcomes, resolves retained failures, attaches timings/revisions, and closes
@@ -591,7 +853,9 @@ pub(crate) async fn finish_streaming_turn(
     accounts_mu: &Arc<Mutex<AccountManager>>,
     telemetry_mu: &Arc<Mutex<TelemetryStore>>,
     pool_bg: &AccountPool,
+    env: &crate::gateway::environment::EnvSnapshot,
     credit: &UsageCredit,
+    session_lease: Option<crate::gateway::session_affinity::SessionLease>,
     abort_telem: &mut AbortTelemetryGuard,
     mut retained: FailedAttemptRetention,
     mut account_id: String,
@@ -601,6 +865,7 @@ pub(crate) async fn finish_streaming_turn(
     failure_recorded: bool,
     partial_fallback: bool,
     verify_model: bool,
+    any_thought_emitted: bool,
     emitted_text: &str,
     can_stream_deltas: bool,
     elapsed_ms: u64,
@@ -635,8 +900,31 @@ pub(crate) async fn finish_streaming_turn(
     let result = result.map_err(|err| {
         let best = retained.resolve_into(err, Some(account_id.clone()), true, &mut account_id);
         abort_telem.account_id.clone_from(&account_id);
-        best
+        if emitted_text.is_empty()
+            && !any_thought_emitted
+            && matches!(
+                protocol,
+                StreamProtocol::OpenAiChat { .. } | StreamProtocol::OpenAiResponses { .. }
+            )
+        {
+            crate::gateway::output_recovery::maybe_map_terminal_generation_failed(
+                best,
+                matches!(protocol, StreamProtocol::OpenAiResponses { .. }),
+                crate::gateway::environment::parse_terminal_generation_failed_env(env)
+                    .unwrap_or(false),
+                true,
+            )
+        } else {
+            best
+        }
     });
+    let outcome_for_lease = match &result {
+        Ok(_) => Ok(()),
+        Err(err) => Err(matches!(
+            err.kind(),
+            crate::gateway::error::FaultKind::Client | crate::gateway::error::FaultKind::Abandoned
+        )),
+    };
     abort_telem.native_response_revisions = (revisions > 0).then_some(revisions);
     abort_telem.timings = timings;
     protocol
@@ -649,4 +937,18 @@ pub(crate) async fn finish_streaming_turn(
             (elapsed_ms, total_retries),
         )
         .await;
+    if let Some(lease) = session_lease {
+        let aborted = sse
+            .aborted_flag()
+            .load(std::sync::atomic::Ordering::Acquire)
+            || sse
+                .timed_out_flag()
+                .load(std::sync::atomic::Ordering::Acquire);
+        if !aborted {
+            match outcome_for_lease {
+                Ok(()) => lease.record_success(&account_id),
+                Err(benign) => lease.record_failure(Some(&account_id), model_id, benign),
+            }
+        }
+    }
 }

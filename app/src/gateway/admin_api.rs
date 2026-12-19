@@ -30,11 +30,15 @@ const KEY_POLICY_BODY_LIMIT: usize = 65_536;
 
 impl GatewayApp {
     pub(super) fn overview_json(&self) -> Result<Value, GatewayFault> {
-        let store = self.store.lock()?;
-        let ready = self.pool.ready(&store, self.shutdown_phase());
-        let avail = self.pool.availability(&store);
-        let settings = store.settings();
-        let mut accounts = self.pool.snapshot_accounts(&store);
+        let (ready, avail, settings, mut accounts, key_count) = {
+            let store = self.store.lock()?;
+            let ready = self.pool.ready(&store, self.shutdown_phase());
+            let avail = self.pool.availability(&store);
+            let settings = store.settings();
+            let accounts = self.pool.snapshot_accounts(&store);
+            let key_count = store.list_keys().len();
+            (ready, avail, settings, accounts, key_count)
+        };
         let telem = self.telemetry.lock()?;
         for acc in &mut accounts {
             telem.enrich_account_snapshot(acc);
@@ -107,7 +111,7 @@ impl GatewayApp {
             },
             "prefixCache": { "enabled": settings.prefix_cache_enabled, "entries": 0 },
             "modelTelemetry": model_telemetry,
-            "keyCount": store.list_keys().len(),
+            "keyCount": key_count,
             "settings": settings,
         }))
     }
@@ -370,6 +374,7 @@ impl GatewayApp {
                     };
                     record_login_side_effects(&self.store, &self.accounts, &se, &self.env, aid);
                 }
+                self.metrics.admission.pump();
                 return Ok(json_response(200, &res, &[]));
             }
             if !rest.is_empty() && !rest.contains('/') {
@@ -442,6 +447,7 @@ impl GatewayApp {
                 .await
                 {
                     Ok(terms) => {
+                        self.metrics.admission.pump();
                         return Ok(json_response(
                             200,
                             &json!({ "terms": terms, "generationRequests": 0 }),
@@ -498,6 +504,7 @@ impl GatewayApp {
                     id,
                 )
                 .await?;
+                self.metrics.admission.pump();
                 return Ok(json_response(200, &json!({ "subscription": sub }), &[]));
             }
             if let Some(id) = rest.strip_suffix("/cooldown/clear")
@@ -507,12 +514,15 @@ impl GatewayApp {
             {
                 let parsed = read_json_object(headers, body, 4096, false).await?;
                 only_keys(&parsed, &[])?;
-                let mut store = self.store.lock()?;
-                let accts = self.accounts.lock()?;
-                accts.clear_account_cooldown(&mut store, id)?;
+                {
+                    let mut store = self.store.lock()?;
+                    let accts = self.accounts.lock()?;
+                    accts.clear_account_cooldown(&mut store, id)?;
+                }
                 self.telemetry
                     .lock()?
                     .record_audit("account.cooldown_cleared", id);
+                self.metrics.admission.pump();
                 return Ok(json_response(
                     200,
                     &json!({ "ok": true, "accountId": id }),
@@ -540,9 +550,12 @@ impl GatewayApp {
             if !rest.is_empty() && !rest.contains('/') {
                 if method == Method::PATCH {
                     let parsed = read_json_object(headers, body, 4096, false).await?;
-                    let mut store = self.store.lock()?;
-                    let mut accts = self.accounts.lock()?;
-                    accts.update_account(&mut store, rest, &parsed)?;
+                    {
+                        let mut store = self.store.lock()?;
+                        let mut accts = self.accounts.lock()?;
+                        accts.update_account(&mut store, rest, &parsed)?;
+                    }
+                    self.metrics.admission.pump();
                     return Ok(json_response(200, &json!({ "ok": true }), &[]));
                 }
                 if method == Method::DELETE {
@@ -635,6 +648,7 @@ impl GatewayApp {
 
         if method == Method::PATCH && path == "/admin/api/settings" {
             let parsed = read_json_object(headers, body, 16_384, false).await?;
+            let _reload_guard = self.reload_lock.lock().await;
             let updated = {
                 let mut store = self.store.lock()?;
                 store.update_settings(&parsed)?
@@ -663,7 +677,7 @@ impl GatewayApp {
                     "tokenPrices": token_prices,
                     "counts": {
                         "accounts": o.get("accounts").and_then(Value::as_array).map_or(0, Vec::len),
-                        "sessions": 0,
+                        "sessions": o.get("sessions").and_then(Value::as_array).map_or(0, Vec::len),
                         "keys": o.get("keyCount"),
                         "failovers": o.get("failovers").and_then(Value::as_array).map_or(0, Vec::len),
                     },

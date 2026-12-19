@@ -165,6 +165,17 @@ impl GatewayFault {
     }
 
     #[must_use]
+    pub fn with_upstream_status(mut self, status: u16) -> Self {
+        self.extra_mut().upstream_status = Some(status);
+        self
+    }
+
+    #[must_use]
+    pub fn upstream_status(&self) -> Option<u16> {
+        self.extra.as_deref().and_then(|e| e.upstream_status)
+    }
+
+    #[must_use]
     pub fn with_tool_protocol_reason(mut self, reason: impl Into<String>) -> Self {
         self.extra_mut().tool_protocol_reason = Some(reason.into());
         self

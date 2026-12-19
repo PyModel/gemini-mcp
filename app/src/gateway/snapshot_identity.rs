@@ -38,26 +38,27 @@ impl SnapshotTracker {
         published_content: &str,
         visible_fn: impl FnOnce(&str) -> String,
     ) -> Result<SnapshotUpdate, GatewayFault> {
-        if let Some(rid) = response_id.filter(|s| !s.is_empty()) {
-            if let Some(ref existing) = self.snapshot_id {
-                if existing != rid {
-                    return Err(GatewayFault::new("INVALID_NATIVE_RESPONSE", 502));
-                }
-            } else {
-                self.snapshot_id = Some(rid.to_string());
-            }
+        let incoming_id = response_id.filter(|s| !s.is_empty());
+        if let (Some(existing), Some(rid)) = (self.snapshot_id.as_deref(), incoming_id)
+            && existing != rid
+        {
+            return Err(GatewayFault::new("INVALID_NATIVE_RESPONSE", 502));
         }
 
         if self.raw_text.is_empty() || text.starts_with(&self.raw_text) {
             self.raw_text.clear();
             self.raw_text.push_str(text);
+            if self.snapshot_id.is_none()
+                && let Some(rid) = incoming_id
+            {
+                self.snapshot_id = Some(rid.to_string());
+            }
             return Ok(SnapshotUpdate::Append);
         }
 
-        // Non-monotonic replacement: requires verified matching `response_id`.
-        let same_id = response_id
-            .filter(|s| !s.is_empty())
-            .is_some_and(|rid| self.snapshot_id.as_deref() == Some(rid));
+        // Non-monotonic replacement: requires verified matching `response_id` already bound
+        // before this frame arrived.
+        let same_id = incoming_id.is_some_and(|rid| self.snapshot_id.as_deref() == Some(rid));
         if !same_id {
             return Err(GatewayFault::new("NON_MONOTONIC_NATIVE_RESPONSE", 502));
         }

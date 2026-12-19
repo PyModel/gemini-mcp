@@ -369,6 +369,42 @@ pub fn extract_nonce_tool_calls(
     })
 }
 
+/// Returns `true` when `raw_text` contains at least one closed valid nonce tool call AND a
+/// hallucinated `[Caller tool result]` marker appears strictly after an accepted closed tool call.
+#[must_use]
+pub fn has_caller_result_after_closed_tool_calls(
+    raw_text: &str,
+    nonce: &str,
+    declared_schemas: &BTreeMap<String, Value>,
+    parallel_tool_calls: bool,
+) -> bool {
+    if declared_schemas.is_empty()
+        || crate::openai::tool_repair::has_unclosed_tool_envelope(raw_text, Some(nonce))
+    {
+        return false;
+    }
+    if !extract_nonce_tool_calls(
+        raw_text,
+        nonce,
+        declared_schemas,
+        &ToolChoice::Auto,
+        parallel_tool_calls,
+    )
+    .is_ok_and(|o| !o.tool_calls.is_empty())
+    {
+        return false;
+    }
+    let (cleaned_raw, _) = strip_builtin_code_exec_tail(raw_text);
+    let (_, close_tag) = tool_nonce_tags(nonce);
+    let Some(first_close) = cleaned_raw.find(close_tag.as_str()) else {
+        return false;
+    };
+    let Some(after_close) = cleaned_raw.get(first_close.saturating_add(close_tag.len())..) else {
+        return false;
+    };
+    crate::openai::caller_result::find_caller_result_match_offset(after_close).is_some()
+}
+
 /// Returns the raw byte offset (`>= already_emitted`) safe to feed into
 /// [`crate::openai::text_filter::StreamingTextFilter`] without exposing any complete or partial
 /// `<gmc_call_{nonce}>` tag, dangling fence before a tag, or built-in code-exec fence (`G-01`, `G-02`).
@@ -427,8 +463,9 @@ pub fn safe_tool_raw_prefix_end_with_open_tag(
         strip_trailing_open_fence(head).0.len()
     };
 
-    let cr_cut = crate::openai::caller_result::caller_result_preview_cut(tail);
-    let end = already_emitted + hold_from.min(cr_cut);
+    let cr_cut =
+        crate::openai::caller_result::caller_result_preview_cut_from(text, already_emitted);
+    let end = (already_emitted + hold_from).min(cr_cut);
     if text.is_char_boundary(end) {
         end
     } else {

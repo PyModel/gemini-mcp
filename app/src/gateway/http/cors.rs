@@ -15,7 +15,7 @@ use crate::gateway::security::single_header_str;
 
 const ALLOW_METHODS: &str = "GET, POST, DELETE, OPTIONS";
 const DEFAULT_ALLOW_HEADERS: &str = "Authorization, x-api-key, x-goog-api-key, anthropic-version, content-type, mcp-session-id, mcp-protocol-version";
-const EXPOSE_HEADERS: &str = "mcp-session-id, mcp-protocol-version, retry-after, x-request-id";
+const EXPOSE_HEADERS: &str = "mcp-session-id, mcp-protocol-version, retry-after, x-request-id, x-gemini-image-quality, x-gemini-image-quality-routing";
 const MAX_AGE: &str = "86400";
 
 /// Parsed `GATEWAY_CORS_ORIGINS` allowlist.

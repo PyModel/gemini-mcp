@@ -101,56 +101,90 @@ pub fn classify_caller_result_wire(raw: &str) -> CallerResultClass {
     }
 }
 
-/// Returns the safe streaming preview byte cut (`<= s.len()`), holding back any trailing line
-/// that classifies as `Pending` or `Match` so partial `[Caller tool result]` markers never leak.
-#[must_use]
-pub fn caller_result_preview_cut(s: &str) -> usize {
-    if s.is_empty() {
-        return 0;
+fn parse_fence_open(trimmed: &str) -> Option<(u8, usize)> {
+    let &first = trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
     }
-    // Check the last 2 lines (handles `[Caller tool result]\n{"tool_call_id":` split across 2 lines).
-    let mut line_starts = Vec::new();
-    line_starts.push(0usize);
-    for (idx, b) in s.bytes().enumerate() {
-        if b == b'\n' && idx < s.len() {
-            line_starts.push(idx + 1);
-        }
+    let after_run = trimmed.trim_start_matches(char::from(first));
+    let run = trimmed.len().saturating_sub(after_run.len());
+    if run < 3 || (first == b'`' && after_run.contains('`')) {
+        return None;
     }
-    let check_from = line_starts.len().saturating_sub(2);
-    for &start in line_starts.get(check_from..).unwrap_or(&[]) {
-        let tail = s.get(start..).unwrap_or("");
-        if matches!(
-            classify_caller_result_wire(tail),
-            CallerResultClass::Pending | CallerResultClass::Match
-        ) {
-            return start;
-        }
-    }
-    s.len()
+    Some((first, run))
 }
 
-/// Scans `s` line-by-line (skipping triple-backtick/tilde fenced code blocks) and returns the
+fn is_fence_close(trimmed: &str, fence_ch: u8, fence_len: usize) -> bool {
+    let after_run = trimmed.trim_start_matches(char::from(fence_ch));
+    let run = trimmed.len().saturating_sub(after_run.len());
+    run >= fence_len && after_run.is_empty()
+}
+
+fn advance_fence(in_fence: &mut Option<(u8, usize)>, line: &str) -> bool {
+    let trimmed = line.trim();
+    if let Some((fence_ch, fence_len)) = *in_fence {
+        if is_fence_close(trimmed, fence_ch, fence_len) {
+            *in_fence = None;
+        }
+        true
+    } else if let Some(opened) = parse_fence_open(trimmed) {
+        *in_fence = Some(opened);
+        true
+    } else {
+        false
+    }
+}
+
+/// Returns the safe streaming preview byte cut (`<= s.len()`), holding back any non-fenced line
+/// that classifies as `Pending` or `Match` so partial or complete `[Caller tool result]` markers
+/// never leak.
+#[must_use]
+pub fn caller_result_preview_cut(s: &str) -> usize {
+    caller_result_preview_cut_from(s, 0)
+}
+
+/// Returns the safe streaming preview byte cut (`from..=text.len()`), preserving code-fence state
+/// opened before `from` and holding back any non-fenced line at or after `from` that classifies
+/// as `Pending` or `Match`.
+#[must_use]
+pub fn caller_result_preview_cut_from(text: &str, from: usize) -> usize {
+    let from = from.min(text.len());
+    if !text.is_char_boundary(from) || from == text.len() {
+        return from;
+    }
+    let mut in_fence: Option<(u8, usize)> = None;
+    let mut offset = 0usize;
+    while offset < text.len() {
+        let rest = text.get(offset..).unwrap_or("");
+        let line_len = rest.find('\n').map_or(rest.len(), |i| i + 1);
+        let line = rest.get(..line_len).unwrap_or("");
+        if !advance_fence(&mut in_fence, line)
+            && offset >= from
+            && matches!(
+                classify_caller_result_wire(rest),
+                CallerResultClass::Pending | CallerResultClass::Match
+            )
+        {
+            return offset;
+        }
+        offset = offset.saturating_add(line_len);
+    }
+    text.len()
+}
+
+/// Scans `s` line-by-line (skipping `CommonMark` backtick/tilde fenced code blocks) and returns the
 /// byte offset of the first line matching `CallerResultClass::Match`.
 #[must_use]
 pub fn find_caller_result_match_offset(s: &str) -> Option<usize> {
-    let mut in_fence: Option<u8> = None;
+    let mut in_fence: Option<(u8, usize)> = None;
     let mut offset = 0usize;
     while offset < s.len() {
         let rest = s.get(offset..).unwrap_or("");
         let line_len = rest.find('\n').map_or(rest.len(), |i| i + 1);
         let line = rest.get(..line_len).unwrap_or("");
-        let trimmed = line.trim_start();
-        if let Some(fence_ch) = in_fence {
-            let close_ok = (fence_ch == b'`' && trimmed.starts_with("```"))
-                || (fence_ch == b'~' && trimmed.starts_with("~~~"));
-            if close_ok {
-                in_fence = None;
-            }
-        } else if trimmed.starts_with("```") {
-            in_fence = Some(b'`');
-        } else if trimmed.starts_with("~~~") {
-            in_fence = Some(b'~');
-        } else if classify_caller_result_wire(rest) == CallerResultClass::Match {
+        if !advance_fence(&mut in_fence, line)
+            && classify_caller_result_wire(rest) == CallerResultClass::Match
+        {
             return Some(offset);
         }
         offset = offset.saturating_add(line_len);

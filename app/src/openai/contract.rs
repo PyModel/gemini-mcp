@@ -309,7 +309,11 @@ fn normalize_tool_choice(
         },
         Value::Object(o) => {
             if o.get("type").and_then(Value::as_str) == Some("allowed_tools") {
-                return crate::openai::contract_compat::parse_allowed_tools_choice(o, tools);
+                return crate::openai::contract_compat::parse_allowed_tools_choice(
+                    o,
+                    tools,
+                    namespace_identities,
+                );
             }
             if o.get("type").and_then(Value::as_str) != Some("function") {
                 return Err(
@@ -376,11 +380,12 @@ pub fn normalize_chat_request_with_limits(
 
 /// Validates a synthetic Chat payload translated from Anthropic/Vertex codecs (skips `OpenAI` Chat
 /// `PENDING_TOOL_CALLS` pairing rules, which belong to `OpenAI` Chat/Responses contracts).
-pub(crate) fn normalize_translated_chat_request_with_policy(
+pub(crate) fn normalize_translated_chat_request_with_limits(
     body: &Value,
     policy: ThinkingPolicy,
+    limits: PromptToolLimits,
 ) -> Result<NormalizedChatRequest, GatewayFault> {
-    normalize_chat_request_inner(body, policy, PromptToolLimits::default(), false)
+    normalize_chat_request_inner(body, policy, limits, false)
 }
 
 fn normalize_chat_request_inner(
@@ -737,7 +742,7 @@ pub fn normalize_image_generation_request_opts(
         Some(Value::String(s)) if !s.trim().is_empty() => s.trim(),
         _ => {
             return Err(GatewayFault::bad_request("UNSUPPORTED_MODEL").with_public_message(
-                "Unsupported image generation model. Supported: nano-banana, nano-banana-pro, nano-banana-3, gemini-hydrogen, gemini-neon, gemini-auto",
+                "Unsupported image generation model. Supported: nano-banana, nano-banana-pro, nano-banana-3, gemini-helium, gemini-hydrogen, gemini-neon, gemini-auto",
             ));
         }
     };
@@ -747,12 +752,13 @@ pub fn normalize_image_generation_request_opts(
         "nano-banana"
             | "nano-banana-pro"
             | "nano-banana-3"
+            | "gemini-helium"
             | "gemini-hydrogen"
             | "gemini-neon"
             | "gemini-auto"
     ) {
         return Err(GatewayFault::bad_request("UNSUPPORTED_MODEL").with_public_message(format!(
-            "Unsupported image generation model \"{raw_model}\". Supported: nano-banana, nano-banana-pro, nano-banana-3, gemini-hydrogen, gemini-neon, gemini-auto"
+            "Unsupported image generation model \"{raw_model}\". Supported: nano-banana, nano-banana-pro, nano-banana-3, gemini-helium, gemini-hydrogen, gemini-neon, gemini-auto"
         )));
     }
     if let Some(n_val) = obj.get("n")
