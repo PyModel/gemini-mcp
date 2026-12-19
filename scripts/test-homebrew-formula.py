@@ -43,7 +43,8 @@ def test_render_idempotent_and_ruby_syntax() -> None:
         assert res.returncode == 0, res.stderr
         assert "updated:" in res.stdout
         formula = out.read_text(encoding="utf-8")
-        assert 'version "0.2.0"' in formula
+        # Homebrew scans the version from the URL; `brew audit` rejects a repeat.
+        assert '  version "' not in formula
         assert "releases/download/v0.2.0/gemini-gateway-aarch64-apple-darwin.tar.gz" in formula
         assert f'sha256 "{"1" * 64}"' in formula
         assert f'sha256 "{"2" * 64}"' in formula

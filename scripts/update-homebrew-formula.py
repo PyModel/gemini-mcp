@@ -77,7 +77,6 @@ def render_formula(tag: str, checksums: dict[str, str], repo: str = "PyModel/gem
         "class GeminiGateway < Formula\n"
         '  desc "Pure Rust HTTP/2 Gemini gateway, OpenAI/Anthropic/Vertex API, and MCP server"\n'
         '  homepage "https://pymodel.github.io/gemini-mcp/"\n'
-        f'  version "{version}"\n'
         '  license "MIT"\n'
         "\n"
         "  on_macos do\n"
