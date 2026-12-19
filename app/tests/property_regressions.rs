@@ -13,6 +13,7 @@ use gemini_gateway::gateway::native_tool_diag::{
     NativeToolMode, NativeToolTurnTracker, is_safe_web_url, is_thought_summary_status,
 };
 use gemini_gateway::gateway::security::parse_host_header;
+use gemini_gateway::gateway::session_affinity::resolve_concurrency_group;
 use gemini_gateway::gateway::state::{
     ClearableField, KeyLimits, MAX_DURATION_DAYS, MAX_KEY_BATCH, ModelMapping, TokenPrices,
     canonical_key_model, map_model, parse_key_create, parse_key_patch, validate_model_alias,
@@ -210,6 +211,26 @@ proptest! {
     fn varint_round_trips(n in any::<u64>()) {
         let encoded = encode_varint(n);
         prop_assert_eq!(read_varint(&encoded, 0).unwrap(), (n, encoded.len()));
+    }
+
+    #[test]
+    fn concurrency_group_resolution_never_panics(
+        parent in ".{0,160}",
+        own in ".{0,160}",
+        ua in prop_oneof![Just("pi/1.0"), Just("opencode/2.6"), Just("")],
+    ) {
+        let mut headers = axum::http::HeaderMap::new();
+        for (name, value) in [
+            ("x-opencode-parent-session-id", parent.as_str()),
+            ("x-session-id", own.as_str()),
+            ("user-agent", ua),
+        ] {
+            if let Ok(v) = axum::http::HeaderValue::from_str(value) {
+                headers.insert(name, v);
+            }
+        }
+        let group = resolve_concurrency_group(&headers, &json!({ "prompt_cache_key": own }));
+        prop_assert!(group.is_none_or(|g| g.len() == 16));
     }
 
     #[test]

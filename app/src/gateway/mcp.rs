@@ -616,6 +616,7 @@ impl crate::gateway::http::GatewayApp {
                     model: Some(prepared.native_model().to_string()),
                     bound_accounts: grant.bound_account_ids().cloned(),
                     forced_account: None,
+                    session_limit: None,
                 };
                 let slot_res = if let Some((_, cancel_rx)) = &mut in_flight {
                     let acquire_fut = self.acquire_concurrency_slot_for(grant.owner(), 0, target);

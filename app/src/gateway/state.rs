@@ -30,6 +30,7 @@ mod key_policy;
 mod key_usage;
 mod keys;
 mod model_mappings;
+mod settings_policy;
 
 pub use key_policy::{
     ClearableField, DAY_MS, KeyCreateRequest, KeyLimits, KeyPatch, MAX_DURATION_DAYS,
@@ -41,6 +42,7 @@ pub use model_mappings::{
     MAX_MODEL_MAPPINGS, MappedModel, ModelMapping, map_model, validate_model_alias,
     validate_model_target,
 };
+pub use settings_policy::validate_settings_value;
 
 #[cfg(unix)]
 use fs_guard::{FileIdentity, file_identity, meta_identity};
@@ -92,6 +94,9 @@ pub struct GatewaySettings {
     pub timeout_ms: u64,
     #[serde(default = "default_max_concurrent")]
     pub max_concurrent: u64,
+    /// Active slots one session group may hold; `0` turns the cap off.
+    #[serde(default)]
+    pub max_concurrent_per_session: u64,
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: u64,
     #[serde(default)]
@@ -165,6 +170,7 @@ impl Default for GatewaySettings {
             port: default_port(),
             timeout_ms: default_timeout_ms(),
             max_concurrent: default_max_concurrent(),
+            max_concurrent_per_session: 0,
             max_body_bytes: default_max_body_bytes(),
             max_prompt_bytes: 0,
             max_request_images: default_max_request_images(),
@@ -344,6 +350,7 @@ pub struct StateStore {
     pub prefix_cache_default: Option<bool>,
     pub queue_wait_ms_default: Option<u64>,
     pub queue_max_pending_default: Option<u64>,
+    pub max_concurrent_per_session_default: Option<u64>,
     pub downgrade_backoff_retries_default: Option<u64>,
     pub default_thinking_level_default: Option<DefaultThinkingLevel>,
     pub extended_thinking_default: Option<bool>,
@@ -485,6 +492,7 @@ impl StateStore {
             prefix_cache_default: None,
             queue_wait_ms_default: None,
             queue_max_pending_default: None,
+            max_concurrent_per_session_default: None,
             downgrade_backoff_retries_default: None,
             default_thinking_level_default: None,
             extended_thinking_default: None,
@@ -609,6 +617,11 @@ impl StateStore {
                 && let Some(d) = self.queue_max_pending_default
             {
                 parsed.queue_max_pending = d;
+            }
+            if !obj.contains_key("maxConcurrentPerSession")
+                && let Some(d) = self.max_concurrent_per_session_default
+            {
+                parsed.max_concurrent_per_session = d;
             }
             if !obj.contains_key("downgradeBackoffRetries")
                 && let Some(d) = self.downgrade_backoff_retries_default
@@ -881,116 +894,6 @@ impl Drop for StateStore {
     fn drop(&mut self) {
         self.unlock();
     }
-}
-
-pub fn validate_settings_value(input: &Value, scope: SettingsScope) -> Result<(), GatewayFault> {
-    const ALL: &[&str] = &[
-        "host",
-        "port",
-        "timeoutMs",
-        "maxConcurrent",
-        "maxBodyBytes",
-        "maxPromptBytes",
-        "maxRequestImages",
-        "continuation",
-        "allowRemoteImages",
-        "mcpEnabled",
-        "nativeYoutubeEnabled",
-        "prefixCacheEnabled",
-        "queueWaitMs",
-        "queueMaxPending",
-        "downgradeBackoffRetries",
-        "sessionTtlMs",
-        "maxSessions",
-        "defaultThinkingLevel",
-        "extendedThinkingEnabled",
-    ];
-    const PARTIAL: &[&str] = &[
-        "timeoutMs",
-        "maxConcurrent",
-        "continuation",
-        "allowRemoteImages",
-        "mcpEnabled",
-        "nativeYoutubeEnabled",
-        "prefixCacheEnabled",
-        "queueWaitMs",
-        "queueMaxPending",
-        "downgradeBackoffRetries",
-        "sessionTtlMs",
-        "maxSessions",
-        "maxPromptBytes",
-        "maxRequestImages",
-        "defaultThinkingLevel",
-        "extendedThinkingEnabled",
-    ];
-    let Some(obj) = input.as_object() else {
-        return Err(GatewayFault::bad_request("INVALID_SETTINGS"));
-    };
-    let allowed = match scope {
-        SettingsScope::Full => ALL,
-        SettingsScope::Partial => PARTIAL,
-    };
-    for (k, v) in obj {
-        if !allowed.contains(&k.as_str()) {
-            return Err(GatewayFault::bad_request("UNSUPPORTED_SETTING"));
-        }
-        match k.as_str() {
-            "host" => {
-                if !matches!(v.as_str(), Some("127.0.0.1" | "0.0.0.0" | "::1" | "::")) {
-                    return Err(GatewayFault::bad_request("INVALID_BIND_HOST"));
-                }
-            }
-            "continuation" => match v.as_bool() {
-                Some(false) => {}
-                Some(true) => return Err(GatewayFault::bad_request("UNSUPPORTED_CONTINUATION")),
-                None => return Err(GatewayFault::bad_request("INVALID_SETTINGS")),
-            },
-            "allowRemoteImages"
-            | "mcpEnabled"
-            | "nativeYoutubeEnabled"
-            | "prefixCacheEnabled"
-            | "extendedThinkingEnabled" => {
-                if !v.is_boolean() {
-                    return Err(GatewayFault::bad_request("INVALID_SETTINGS"));
-                }
-            }
-            "defaultThinkingLevel" => {
-                if v.as_str().and_then(DefaultThinkingLevel::parse).is_none() {
-                    return Err(GatewayFault::bad_request("INVALID_SETTINGS"));
-                }
-            }
-            "queueWaitMs" => {
-                let Some(n) = v.as_u64() else {
-                    return Err(GatewayFault::bad_request("INVALID_SETTINGS"));
-                };
-                if n != 0 && !(100..=90_000).contains(&n) {
-                    return Err(GatewayFault::bad_request("INVALID_SETTINGS"));
-                }
-            }
-            other => {
-                let Some(n) = v.as_u64() else {
-                    return Err(GatewayFault::bad_request("INVALID_SETTINGS"));
-                };
-                let (lo, hi) = match other {
-                    "port" => (0, 65535),
-                    "timeoutMs" => (1000, 600_000),
-                    "maxConcurrent" => (1, 64),
-                    "maxBodyBytes" => (1024, 256 * 1024 * 1024),
-                    "maxPromptBytes" => (0, 16 * 1024 * 1024),
-                    "maxRequestImages" => (0, 256),
-                    "queueMaxPending" => (1, 32),
-                    "downgradeBackoffRetries" => (0, 2),
-                    "sessionTtlMs" => (1000, 86_400_000),
-                    "maxSessions" => (1, 4096),
-                    _ => return Err(GatewayFault::bad_request("UNSUPPORTED_SETTING")),
-                };
-                if !(lo..=hi).contains(&n) {
-                    return Err(GatewayFault::bad_request("INVALID_SETTINGS"));
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

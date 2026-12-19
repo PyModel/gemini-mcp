@@ -132,7 +132,9 @@ impl GatewayApp {
                     model: Some(compiled.normalized.model.id.to_string()),
                     bound_accounts: grant.bound_account_ids().cloned(),
                     forced_account: None,
+                    session_limit: None,
                 },
+                crate::gateway::session_affinity::resolve_concurrency_group(headers, &raw_body),
                 &settings,
             )
             .await?;

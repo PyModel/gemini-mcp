@@ -136,6 +136,31 @@ pub fn resolve_request_session_id(
     Ok(Some(format!("pi_cache_{}", sha256_hex(&material))))
 }
 
+/// Headers naming a subagent's parent session (so it shares its parent's group), then headers
+/// naming the session itself, in priority order.
+const CONCURRENCY_GROUP_HEADERS: [&str; 3] = [
+    "x-opencode-parent-session-id",
+    "x-parent-session-id",
+    "x-opencode-session-id",
+];
+
+/// Resolves the per-session concurrency group of a request: the parent session for a subagent,
+/// else the session ID from [`resolve_request_session_id`]. Returns a 16-hex-digit hash so
+/// admission keys stay bounded. Malformed IDs are ignored rather than rejected here.
+#[must_use]
+pub fn resolve_concurrency_group(headers: &HeaderMap, raw_body: &Value) -> Option<String> {
+    let named = CONCURRENCY_GROUP_HEADERS.iter().find_map(|name| {
+        headers
+            .get(*name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| is_valid_session_id(s))
+            .map(str::to_string)
+    });
+    let session = named.or_else(|| resolve_request_session_id(headers, raw_body).ok().flatten())?;
+    sha256_hex(&session).get(..16).map(str::to_string)
+}
+
 #[derive(Debug, Clone)]
 struct SessionEntry {
     account_id: Option<String>,
@@ -414,5 +439,53 @@ impl SessionAffinityTable {
                 entry.last_failure_model = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(*k, v.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn concurrency_group_joins_subagents_to_parent_and_ignores_bad_ids() {
+        let body = json!({});
+        let parent =
+            resolve_concurrency_group(&headers(&[("x-opencode-session-id", "ses_p")]), &body);
+        let child = resolve_concurrency_group(
+            &headers(&[
+                ("x-opencode-session-id", "ses_c"),
+                ("x-opencode-parent-session-id", "ses_p"),
+            ]),
+            &body,
+        );
+        assert!(parent.is_some());
+        assert_eq!(parent, child);
+        assert_eq!(parent.as_deref().map(str::len), Some(16));
+
+        let other = resolve_concurrency_group(&headers(&[("x-session-id", "other")]), &body);
+        assert!(other.is_some() && other != parent);
+
+        // A malformed parent falls through to the session's own ID.
+        let bad_parent = resolve_concurrency_group(
+            &headers(&[
+                ("x-opencode-parent-session-id", "bad id!"),
+                ("x-opencode-session-id", "ses_p"),
+            ]),
+            &body,
+        );
+        assert_eq!(bad_parent, parent);
+        assert_eq!(resolve_concurrency_group(&HeaderMap::new(), &body), None);
+        assert_eq!(
+            resolve_concurrency_group(&headers(&[("x-session-id", "bad id!")]), &body),
+            None
+        );
     }
 }
