@@ -235,12 +235,16 @@ impl RequestTimings {
             self.last_attempt_first_verified_text_ms = Some(ms);
         }
         if matches!(outcome, Some("ok" | "partial")) {
-            let mut winner = attempt_text_ms.or_else(|| self.partial_text_source_ms.take());
-            if outcome == Some("partial") && winner.is_none() {
-                winner = self.last_attempt_first_verified_text_ms;
-            }
+            let retained = self.partial_text_source_ms.take();
+            let winner = if outcome == Some("partial") {
+                // Delivered partial output can come from an earlier, longer retained attempt.
+                retained
+                    .or(attempt_text_ms)
+                    .or(self.last_attempt_first_verified_text_ms)
+            } else {
+                attempt_text_ms.or(retained)
+            };
             self.first_verified_text_ms = winner;
-            self.partial_text_source_ms = None;
         }
         if self.attempts.len() < MAX_TIMING_ATTEMPTS {
             self.attempts.push(AttemptTimingSnapshot {
@@ -299,6 +303,20 @@ mod tests {
         let snap = timings.snapshot();
         assert_eq!(snap.first_verified_text_ms, Some(70));
         assert_eq!(snap.attempts[1].first_verified_text_ms, None);
+
+        // A retry that emits shorter text before failing still delivers the first attempt's text.
+        let mut timings = RequestTimings::start(start);
+        timings.begin_attempt_at(start + Duration::from_millis(20));
+        timings.record_first_verified_text_at(start + Duration::from_millis(70));
+        let source = timings.current_first_verified_text_request_ms();
+        timings.finish_attempt(Some("failover"));
+        timings.begin_attempt_at(start + Duration::from_millis(200));
+        timings.record_first_verified_text_at(start + Duration::from_millis(240));
+        timings.set_partial_text_source_ms(source);
+        timings.finish_attempt(Some("partial"));
+        let snap = timings.snapshot();
+        assert_eq!(snap.first_verified_text_ms, Some(70));
+        assert_eq!(snap.attempts[1].first_verified_text_ms, Some(40));
 
         let mut timings = RequestTimings::start(start);
         timings.begin_attempt_at(start + Duration::from_millis(30));

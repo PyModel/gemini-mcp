@@ -159,11 +159,8 @@ fn refill_entry_mode(entry: &Value) -> Option<u8> {
         .and_then(|v| u8::try_from(v).ok())
 }
 
-fn bounded_refill_deadline_ms(refill_at_ms: u64, observed_ms: Option<u64>) -> u64 {
-    match observed_ms {
-        Some(obs) => refill_at_ms.min(obs.saturating_add(QUOTA_REFILL_MAX_COOLDOWN_MS)),
-        None => refill_at_ms,
-    }
+fn bounded_refill_deadline_ms(refill_at_ms: u64, observed_ms: u64) -> u64 {
+    refill_at_ms.min(observed_ms.saturating_add(QUOTA_REFILL_MAX_COOLDOWN_MS))
 }
 
 /// Returns the earliest bounded future `quota.refills[].refillAt` epoch ms. Entries without
@@ -177,7 +174,7 @@ pub(crate) fn quota_refills_future_ms(
 ) -> Option<u64> {
     let quota = quota?;
     let entries = quota.get("refills")?.as_array()?;
-    let observed_ms = quota_observation_ms(quota, "refillsUpdatedAt");
+    let observed_ms = quota_observation_ms(quota, "refillsUpdatedAt")?;
     entries
         .iter()
         .filter_map(|entry| {
@@ -207,7 +204,9 @@ fn quota_refill_waits_ms(
     let Some(entries) = quota.get("refills").and_then(Value::as_array) else {
         return (None, None);
     };
-    let observed_ms = quota_observation_ms(quota, "refillsUpdatedAt");
+    // Without an observation timestamp, anchor the cap to this failure time so the stored
+    // cooldown is a fixed bounded deadline rather than the unbounded provider timestamp.
+    let observed_ms = quota_observation_ms(quota, "refillsUpdatedAt").unwrap_or(now_ms);
     let (mut global_wait, mut scoped_wait): (Option<u64>, Option<u64>) = (None, None);
     for entry in entries {
         let Some(at) = refill_entry_at_ms(entry) else {
@@ -319,20 +318,18 @@ pub(crate) fn quota_primary_budget_exhausted(
     if !budget_is_zero(primary) {
         return false;
     }
-    let observed_ms = quota_observation_ms(quota, "budgetsUpdatedAt");
-    if let Some(observed) = observed_ms
-        && now_ms >= observed.saturating_add(QUOTA_REFILL_MAX_COOLDOWN_MS)
-    {
+    let Some(observed) = quota_observation_ms(quota, "budgetsUpdatedAt") else {
+        return false;
+    };
+    if now_ms >= observed.saturating_add(QUOTA_REFILL_MAX_COOLDOWN_MS) {
         return false;
     }
     let budget_refill = primary
         .get("refillAt")
         .and_then(Value::as_str)
         .and_then(parse_iso_timestamp_ms);
-    let matching_refill = budget_refill.or_else(|| match observed_ms {
-        Some(observed) => matching_refill_after_ms(quota, feature_mode, Some(observed)),
-        None => quota_refills_future_ms(Some(quota), feature_mode, now_ms),
-    });
+    let matching_refill =
+        budget_refill.or_else(|| matching_refill_after_ms(quota, feature_mode, Some(observed)));
     if let Some(due) = matching_refill
         && due <= now_ms
     {

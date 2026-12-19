@@ -419,6 +419,47 @@ fn retry_after_remains_minimum_when_a_short_refill_is_also_present() {
     );
 }
 
+#[test]
+fn missing_refill_observation_falls_back_to_bounded_24h_wait() {
+    let dir = TempDir::new("quota-missing-obs");
+    let state_dir = dir.path().join("state");
+    let mut store = StateStore::open(&state_dir, None, OpenMode::CreateIfMissing).unwrap();
+    store.ensure_initialized().unwrap();
+    let now = now_ms();
+    store.data.accounts = vec![json!({
+        "id": "acct_no_obs",
+        "enabled": true,
+        "refreshToken": "rt1",
+        "quota": {
+            "refills": [{"featureMode": 3, "refillAt": format_unix_secs_iso(now / 1_000 + 48 * 3_600)}]
+        }
+    })];
+    store.save().unwrap();
+    let accts = AccountManager::default();
+    let before = now_ms();
+    accts
+        .record_account_failure_for_model(
+            &mut store,
+            "acct_no_obs",
+            Some("gemini-neon"),
+            &GatewayFault::new("NATIVE_QUOTA_EXHAUSTED", 429),
+        )
+        .unwrap();
+    let model_cd = store.data.accounts[0]["modelStates"]["gemini-neon"]["cooldownUntil"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        model_cd >= before + 24 * 3_600 * 1_000 - 60_000
+            && model_cd <= now_ms() + 24 * 3_600 * 1_000 + 5_000,
+        "missing refill observation must fall back to a bounded 24h deadline: {model_cd} vs {before}"
+    );
+    let account_cd = store.data.accounts[0]["cooldownUntil"].as_u64().unwrap();
+    assert!(
+        account_cd <= now_ms() + 16_000,
+        "account-wide backoff must stay small: {account_cd}"
+    );
+}
+
 #[tokio::test]
 async fn clear_cooldown_clears_model_deadlines_and_reports_remaining_quota() {
     let dir = TempDir::new("clear-cooldown");

@@ -612,6 +612,7 @@ mod tests {
     #[test]
     fn future_quota_refill_or_zero_primary_budget_demotes_account() {
         let now = crate::gateway::state::now_ms();
+        let now_iso = crate::gateway::telemetry::format_unix_secs_iso(now / 1_000);
         let refill_at = crate::gateway::telemetry::format_unix_secs_iso(now / 1_000 + 3_600);
         let (dir, mut store) = temp_store("quota-demote");
         store.data.accounts = vec![
@@ -621,6 +622,7 @@ mod tests {
                 "refreshToken": "rt1",
                 "quota": {
                     "budgets": [{"available": 100.0, "max": 100.0, "remainingPercent": 100.0}],
+                    "refillsUpdatedAt": now_iso,
                     "refills": [{"featureMode": 3, "refillAt": refill_at}]
                 }
             }),
@@ -641,12 +643,15 @@ mod tests {
             vec!["acct_refill".to_string(), "acct_healthy".to_string()]
         );
 
-        // Zero primary budget demotes even without a refill timestamp.
+        // Fresh zero primary budget demotes even without a refill timestamp.
         store.data.accounts[0] = serde_json::json!({
             "id": "acct_exhausted",
             "enabled": true,
             "refreshToken": "rt1",
-            "quota": {"budgets": [{"available": 0.0, "max": 2400.0, "remainingPercent": 0.0}]}
+            "quota": {
+                "budgetsUpdatedAt": now_iso,
+                "budgets": [{"available": 0.0, "max": 2400.0, "remainingPercent": 0.0}]
+            }
         });
         assert_eq!(
             candidate_ids(&store, "gemini-neon"),
@@ -735,6 +740,23 @@ mod tests {
             candidate_ids(&store, "gemini-neon"),
             vec!["acct_healthy".to_string(), "acct_fresh_zero".to_string()]
         );
+        // Missing observation timestamps never demote from zero budget or unbounded refills.
+        store.data.accounts = vec![
+            serde_json::json!({
+                "id": "acct_unknown_zero",
+                "enabled": true,
+                "refreshToken": "rt1",
+                "quota": {
+                    "budgets": [{"available": 0.0, "max": 2400.0, "remainingPercent": 0.0}],
+                    "refills": [{"featureMode": 3, "refillAt": iso(-3_600)}]
+                }
+            }),
+            healthy.clone(),
+        ];
+        assert_eq!(
+            candidate_ids(&store, "gemini-neon"),
+            vec!["acct_unknown_zero".to_string(), "acct_healthy".to_string()]
+        );
         // A refill days away is bounded by 24h from its observation time in selection too.
         store.data.accounts = vec![
             serde_json::json!({
@@ -743,12 +765,16 @@ mod tests {
                 "refreshToken": "rt1",
                 "quota": {
                     "budgets": [{"available": 90.0, "max": 100.0, "remainingPercent": 90.0}],
-                    "refillsUpdatedAt": iso(-90_000),
                     "refills": [{"featureMode": 3, "refillAt": iso(172_800)}]
                 }
             }),
             healthy,
         ];
+        assert_eq!(
+            candidate_ids(&store, "gemini-neon"),
+            vec!["acct_stale_refill".to_string(), "acct_healthy".to_string()]
+        );
+        store.data.accounts[0]["quota"]["refillsUpdatedAt"] = serde_json::json!(iso(-90_000));
         assert_eq!(
             candidate_ids(&store, "gemini-neon"),
             vec!["acct_stale_refill".to_string(), "acct_healthy".to_string()]
