@@ -874,6 +874,7 @@ pub(crate) fn record_stream_account_failure(
     pool: &AccountPool,
     account_id: &str,
     model_id: &str,
+    credential_generation: u64,
     err: &GatewayFault,
 ) {
     crate::gateway::provider::record_account_turn_failure_for_model(
@@ -881,6 +882,7 @@ pub(crate) fn record_stream_account_failure(
         accounts_mu,
         account_id,
         model_id,
+        credential_generation,
         err,
     );
     pool.stats()

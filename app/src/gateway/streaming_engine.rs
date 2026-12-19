@@ -735,6 +735,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                         &pool_bg,
                         &request_id,
                         normalized.model.id,
+                        serving_cred_gen,
                         &account_id,
                         err,
                         &mut retained,
@@ -785,6 +786,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
                     &accounts_mu,
                     &account_id,
                     normalized.model.id,
+                    serving_cred_gen,
                     has_alt,
                     !emitted_text.is_empty() || any_thought_emitted,
                     &reopen_ctx,
@@ -961,6 +963,9 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             transport_retries,
             same_account_output_retries,
         ]);
+        if partial_fallback {
+            timings.adopt_last_attempt_text_source();
+        }
         timings.finish_attempt(Some(if result.is_ok() { "ok" } else { "error" }));
         finish_streaming_turn(
             &mut protocol,
@@ -977,6 +982,7 @@ pub(crate) fn spawn_streaming_engine(ctx: StreamEngineContext, mut protocol: Str
             account_id,
             &active_candidate.refresh_token,
             normalized.model.id,
+            serving_cred_gen,
             result,
             failure_recorded,
             partial_fallback,

@@ -302,6 +302,35 @@ impl EphemeralAccountStats {
         }
     }
 
+    /// Clears RAM-only pacing, downgrade cooling, and failure streaks for `account_id`.
+    pub(crate) fn clear_account_cooling(&self, account_id: &str) {
+        if account_id.is_empty() {
+            return;
+        }
+        let cleared_pacing = {
+            let mut maps = self
+                .maps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = maps.pacing.len();
+            maps.pacing.retain(|(acct, _), _| acct != account_id);
+            let had_pacing = maps.pacing.len() != before;
+            maps.downgrade_cool
+                .retain(|(acct, _), _| acct != account_id);
+            maps.entries.retain(|(acct, _), stat| {
+                if acct == account_id {
+                    stat.streak = 0;
+                    stat.last_fail_at = None;
+                }
+                true
+            });
+            had_pacing
+        };
+        if cleared_pacing {
+            self.notify_capacity();
+        }
+    }
+
     /// Removes all ephemeral stats and RAM pacing entries for a deleted account.
     pub(crate) fn forget_account(&self, account_id: &str) {
         let mut maps = self

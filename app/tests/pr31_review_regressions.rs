@@ -5,7 +5,7 @@ mod support;
 
 use std::fmt::Write as _;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -380,6 +380,93 @@ async fn pr31_unary_retained_partial_whitespace_reject_and_drain_limit() {
     assert_eq!(st, 502, "drain limit must not salvage: {raw}");
     let v: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(v["error"]["code"], json!("NATIVE_TRAILER_DRAIN_LIMIT"));
+}
+
+#[tokio::test]
+async fn pr40_unary_partial_fallback_keeps_source_attempt_ttft() {
+    let dir = TempDir::new("pr40-unary-ttft");
+    let prose = "Verified partial unary prose. ".repeat(80);
+    let prose_bg = prose.clone();
+    let (h2_addr, _calls) = spawn_h2(Arc::new(move |idx, _| {
+        if idx == 0 {
+            Action::DropAfter(vec![text_frame(&prose_bg, Some(3), None)])
+        } else {
+            Action::ResetBeforeHeaders
+        }
+    }))
+    .await;
+    let (gw, api_key) = make_gw(
+        dir.path(),
+        h2_addr,
+        PoolPolicy {
+            allow_failover: false,
+            ..PoolPolicy::default()
+        },
+        &json!({ "timeoutMs": 4_000 }),
+        single_account("a1", "tok1"),
+        EnvSnapshot::default(),
+    );
+    let req = json!({"model": "gemini-neon", "messages": [{"role": "user", "content": "hi"}]});
+    let (st, _, raw) = post_raw(&gw, &api_key, "/v1/chat/completions", &req).await;
+    assert_eq!(st, 200, "expected saved partial response: {raw}");
+    let body: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["status"], json!("incomplete"));
+    assert_eq!(body["choices"][0]["message"]["content"], json!(prose));
+
+    let lo = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let sess = gw
+        .handle_with_remote(
+            Request::builder()
+                .method("GET")
+                .uri("/admin/api/session")
+                .header("host", "127.0.0.1:47821")
+                .body(Body::empty())
+                .unwrap(),
+            lo,
+        )
+        .await;
+    let cookie = sess
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let ov_resp = gw
+        .handle_with_remote(
+            Request::builder()
+                .method("GET")
+                .uri("/admin/api/overview")
+                .header("host", "127.0.0.1:47821")
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap(),
+            lo,
+        )
+        .await;
+    let ov: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ov_resp.into_body(), 512 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let timings = &ov["requests"][0]["timings"];
+    let attempts = timings["attempts"].as_array().unwrap();
+    assert!(attempts.len() >= 2, "{timings}");
+    let source = &attempts[0];
+    assert!(source["firstVerifiedTextMs"].is_number(), "{timings}");
+    let expected =
+        source["startedAtMs"].as_u64().unwrap() + source["firstVerifiedTextMs"].as_u64().unwrap();
+    assert_eq!(timings["firstVerifiedTextMs"], json!(expected), "{timings}");
+    assert!(
+        attempts[1..]
+            .iter()
+            .all(|a| a["firstVerifiedTextMs"].is_null()),
+        "retry attempts must not inherit text they did not produce: {timings}"
+    );
 }
 
 #[tokio::test]

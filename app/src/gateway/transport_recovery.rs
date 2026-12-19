@@ -555,6 +555,8 @@ pub(crate) async fn handle_unary_transport_fault(
     generic_replies: &GenericReplies,
     current_user_text: &str,
     retained_partial: &mut Option<String>,
+    retained_first_verified_ms: &mut Option<u64>,
+    current_text_ms: Option<u64>,
 ) -> UnaryTransportAction {
     if !is_transient_transport_fault(err) {
         return UnaryTransportAction::ContinueFailure;
@@ -576,6 +578,7 @@ pub(crate) async fn handle_unary_transport_fault(
         .is_none_or(|prev| final_text.len() > prev.len())
     {
         *retained_partial = Some(final_text.to_string());
+        *retained_first_verified_ms = current_text_ms;
     }
     if let Some(wait) = transport_retry_delay(
         *transport_retries,

@@ -228,6 +228,90 @@ async fn queued_subagent_waits_for_its_session_while_other_sessions_pass() {
 }
 
 #[tokio::test]
+async fn mcp_and_media_routes_enforce_the_session_group_cap() {
+    let (arrived, release) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+    let addr = spawn_hold_mock(Arc::clone(&arrived), Arc::clone(&release)).await;
+    let tmp = TempDir::new("session-cap-mcp-media");
+    let (gw, key) = make_gw(
+        tmp.path(),
+        addr,
+        PoolPolicy::default(),
+        &json!({ "maxConcurrent": 3, "queueWaitMs": 0, "maxConcurrentPerSession": 1 }),
+        one_account(),
+        EnvSnapshot::default(),
+    );
+    let held = {
+        let (gw, key) = (Arc::clone(&gw), key.clone());
+        tokio::spawn(async move { chat(&gw, &key, "HOLD", &PARENT).await })
+    };
+    wait_arrivals(&arrived, 1).await;
+
+    let mcp = gw
+        .handle_with_remote(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("Host", HOST)
+                .header("Authorization", format!("Bearer {key}"))
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .header("MCP-Protocol-Version", "2025-11-25")
+                .header("x-opencode-session-id", "ses_parent")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+                        "params": { "name": "ask_gemini", "arguments": { "prompt": "FAST", "model": "gemini-neon" } }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+            LO,
+        )
+        .await;
+    assert_eq!(mcp.status(), StatusCode::OK);
+    let mcp_text = String::from_utf8(
+        axum::body::to_bytes(mcp.into_body(), 65_536)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(mcp_text.contains("SESSION_CONCURRENCY_LIMIT"), "{mcp_text}");
+
+    let media = gw
+        .handle_with_remote(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/images/generations")
+                .header("Host", HOST)
+                .header("Authorization", format!("Bearer {key}"))
+                .header("Content-Type", "application/json")
+                .header("x-opencode-session-id", "ses_parent")
+                .body(Body::from(
+                    json!({ "model": "nano-banana", "prompt": "a red square" }).to_string(),
+                ))
+                .unwrap(),
+            LO,
+        )
+        .await;
+    assert_eq!(media.status(), StatusCode::TOO_MANY_REQUESTS);
+    let media_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(media.into_body(), 65_536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        media_json["error"]["code"], "SESSION_CONCURRENCY_LIMIT",
+        "{media_json}"
+    );
+
+    release.add_permits(1);
+    assert_eq!(held.await.unwrap().0, StatusCode::OK);
+    assert_eq!(arrived.available_permits(), 0);
+}
+
+#[tokio::test]
 async fn session_cap_is_off_by_default() {
     let (arrived, release) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
     let addr = spawn_hold_mock(Arc::clone(&arrived), Arc::clone(&release)).await;

@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use serde_json::{Value, json};
 
+pub(crate) use crate::gateway::account_meta::{
+    record_account_turn_failure, record_account_turn_failure_for_model,
+};
 use crate::gateway::accounts::AccountManager;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::GatewayFault;
@@ -32,7 +35,6 @@ pub(crate) use crate::gateway::provider_pool::{
     StreamOpenFailure, TurnWireBudget, UpstreamLogCtx, extract_grpc_message, extract_grpc_status,
     extract_grpc_status_strict, map_grpc_status_with_message, open_h2_with_token_retry,
     open_h2_with_token_retry_bytes, open_h2_with_token_retry_stream, open_streaming_candidate,
-    record_account_turn_failure, record_account_turn_failure_for_model,
     record_account_turn_success, remaining_budget, resolve_access_token,
     resolve_post_text_idle_timeout, send_h2_with_token_retry, should_failover_fault,
     upload_turn_media_for_candidate_detailed, verify_native_output, wait_acquire_account_slot,

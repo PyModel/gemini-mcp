@@ -61,6 +61,17 @@ pub struct RequestTimingsSnapshot {
     pub omitted_attempts: usize,
 }
 
+impl RequestTimingsSnapshot {
+    /// Head latency of the winning attempt, or `None` when that attempt was omitted by the cap.
+    #[must_use]
+    pub fn winning_head_ms(&self) -> Option<u64> {
+        if self.omitted_attempts > 0 {
+            return None;
+        }
+        self.attempts.last().and_then(|a| a.open_to_headers_ms)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ActiveAttempt {
     attempt: usize,
@@ -86,6 +97,10 @@ pub struct RequestTimings {
     omitted_attempts: usize,
     total_attempts: usize,
     current: Option<ActiveAttempt>,
+    /// Request-relative first-verified-text time of the latest attempt that produced text.
+    last_attempt_first_verified_text_ms: Option<u64>,
+    /// Request-relative timing of retained text delivered as partial output.
+    partial_text_source_ms: Option<u64>,
 }
 
 impl RequestTimings {
@@ -102,6 +117,8 @@ impl RequestTimings {
             omitted_attempts: 0,
             total_attempts: 0,
             current: None,
+            last_attempt_first_verified_text_ms: None,
+            partial_text_source_ms: None,
         }
     }
 
@@ -157,12 +174,34 @@ impl RequestTimings {
     }
 
     pub fn record_first_verified_text(&mut self) {
-        let now = Instant::now();
+        self.record_first_verified_text_at(Instant::now());
+    }
+
+    pub fn record_first_verified_text_at(&mut self, now: Instant) {
         if let Some(ref mut cur) = self.current
             && cur.first_verified_text_ms.is_none()
         {
             cur.first_verified_text_ms = Some(elapsed_ms(cur.started_at, now));
         }
+    }
+
+    /// Request-relative first-verified-text time of the active attempt, when it produced text.
+    #[must_use]
+    pub(crate) fn current_first_verified_text_request_ms(&self) -> Option<u64> {
+        let cur = self.current.as_ref()?;
+        let text_ms = cur.first_verified_text_ms?;
+        Some(elapsed_ms(self.started_at, cur.started_at).saturating_add(text_ms))
+    }
+
+    /// Records the request-relative timing of text retained from an earlier attempt that is
+    /// delivered as partial output when this attempt finishes.
+    pub(crate) fn set_partial_text_source_ms(&mut self, source_ms: Option<u64>) {
+        self.partial_text_source_ms = source_ms;
+    }
+
+    /// Marks the latest text-producing attempt as the source of partial fallback output.
+    pub(crate) fn adopt_last_attempt_text_source(&mut self) {
+        self.partial_text_source_ms = self.last_attempt_first_verified_text_ms;
     }
 
     pub fn record_first_published_text(&mut self) {
@@ -188,13 +227,25 @@ impl RequestTimings {
             return;
         };
         let now = Instant::now();
+        let started_at_ms = elapsed_ms(self.started_at, cur.started_at);
+        let attempt_text_ms = cur
+            .first_verified_text_ms
+            .map(|ms| started_at_ms.saturating_add(ms));
+        if let Some(ms) = attempt_text_ms {
+            self.last_attempt_first_verified_text_ms = Some(ms);
+        }
         if matches!(outcome, Some("ok" | "partial")) {
-            self.first_verified_text_ms = cur.first_verified_text_ms;
+            let mut winner = attempt_text_ms.or_else(|| self.partial_text_source_ms.take());
+            if outcome == Some("partial") && winner.is_none() {
+                winner = self.last_attempt_first_verified_text_ms;
+            }
+            self.first_verified_text_ms = winner;
+            self.partial_text_source_ms = None;
         }
         if self.attempts.len() < MAX_TIMING_ATTEMPTS {
             self.attempts.push(AttemptTimingSnapshot {
                 attempt: cur.attempt,
-                started_at_ms: elapsed_ms(self.started_at, cur.started_at),
+                started_at_ms,
                 duration_ms: elapsed_ms(cur.started_at, now),
                 image_download_ms: cur.image_download_ms,
                 image_upload_ms: cur.image_upload_ms,
@@ -225,5 +276,58 @@ impl RequestTimings {
             attempts: self.attempts,
             omitted_attempts: self.omitted_attempts,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn winner_ttft_is_request_relative_and_partial_uses_retained_source() {
+        let start = Instant::now();
+        let mut timings = RequestTimings::start(start);
+        timings.begin_attempt_at(start + Duration::from_millis(20));
+        timings.record_first_verified_text_at(start + Duration::from_millis(70));
+        let source = timings.current_first_verified_text_request_ms();
+        assert_eq!(source, Some(70));
+        timings.finish_attempt(Some("failover"));
+        timings.begin_attempt_at(start + Duration::from_millis(200));
+        timings.set_partial_text_source_ms(source);
+        timings.finish_attempt(Some("partial"));
+        let snap = timings.snapshot();
+        assert_eq!(snap.first_verified_text_ms, Some(70));
+        assert_eq!(snap.attempts[1].first_verified_text_ms, None);
+
+        let mut timings = RequestTimings::start(start);
+        timings.begin_attempt_at(start + Duration::from_millis(30));
+        timings.record_first_verified_text_at(start + Duration::from_millis(80));
+        timings.finish_attempt(Some("ok"));
+        let snap = timings.snapshot();
+        assert_eq!(snap.first_verified_text_ms, Some(80));
+        assert_eq!(
+            snap.first_verified_text_ms,
+            Some(snap.attempts[0].started_at_ms + 50)
+        );
+    }
+
+    #[test]
+    fn winning_head_ms_skips_when_the_winning_attempt_was_omitted() {
+        let start = Instant::now();
+        let mut timings = RequestTimings::start(start);
+        for i in 0..=MAX_TIMING_ATTEMPTS {
+            let attempt_start = start + Duration::from_millis(u64::try_from(i).unwrap() * 10);
+            timings.begin_attempt_at(attempt_start);
+            timings.record_open_headers_at(attempt_start + Duration::from_millis(5));
+            timings.finish_attempt(Some(if i == MAX_TIMING_ATTEMPTS {
+                "ok"
+            } else {
+                "failover"
+            }));
+        }
+        let snap = timings.snapshot();
+        assert_eq!(snap.omitted_attempts, 1);
+        assert_eq!(snap.winning_head_ms(), None);
     }
 }

@@ -24,6 +24,9 @@ use crate::wire::robin::{
     decode_grpc_frames, decode_usage_info, decode_user_status,
 };
 
+mod cooldown;
+pub(crate) use cooldown::{record_account_turn_failure, record_account_turn_failure_for_model};
+
 #[derive(Debug, Clone)]
 pub struct QuotaRefreshJob {
     pub id: String,
@@ -560,82 +563,6 @@ fn load_account_candidate(
 }
 
 impl AccountManager {
-    /// Persists bounded cooldown / failure metadata on transient quota, upstream, or auth faults (`G-05`).
-    pub fn record_account_failure(
-        &self,
-        store: &mut StateStore,
-        id: &str,
-        fault: &GatewayFault,
-    ) -> Result<(), GatewayFault> {
-        let is_quota = matches!(
-            fault.code.as_str(),
-            "NATIVE_QUOTA_EXHAUSTED" | "NATIVE_QUOTA_INSUFFICIENT"
-        );
-        let is_auth = fault.code == "NATIVE_PERMISSION_OR_AUTH";
-        let is_terms = fault.code == "NATIVE_TERMS_REQUIRED";
-        let is_transient = fault.code == "NATIVE_UPSTREAM_UNAVAILABLE";
-        if !is_quota && !is_auth && !is_terms && !is_transient {
-            return Ok(());
-        }
-        let now = now_ms();
-        persist_account_edit(store, id, |acc| {
-            let prev_fails = acc.get("failCount").and_then(Value::as_u64).unwrap_or(0);
-            let next_fails = prev_fails.saturating_add(1);
-            acc.insert("failCount".into(), Value::from(next_fails));
-            let err_msg = fault.to_string();
-            let mut last_err = json!({
-                "code": fault.code,
-                "status": fault.http_status(),
-                "at": now_iso(),
-            });
-            if is_terms {
-                let evidence = json!({
-                    "operation": "accept",
-                    "upstreamHttpStatus": 200,
-                    "grpcStatus": 9,
-                    "upstreamMessage": err_msg,
-                });
-                if let Some(obj) = last_err.as_object_mut() {
-                    obj.insert("nativeEvidence".into(), evidence.clone());
-                }
-                acc.insert(
-                    "terms".into(),
-                    json!({
-                        "status": "error",
-                        "accepted": false,
-                        "message": err_msg,
-                        "evidence": evidence,
-                        "updatedAt": now_iso(),
-                    }),
-                );
-            }
-            acc.insert("lastError".into(), last_err);
-            if is_auth {
-                acc.insert("status".into(), Value::String("auth_error".into()));
-                acc.remove("cooldownUntil");
-            } else if is_terms {
-                acc.insert(
-                    "cooldownUntil".into(),
-                    Value::from(now.saturating_add(300_000)),
-                );
-            } else {
-                let wait_ms = crate::gateway::pool::failure_cooldown_wait_ms(
-                    is_quota,
-                    acc.get("quota"),
-                    fault.retry_after_secs(),
-                    prev_fails,
-                    now,
-                );
-                acc.insert(
-                    "cooldownUntil".into(),
-                    Value::from(now.saturating_add(wait_ms)),
-                );
-            }
-            acc.insert("updatedAt".into(), Value::from(now));
-        })?;
-        Ok(())
-    }
-
     /// Clears cooldown and failure counters after a successful upstream turn (no-op write if clean, `G-05`).
     pub fn record_account_success(
         &self,
@@ -699,46 +626,6 @@ impl AccountManager {
                 }
             })?;
         }
-        Ok(())
-    }
-
-    /// Explicitly clears cooldown state for an operator-selected account (`G-05`).
-    pub fn clear_account_cooldown(
-        &self,
-        store: &mut StateStore,
-        id: &str,
-    ) -> Result<(), GatewayFault> {
-        require_account(persist_account_edit(store, id, clear_failure_state)?)
-    }
-
-    pub fn record_model_downgrade(
-        &self,
-        store: &mut StateStore,
-        account_id: &str,
-        model: &str,
-    ) -> Result<(), GatewayFault> {
-        let now = now_ms();
-        persist_account_edit(store, account_id, |acc| {
-            let states = acc
-                .entry("modelStates")
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Some(ms) = states.as_object_mut() {
-                let entry = ms
-                    .entry(model.to_string())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert(
-                        "lastErrorCode".into(),
-                        Value::String("MODEL_DOWNGRADE_REJECTED".into()),
-                    );
-                    obj.insert("lastErrorAt".into(), Value::from(now));
-                    obj.insert(
-                        "cooldownUntil".into(),
-                        Value::from(now.saturating_add(300_000)),
-                    );
-                }
-            }
-        })?;
         Ok(())
     }
 

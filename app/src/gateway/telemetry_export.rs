@@ -326,12 +326,18 @@ impl GatewayApp {
             {
                 reasons.push("not_bound_to_key");
             }
-            let cooldown_until = acc
-                .get("cooldownUntil")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if cooldown_until > now {
-                reasons.push("cooling_down");
+            let signals = crate::gateway::failover_select::model_cooldown_signals(
+                acc,
+                spec.id,
+                Some(spec.mode_category),
+                now,
+            );
+            reasons.extend(signals.reasons(now));
+            if self.pool.stats().is_paced(id, spec.id) {
+                reasons.push("paced");
+            }
+            if self.pool.stats().is_downgrade_cooling(id, spec.id) {
+                reasons.push("downgrade_cooling");
             }
             if acc.pointer("/terms/status").and_then(Value::as_str) == Some("error") {
                 reasons.push("terms_required");
@@ -339,12 +345,31 @@ impl GatewayApp {
             if self.pool.stats().is_soft_cooling(id, spec.id) {
                 reasons.push("soft_cooling");
             }
-            let eligible = reasons
-                .iter()
-                .all(|r| matches!(*r, "soft_cooling" | "cooling_down" | "terms_required"));
-            let is_fallback = reasons
-                .iter()
-                .any(|r| matches!(*r, "cooling_down" | "terms_required"));
+            let eligible = reasons.iter().all(|r| {
+                matches!(
+                    *r,
+                    "soft_cooling"
+                        | "cooling_down"
+                        | "model_cooldown"
+                        | "quota_refill"
+                        | "quota_exhausted"
+                        | "paced"
+                        | "downgrade_cooling"
+                        | "terms_required"
+                )
+            });
+            let is_fallback = reasons.iter().any(|r| {
+                matches!(
+                    *r,
+                    "cooling_down"
+                        | "model_cooldown"
+                        | "quota_refill"
+                        | "quota_exhausted"
+                        | "paced"
+                        | "downgrade_cooling"
+                        | "terms_required"
+                )
+            });
             let tier = if !eligible {
                 "excluded"
             } else if is_fallback {
@@ -479,6 +504,12 @@ impl GatewayApp {
             next_env.get("GATEWAY_QUEUE_MAX_PENDING").as_deref(),
         )
         .map_err(to_422)?;
+        let next_mcps = crate::gateway::environment::parse_max_concurrent_per_session_env(
+            next_env
+                .get("GATEWAY_MAX_CONCURRENT_PER_SESSION")
+                .as_deref(),
+        )
+        .map_err(to_422)?;
         let next_dg = crate::gateway::environment::parse_downgrade_backoff_retries_env(
             next_env.get("GATEWAY_DOWNGRADE_BACKOFF_RETRIES").as_deref(),
         )
@@ -574,7 +605,7 @@ impl GatewayApp {
             restart_required.push("maxInFlightPerAccount");
         }
 
-        let (eff_max_concurrent, eff_queue_wait_ms) = {
+        let (eff_max_concurrent, eff_queue_wait_ms, eff_max_concurrent_per_session) = {
             let mut store = self.store.lock()?;
             let mut sec = self.security.lock()?;
             let mut telem = self.telemetry.lock()?;
@@ -589,6 +620,7 @@ impl GatewayApp {
             store.prefix_cache_default = next_prefix_cache;
             store.queue_wait_ms_default = next_q_wait;
             store.queue_max_pending_default = next_q_max;
+            store.max_concurrent_per_session_default = next_mcps;
             store.downgrade_backoff_retries_default = next_dg;
             store.default_thinking_level_default = next_dtl;
             store.extended_thinking_default = next_ext;
@@ -607,11 +639,17 @@ impl GatewayApp {
                 },
             );
             *probes = next_probes;
-            (eff.max_concurrent, eff.queue_wait_ms)
+            (
+                eff.max_concurrent,
+                eff.queue_wait_ms,
+                eff.max_concurrent_per_session,
+            )
         };
-        self.metrics
-            .admission
-            .reconfigure(eff_max_concurrent, eff_queue_wait_ms);
+        self.metrics.admission.reconfigure_with_session_cap(
+            eff_max_concurrent,
+            eff_queue_wait_ms,
+            eff_max_concurrent_per_session,
+        );
         Ok(json!({
             "ok": true,
             "reloadedAt": crate::gateway::telemetry::now_iso(),

@@ -104,6 +104,7 @@ pub async fn execute_chat_turn(
             let mut backoff_round = 0usize;
             let mut transport_retries = 0usize;
             let mut retained_partial: Option<String> = None;
+            let mut retained_first_verified_ms: Option<u64> = None;
             let mut uploaded_media: Option<ResolvedAttachments> = None;
             let mut stale_blob_retried = false;
             let mut bypass_media_cache = false;
@@ -676,6 +677,7 @@ pub async fn execute_chat_turn(
                             && pool.in_flight_count(&c.id) < pool.max_in_flight_per_account()
                     });
                     let no_alt_account = !has_free_alt || !retryable;
+                    let current_text_ms = timings.current_first_verified_text_request_ms();
                     match handle_unary_transport_fault(
                         &e,
                         &prep.rpc_url,
@@ -690,6 +692,8 @@ pub async fn execute_chat_turn(
                         &prep.generic_replies,
                         &prep.current_user_text,
                         &mut retained_partial,
+                        &mut retained_first_verified_ms,
+                        current_text_ms,
                     )
                     .await
                     {
@@ -725,6 +729,7 @@ pub async fn execute_chat_turn(
                             accounts_mu,
                             &candidate.id,
                             normalized.model.id,
+                            serving_cred_gen,
                             &e,
                         );
                         if matches!(
@@ -779,6 +784,8 @@ pub async fn execute_chat_turn(
                         break;
                     }
                 }
+
+                passive_quota.persist(store_mu, accounts_mu, &candidate.id, serving_cred_gen);
 
                 // G-02: detect tool drift (sandbox code_reference or fake 0-budget refusal) and retry up to 2x.
                 if let Some(ref nonce) = prep.tool_nonce {
@@ -914,12 +921,14 @@ pub async fn execute_chat_turn(
                     completed && !idle_completed && !final_text.is_empty(),
                 );
 
-                if !partial_fallback {
-                    passive_quota.persist(store_mu, accounts_mu, &candidate.id, serving_cred_gen);
-                    if let Some(head_ms) = opened_head_ms {
-                        pool.stats()
-                            .record_head(&candidate.id, normalized.model.id, head_ms);
-                    }
+                if !turn.incomplete
+                    && let Some(head_ms) = opened_head_ms
+                {
+                    pool.stats()
+                        .record_head(&candidate.id, normalized.model.id, head_ms);
+                }
+                if partial_fallback {
+                    timings.set_partial_text_source_ms(retained_first_verified_ms);
                 }
                 timings.finish_attempt(Some(if partial_fallback { "partial" } else { "ok" }));
                 return Ok(ExecutionOutcome {

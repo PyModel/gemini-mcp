@@ -525,13 +525,51 @@ impl GatewayApp {
                     let accts = self.accounts.lock()?;
                     accts.clear_account_cooldown(&mut store, id)?;
                 }
+                self.pool.stats().clear_account_cooling(id);
+                let remaining_signals = {
+                    let store = self.store.lock()?;
+                    let now = now_ms();
+                    let mut signals: Vec<Value> = Vec::new();
+                    if let Some(acc) = store
+                        .data
+                        .accounts
+                        .iter()
+                        .find(|a| a.get("id").and_then(Value::as_str) == Some(id))
+                    {
+                        if acc.pointer("/terms/status").and_then(Value::as_str) == Some("error") {
+                            signals.push(json!({ "reason": "terms_required" }));
+                        }
+                        for model in crate::openai::models::NATIVE_MODELS {
+                            let feature_mode = crate::openai::models::lookup_native_model(model)
+                                .map(|s| s.mode_category);
+                            let cooldown = crate::gateway::failover_select::model_cooldown_signals(
+                                acc,
+                                model,
+                                feature_mode,
+                                now,
+                            );
+                            for reason in cooldown.reasons(now) {
+                                if matches!(reason, "quota_refill" | "quota_exhausted") {
+                                    signals.push(json!({ "model": model, "reason": reason }));
+                                }
+                            }
+                        }
+                    }
+                    signals
+                };
                 self.telemetry
                     .lock()?
                     .record_audit("account.cooldown_cleared", id);
                 self.metrics.admission.pump();
+                let remaining_cooling = !remaining_signals.is_empty();
                 return Ok(json_response(
                     200,
-                    &json!({ "ok": true, "accountId": id }),
+                    &json!({
+                        "ok": true,
+                        "accountId": id,
+                        "remainingCooling": remaining_cooling,
+                        "remainingSignals": remaining_signals,
+                    }),
                     &[],
                 ));
             }
@@ -659,9 +697,11 @@ impl GatewayApp {
                 let mut store = self.store.lock()?;
                 store.update_settings(&parsed)?
             };
-            self.metrics
-                .admission
-                .reconfigure(updated.max_concurrent, updated.queue_wait_ms);
+            self.metrics.admission.reconfigure_with_session_cap(
+                updated.max_concurrent,
+                updated.queue_wait_ms,
+                updated.max_concurrent_per_session,
+            );
             let val = serde_json::to_value(updated).unwrap_or_else(|_| json!({}));
             return Ok(json_response(200, &val, &[]));
         }

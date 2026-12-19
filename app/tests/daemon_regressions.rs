@@ -501,14 +501,25 @@ fn daemon_shutdown_timeout_reports_active_turn_and_cleans_pid() {
     assert_eq!(stop_json["stopped"], json!(true));
     assert!(read_pid_record(&data_dir).unwrap().is_none());
 
-    let log = fs::read_to_string(data_dir.join("gateway.log")).unwrap();
-    let timeout_event = log
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|v| {
-            v["event"] == json!("gateway.shutdown_failed") && v["code"] == json!("SHUTDOWN_TIMEOUT")
-        })
-        .unwrap_or_else(|| panic!("missing SHUTDOWN_TIMEOUT event in log: {log}"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let timeout_event = loop {
+        let log = fs::read_to_string(data_dir.join("gateway.log")).unwrap_or_default();
+        if let Some(ev) = log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|v| {
+                v["event"] == json!("gateway.shutdown_failed")
+                    && v["code"] == json!("SHUTDOWN_TIMEOUT")
+            })
+        {
+            break ev;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing SHUTDOWN_TIMEOUT event in log: {log}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
     assert!(
         timeout_event["active"].as_u64().unwrap_or(0) > 0,
         "expected active > 0: {timeout_event}"

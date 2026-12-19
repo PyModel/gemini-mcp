@@ -618,16 +618,30 @@ impl crate::gateway::http::GatewayApp {
                     forced_account: None,
                     session_limit: None,
                 };
+                let session_group =
+                    crate::gateway::session_affinity::resolve_concurrency_group(headers, &rpc_msg);
                 let slot_res = if let Some((_, cancel_rx)) = &mut in_flight {
-                    let acquire_fut = self.acquire_concurrency_slot_for(grant.owner(), 0, target);
+                    let acquire_fut = self.acquire_concurrency_slot_with_settings(
+                        grant.owner(),
+                        0,
+                        target,
+                        session_group.clone(),
+                        &settings,
+                    );
                     tokio::select! {
                         biased;
                         _ = cancel_rx => Err(GatewayFault::new("REQUEST_CANCELLED", 499)),
                         res = acquire_fut => res,
                     }
                 } else {
-                    self.acquire_concurrency_slot_for(grant.owner(), 0, target)
-                        .await
+                    self.acquire_concurrency_slot_with_settings(
+                        grant.owner(),
+                        0,
+                        target,
+                        session_group,
+                        &settings,
+                    )
+                    .await
                 };
                 let slot = match slot_res {
                     Ok(slot) => slot,

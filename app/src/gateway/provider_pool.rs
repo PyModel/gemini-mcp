@@ -8,6 +8,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderValue};
 use url::Url;
 
+use crate::gateway::account_meta::record_account_turn_failure;
 use crate::gateway::accounts::AccountManager;
 use crate::gateway::environment::EnvSnapshot;
 use crate::gateway::error::{FaultKind, GatewayFault, parse_retry_after_secs};
@@ -116,55 +117,6 @@ pub(crate) fn mark_account_model_verified(
         } else {
             eprintln!("account.verify_persist_failed {}", err.code);
         }
-    }
-}
-
-pub(crate) fn record_account_turn_failure(
-    store_mu: &Mutex<StateStore>,
-    accounts_mu: &Mutex<AccountManager>,
-    account_id: &str,
-    fault: &GatewayFault,
-) {
-    record_account_turn_failure_opt_model(store_mu, accounts_mu, account_id, None, fault);
-}
-
-pub(crate) fn record_account_turn_failure_for_model(
-    store_mu: &Mutex<StateStore>,
-    accounts_mu: &Mutex<AccountManager>,
-    account_id: &str,
-    model_id: &str,
-    fault: &GatewayFault,
-) {
-    record_account_turn_failure_opt_model(store_mu, accounts_mu, account_id, Some(model_id), fault);
-}
-
-fn record_account_turn_failure_opt_model(
-    store_mu: &Mutex<StateStore>,
-    accounts_mu: &Mutex<AccountManager>,
-    account_id: &str,
-    model_id: Option<&str>,
-    fault: &GatewayFault,
-) {
-    let persist = || -> Result<(), GatewayFault> {
-        let mut store = store_mu.lock()?;
-        let mut acct_mgr = accounts_mu.lock()?;
-        if let Err(err) = acct_mgr.flush_rotated_refresh_token(&mut store, account_id) {
-            eprintln!("account.rotation_persist_failed {}", err.code);
-        }
-        if fault.code == "OAUTH_TOKEN_REVOKED" {
-            acct_mgr.mark_account_auth_error(&mut store, account_id, "OAUTH_TOKEN_REVOKED");
-            return Ok(());
-        }
-        acct_mgr.record_account_failure(&mut store, account_id, fault)?;
-        if fault.code == "MODEL_DOWNGRADE_REJECTED"
-            && let Some(mid) = model_id
-        {
-            acct_mgr.record_model_downgrade(&mut store, account_id, mid)?;
-        }
-        Ok(())
-    };
-    if let Err(err) = persist() {
-        eprintln!("account.cooldown_persist_failed {}", err.code);
     }
 }
 

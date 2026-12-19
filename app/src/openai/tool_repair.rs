@@ -482,6 +482,9 @@ pub fn parse_nonce_tool_payloads(raw_payload: &str) -> Result<Vec<Value>, Gatewa
         Err(e) => e,
     };
     match split_root_objects(strip_inner_code_fence(raw_payload.trim())) {
+        Some(pieces) if pieces.len() > MAX_TOOL_CALLS_PER_TURN => {
+            Err(GatewayFault::new("TOOL_SIZE_LIMIT", 502))
+        }
         Some(pieces) if pieces.len() > 1 => {
             pieces.into_iter().map(parse_nonce_tool_payload).collect()
         }
@@ -532,7 +535,7 @@ fn split_root_objects(text: &str) -> Option<Vec<&str>> {
             _ => return None,
         }
     }
-    (!in_string && depth == 0 && pieces.len() <= MAX_TOOL_CALLS_PER_TURN).then_some(pieces)
+    (!in_string && depth == 0).then_some(pieces)
 }
 
 /// Unwraps tool `arguments`, accepting missing -> `{}`, JSON objects directly, or a JSON-encoded
@@ -673,6 +676,20 @@ mod tests {
         // A lone object stays one call; text between objects is rejected.
         assert_eq!(parse_nonce_tool_payloads(r#"{"a":1}"#).unwrap().len(), 1);
         assert!(parse_nonce_tool_payloads(r#"{"a":1} then {"a":2}"#).is_err());
+    }
+
+    #[test]
+    fn excess_root_objects_return_tool_size_limit() {
+        let at_limit = vec![r#"{"a":1}"#; MAX_TOOL_CALLS_PER_TURN].join("\n");
+        assert_eq!(
+            parse_nonce_tool_payloads(&at_limit).unwrap().len(),
+            MAX_TOOL_CALLS_PER_TURN
+        );
+        let over_limit = vec![r#"{"a":1}"#; MAX_TOOL_CALLS_PER_TURN + 1].join("\n");
+        assert_eq!(
+            parse_nonce_tool_payloads(&over_limit).unwrap_err().code,
+            "TOOL_SIZE_LIMIT"
+        );
     }
 
     #[test]

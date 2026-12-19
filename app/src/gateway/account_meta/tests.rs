@@ -63,3 +63,33 @@ fn stale_turn_success_does_not_promote_reconnected_credentials() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stale_model_downgrade_generation_skips_routing_cooldown() {
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("gm-downgrade-gen-{}", random_hex(8)));
+    let mut store = StateStore::open(&dir, None, OpenMode::CreateIfMissing).unwrap();
+    store.ensure_initialized().unwrap();
+    store.data.accounts.push(json!({
+        "id": "acct_reconn",
+        "enabled": true,
+        "refreshToken": "rt_new"
+    }));
+    store.save().unwrap();
+    let accts = AccountManager::default();
+    // Current generation is 0; a stale downgrade still records metadata but no cooldown.
+    accts
+        .record_model_downgrade_for_generation(&mut store, "acct_reconn", "gemini-neon", 7)
+        .unwrap();
+    let entry = &store.data.accounts[0]["modelStates"]["gemini-neon"];
+    assert_eq!(entry["lastErrorCode"], json!("MODEL_DOWNGRADE_REJECTED"));
+    assert!(entry.get("cooldownUntil").is_none(), "{entry}");
+    accts
+        .record_model_downgrade_for_generation(&mut store, "acct_reconn", "gemini-neon", 0)
+        .unwrap();
+    let entry = &store.data.accounts[0]["modelStates"]["gemini-neon"];
+    assert!(entry["cooldownUntil"].is_number(), "{entry}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -388,6 +388,7 @@ pub(crate) async fn try_pre_output_same_account_retry(
     accounts_mu: &Arc<Mutex<AccountManager>>,
     account_id: &str,
     model_id: &str,
+    credential_generation: u64,
     has_alt: bool,
     committed: bool,
     reopen_ctx: &crate::gateway::transport_recovery::StreamReopenCtx<'_>,
@@ -469,6 +470,7 @@ pub(crate) async fn try_pre_output_same_account_retry(
                 pool_bg,
                 account_id,
                 model_id,
+                credential_generation,
                 err,
             );
             pool_bg
@@ -538,6 +540,7 @@ pub(crate) async fn try_stream_account_failover(
     pool_bg: &AccountPool,
     request_id: &str,
     model_id: &str,
+    credential_generation: u64,
     account_id: &str,
     err: &GatewayFault,
     retained: &mut FailedAttemptRetention,
@@ -545,7 +548,15 @@ pub(crate) async fn try_stream_account_failover(
     selected_candidates: &[crate::gateway::provider::CandidateAccount],
     next_start_idx: usize,
 ) -> StreamFailoverOutcome {
-    record_stream_account_failure(store_mu, accounts_mu, pool_bg, account_id, model_id, err);
+    record_stream_account_failure(
+        store_mu,
+        accounts_mu,
+        pool_bg,
+        account_id,
+        model_id,
+        credential_generation,
+        err,
+    );
     let (prev_id, prev_code) = (account_id.to_string(), err.code.clone());
     retained.record(err.clone(), Some(prev_id.clone()), true);
     let Some(fo_res) = sse
@@ -586,7 +597,7 @@ pub(crate) async fn try_stream_account_failover(
             }
             let mut resolved_acct = account_id.to_string();
             let resolved =
-                retained.resolve_into(final_err, failed_acct, fail_opened, &mut resolved_acct);
+                retained.resolve_open_into(final_err, failed_acct, fail_opened, &mut resolved_acct);
             StreamFailoverOutcome::Exhausted(resolved, resolved_acct)
         }
     }
@@ -867,6 +878,7 @@ pub(crate) async fn finish_streaming_turn(
     mut account_id: String,
     refresh_token: &str,
     model_id: &str,
+    credential_generation: u64,
     result: Result<TurnResult, GatewayFault>,
     failure_recorded: bool,
     partial_fallback: bool,
@@ -879,12 +891,11 @@ pub(crate) async fn finish_streaming_turn(
     revisions: u32,
     timings: Option<RequestTimingsSnapshot>,
 ) {
-    if result.is_ok()
+    if result.as_ref().is_ok_and(|turn| !turn.incomplete)
         && !partial_fallback
         && let Some(head_ms) = timings
             .as_ref()
-            .and_then(|t| t.attempts.last())
-            .and_then(|a| a.open_to_headers_ms)
+            .and_then(RequestTimingsSnapshot::winning_head_ms)
     {
         pool_bg.stats().record_head(&account_id, model_id, head_ms);
     }
@@ -907,6 +918,7 @@ pub(crate) async fn finish_streaming_turn(
                 pool_bg,
                 &account_id,
                 model_id,
+                credential_generation,
                 err,
             );
         }

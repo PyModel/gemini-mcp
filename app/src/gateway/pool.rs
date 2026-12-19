@@ -137,77 +137,208 @@ pub(crate) fn parse_iso_timestamp_ms(raw: &str) -> Option<u64> {
 /// Upper bound for quota-refill-derived cooldowns (`24h`).
 pub(crate) const QUOTA_REFILL_MAX_COOLDOWN_MS: u64 = 24 * 60 * 60 * 1_000;
 
-/// Returns the earliest future `quota.refills[].refillAt` epoch ms. Entries without
-/// `featureMode` apply to every mode; `feature_mode == None` matches any entry.
+fn quota_observation_ms(quota: &Value, field: &str) -> Option<u64> {
+    quota
+        .get(field)
+        .or_else(|| quota.get("updatedAt"))
+        .and_then(Value::as_str)
+        .and_then(parse_iso_timestamp_ms)
+}
+
+fn refill_entry_at_ms(entry: &Value) -> Option<u64> {
+    entry
+        .get("refillAt")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_timestamp_ms)
+}
+
+fn refill_entry_mode(entry: &Value) -> Option<u8> {
+    entry
+        .get("featureMode")
+        .and_then(Value::as_u64)
+        .and_then(|v| u8::try_from(v).ok())
+}
+
+fn bounded_refill_deadline_ms(refill_at_ms: u64, observed_ms: Option<u64>) -> u64 {
+    match observed_ms {
+        Some(obs) => refill_at_ms.min(obs.saturating_add(QUOTA_REFILL_MAX_COOLDOWN_MS)),
+        None => refill_at_ms,
+    }
+}
+
+/// Returns the earliest bounded future `quota.refills[].refillAt` epoch ms. Entries without
+/// `featureMode` apply to every mode; `feature_mode == None` matches any entry. Each deadline is
+/// capped at the refill observation time plus [`QUOTA_REFILL_MAX_COOLDOWN_MS`] so repeated
+/// selections use a fixed bound instead of sliding with `now`.
 pub(crate) fn quota_refills_future_ms(
     quota: Option<&Value>,
     feature_mode: Option<u8>,
     now_ms: u64,
 ) -> Option<u64> {
-    quota?
-        .get("refills")?
-        .as_array()?
+    let quota = quota?;
+    let entries = quota.get("refills")?.as_array()?;
+    let observed_ms = quota_observation_ms(quota, "refillsUpdatedAt");
+    entries
         .iter()
         .filter_map(|entry| {
-            let entry_mode = entry.get("featureMode").and_then(Value::as_u64);
+            let entry_mode = refill_entry_mode(entry);
             if let (Some(want), Some(got)) = (feature_mode, entry_mode)
-                && u64::from(want) != got
+                && want != got
             {
                 return None;
             }
-            let at = entry
-                .get("refillAt")
-                .and_then(Value::as_str)
-                .and_then(parse_iso_timestamp_ms)?;
-            (at > now_ms).then_some(at)
+            let at = refill_entry_at_ms(entry)?;
+            let deadline = bounded_refill_deadline_ms(at, observed_ms);
+            (deadline > now_ms).then_some(deadline)
         })
         .min()
 }
 
-/// Returns the bounded future refill wait (ms) from `quota.refills`, if any.
-pub(crate) fn quota_refill_wait_ms(quota: Option<&Value>, now_ms: u64) -> Option<u64> {
-    quota_refills_future_ms(quota, None, now_ms)
-        .map(|ms| ms.saturating_sub(now_ms).min(QUOTA_REFILL_MAX_COOLDOWN_MS))
+/// Splits matching future refill waits into account-wide (`featureMode` omitted) and
+/// mode-specific (matching `feature_mode`) buckets.
+fn quota_refill_waits_ms(
+    quota: Option<&Value>,
+    feature_mode: Option<u8>,
+    now_ms: u64,
+) -> (Option<u64>, Option<u64>) {
+    let Some(quota) = quota else {
+        return (None, None);
+    };
+    let Some(entries) = quota.get("refills").and_then(Value::as_array) else {
+        return (None, None);
+    };
+    let observed_ms = quota_observation_ms(quota, "refillsUpdatedAt");
+    let (mut global_wait, mut scoped_wait): (Option<u64>, Option<u64>) = (None, None);
+    for entry in entries {
+        let Some(at) = refill_entry_at_ms(entry) else {
+            continue;
+        };
+        let deadline = bounded_refill_deadline_ms(at, observed_ms);
+        if deadline <= now_ms {
+            continue;
+        }
+        let wait = deadline
+            .saturating_sub(now_ms)
+            .min(QUOTA_REFILL_MAX_COOLDOWN_MS);
+        match (refill_entry_mode(entry), feature_mode) {
+            (None, _) => global_wait = Some(global_wait.map_or(wait, |prev| prev.min(wait))),
+            (Some(entry_mode), Some(feature_mode)) if entry_mode == feature_mode => {
+                scoped_wait = Some(scoped_wait.map_or(wait, |prev| prev.min(wait)));
+            }
+            _ => {}
+        }
+    }
+    (global_wait, scoped_wait)
 }
 
-/// Computes a bounded account failure cooldown wait (ms) using future quota refills,
-/// `Retry-After`, or exponential backoff capped per failure class.
+/// Computes bounded account-wide and mode-specific failure cooldown waits (ms). An explicit
+/// `Retry-After` remains a minimum when a refill wait is present; mode-specific refills are
+/// stored separately from the account-wide timer.
 pub(crate) fn failure_cooldown_wait_ms(
     is_quota: bool,
     quota_snapshot: Option<&Value>,
+    feature_mode: Option<u8>,
     retry_after_secs: Option<u64>,
     prev_fails: u64,
     now_ms: u64,
-) -> u64 {
+) -> (u64, Option<u64>) {
     let shift = u32::try_from(prev_fails.min(5)).unwrap_or(5);
     let base_ms: u64 = if is_quota { 15_000 } else { 10_000 };
     let cap_ms: u64 = if is_quota { 300_000 } else { 60_000 };
-    if is_quota && let Some(wait) = quota_refill_wait_ms(quota_snapshot, now_ms) {
-        wait
-    } else if let Some(ra_secs) = retry_after_secs {
-        ra_secs.saturating_mul(1_000).clamp(base_ms, cap_ms)
-    } else {
-        base_ms.saturating_mul(1u64 << shift).min(cap_ms)
+    let retry_wait = retry_after_secs.map(|s| s.saturating_mul(1_000).clamp(base_ms, cap_ms));
+    let backoff = base_ms.saturating_mul(1u64 << shift).min(cap_ms);
+    let base_wait = retry_wait.unwrap_or(backoff);
+    if !is_quota {
+        return (base_wait, None);
     }
+    let (global_refill, scoped_refill) =
+        quota_refill_waits_ms(quota_snapshot, feature_mode, now_ms);
+    let account_wait = match global_refill {
+        Some(wait) => wait.max(retry_wait.unwrap_or(0)),
+        None => base_wait,
+    };
+    let scoped_wait = scoped_refill.map(|wait| wait.max(retry_wait.unwrap_or(0)));
+    (account_wait, scoped_wait)
 }
 
-/// Returns `true` when the first (primary) observed quota budget reports zero remaining.
-pub(crate) fn quota_primary_budget_exhausted(quota: Option<&Value>) -> bool {
+fn budget_is_zero(primary: &Value) -> bool {
+    if let Some(available) = primary.get("available").and_then(Value::as_f64) {
+        return available <= 0.0;
+    }
+    primary
+        .get("remainingPercent")
+        .and_then(Value::as_f64)
+        .is_some_and(|v| v <= 0.0)
+}
+
+fn matching_refill_after_ms(
+    quota: &Value,
+    feature_mode: Option<u8>,
+    after_ms: Option<u64>,
+) -> Option<u64> {
+    let entries = quota.get("refills")?.as_array()?;
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let entry_mode = refill_entry_mode(entry);
+            if let (Some(want), Some(got)) = (feature_mode, entry_mode)
+                && want != got
+            {
+                return None;
+            }
+            let at = refill_entry_at_ms(entry)?;
+            if let Some(after) = after_ms
+                && at <= after
+            {
+                return None;
+            }
+            Some(at)
+        })
+        .min()
+}
+
+/// Returns `true` while the first observed quota budget reports zero remaining and its
+/// observation is still valid: bounded by the matching refill due time, or by
+/// [`QUOTA_REFILL_MAX_COOLDOWN_MS`] from the budget observation time when no refill is known.
+/// Numeric `available` takes precedence over `remainingPercent`.
+pub(crate) fn quota_primary_budget_exhausted(
+    quota: Option<&Value>,
+    feature_mode: Option<u8>,
+    now_ms: u64,
+) -> bool {
+    let Some(quota) = quota else {
+        return false;
+    };
     let Some(primary) = quota
-        .and_then(|q| q.get("budgets"))
+        .get("budgets")
         .and_then(Value::as_array)
         .and_then(|a| a.first())
     else {
         return false;
     };
-    primary
-        .get("available")
-        .and_then(Value::as_f64)
-        .is_some_and(|v| v <= 0.0)
-        || primary
-            .get("remainingPercent")
-            .and_then(Value::as_f64)
-            .is_some_and(|v| v <= 0.0)
+    if !budget_is_zero(primary) {
+        return false;
+    }
+    let observed_ms = quota_observation_ms(quota, "budgetsUpdatedAt");
+    if let Some(observed) = observed_ms
+        && now_ms >= observed.saturating_add(QUOTA_REFILL_MAX_COOLDOWN_MS)
+    {
+        return false;
+    }
+    let budget_refill = primary
+        .get("refillAt")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_timestamp_ms);
+    let matching_refill = budget_refill.or_else(|| match observed_ms {
+        Some(observed) => matching_refill_after_ms(quota, feature_mode, Some(observed)),
+        None => quota_refills_future_ms(Some(quota), feature_mode, now_ms),
+    });
+    if let Some(due) = matching_refill
+        && due <= now_ms
+    {
+        return false;
+    }
+    true
 }
 
 /// Returns whether the account is a confirmed official Google AI Free account.

@@ -100,7 +100,7 @@ The integration files are close to the 1,000-line cap. When one would go over, s
 - For wire changes, assert the encoded bytes and framing, not only the decoded output.
 - When you add or change a parser of untrusted input, add it to the no-panic properties in `property_regressions.rs`. Add a round-trip property for each encoder and decoder pair.
 - For OpenAI changes, cover Chat Completions and Responses, with streaming when the change affects it.
-- **Node parity**: the parity tests compare against `../src/gateway/state.mjs` and `../native-wire/consumer-tool-codec.mjs`. Without those files they print `skipped:` and pass, so they compare nothing (the state test still checks a pinned Node vector). Set `GEMINI_REQUIRE_NODE_PARITY=1` to make a missing file fail them. Check that the files exist before you report parity.
+- **Node parity**: the parity tests compare against checked-in JSON golden fixtures (`app/tests/fixtures/node_state_scrypt_parity.json` and `app/tests/fixtures/node_wire_parity.json`). Missing fixtures fail the tests, and `scripts/check.sh` requires both before running the gate.
 
 ## Code Architecture
 

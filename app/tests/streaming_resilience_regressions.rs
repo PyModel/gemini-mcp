@@ -944,10 +944,10 @@ async fn failover_timings_mark_failed_attempt_and_keep_winner_ttft() {
     assert!(attempts.len() >= 2, "{timings}");
     assert_eq!(attempts[0]["outcome"], "failover");
     assert_eq!(attempts[1]["outcome"], "ok");
-    assert_eq!(
-        timings["firstVerifiedTextMs"],
-        attempts[1]["firstVerifiedTextMs"]
-    );
+    let winner_text_ms = attempts[1]["startedAtMs"].as_u64().unwrap()
+        + attempts[1]["firstVerifiedTextMs"].as_u64().unwrap();
+    assert_eq!(timings["firstVerifiedTextMs"], json!(winner_text_ms));
+    assert!(winner_text_ms > attempts[1]["firstVerifiedTextMs"].as_u64().unwrap());
     assert_ne!(
         attempts[0]["firstVerifiedTextMs"],
         attempts[1]["firstVerifiedTextMs"]

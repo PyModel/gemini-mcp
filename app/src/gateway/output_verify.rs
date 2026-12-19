@@ -242,7 +242,12 @@ fn output_rejection_event(
 }
 
 fn log_output_rejection(code: &str, input: &OutputVerifyInput<'_>, attribution_mode: Option<u8>) {
-    eprintln!("{}", output_rejection_event(code, input, attribution_mode));
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "{}",
+        output_rejection_event(code, input, attribution_mode)
+    );
 }
 
 /// Verifies upstream output integrity: refusal signals, downgrade/quota codes, resolved mode

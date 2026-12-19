@@ -53,7 +53,7 @@ impl GatewayApp {
         grant.check_model(native_model)?;
         let pool = grant.pool(&self.pool);
         let _slot = self
-            .acquire_concurrency_slot_for(
+            .acquire_concurrency_slot_with_settings(
                 grant.owner(),
                 raw_len,
                 crate::gateway::admission::DispatchTarget {
@@ -62,6 +62,8 @@ impl GatewayApp {
                     forced_account: None,
                     session_limit: None,
                 },
+                crate::gateway::session_affinity::resolve_concurrency_group(headers, &parsed),
+                &settings,
             )
             .await?;
         let started = Instant::now();
@@ -173,7 +175,7 @@ impl GatewayApp {
         grant.check_model(native_model)?;
         let pool = grant.pool(&self.pool);
         let _slot = self
-            .acquire_concurrency_slot_for(
+            .acquire_concurrency_slot_with_settings(
                 grant.owner(),
                 raw_len,
                 crate::gateway::admission::DispatchTarget {
@@ -182,6 +184,8 @@ impl GatewayApp {
                     forced_account: None,
                     session_limit: None,
                 },
+                crate::gateway::session_affinity::resolve_concurrency_group(headers, &parsed),
+                &settings,
             )
             .await?;
         let started = Instant::now();
@@ -302,7 +306,7 @@ impl GatewayApp {
         grant.check_model(VIDEO_NATIVE_MODEL)?;
         let pool = grant.pool(&self.pool);
         let _slot = self
-            .acquire_concurrency_slot_for(
+            .acquire_concurrency_slot_with_settings(
                 grant.owner(),
                 raw_len,
                 crate::gateway::admission::DispatchTarget {
@@ -311,6 +315,8 @@ impl GatewayApp {
                     forced_account: None,
                     session_limit: None,
                 },
+                crate::gateway::session_affinity::resolve_concurrency_group(headers, &parsed),
+                &settings,
             )
             .await?;
         let started = Instant::now();

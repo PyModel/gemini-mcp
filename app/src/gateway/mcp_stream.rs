@@ -150,8 +150,8 @@ pub(crate) async fn run_prepared_mcp_tool(
             }
             Ok(())
         };
-    let record_media_telem = |id_prefix: &str,
-                              model: String,
+    let media_request_id = format!("req_{}", crate::gateway::state::random_hex(12));
+    let record_media_telem = |model: String,
                               account_id: Option<String>,
                               output_bytes: usize,
                               err: Option<&GatewayFault>|
@@ -163,7 +163,7 @@ pub(crate) async fn run_prepared_mcp_tool(
         let mut telem = telemetry.lock()?;
         telem.record_request_with_metrics(
             RequestSample {
-                id: format!("{id_prefix}_{}", crate::gateway::state::random_hex(8)),
+                id: media_request_id.clone(),
                 at: now_iso(),
                 path: "/mcp".into(),
                 model,
@@ -180,7 +180,6 @@ pub(crate) async fn run_prepared_mcp_tool(
         Ok(())
     };
 
-    let media_request_id = format!("req_{}", crate::gateway::state::random_hex(12));
     match prepared {
         PreparedMcpTool::Chat {
             chat_body,
@@ -354,25 +353,17 @@ pub(crate) async fn run_prepared_mcp_tool(
             {
                 Ok(img) => match format_mcp_image_result(&img) {
                     Ok(payload) => {
-                        if let Err(e) = record_media_telem(
-                            "mcp_img",
-                            req.model,
-                            Some(img.account_id),
-                            img.bytes_len,
-                            None,
-                        ) {
+                        if let Err(e) =
+                            record_media_telem(req.model, Some(img.account_id), img.bytes_len, None)
+                        {
                             return McpToolOutcome::InternalFault(e);
                         }
                         McpToolOutcome::Ok(payload)
                     }
                     Err(err) => {
-                        if let Err(e) = record_media_telem(
-                            "mcp_img",
-                            req.model,
-                            Some(img.account_id),
-                            0,
-                            Some(&err),
-                        ) {
+                        if let Err(e) =
+                            record_media_telem(req.model, Some(img.account_id), 0, Some(&err))
+                        {
                             return McpToolOutcome::InternalFault(e);
                         }
                         McpToolOutcome::ExecutionError(err)
@@ -384,7 +375,7 @@ pub(crate) async fn run_prepared_mcp_tool(
                     {
                         return McpToolOutcome::InternalFault(err);
                     }
-                    if let Err(e) = record_media_telem("mcp_img", req.model, None, 0, Some(&err)) {
+                    if let Err(e) = record_media_telem(req.model, None, 0, Some(&err)) {
                         return McpToolOutcome::InternalFault(e);
                     }
                     McpToolOutcome::ExecutionError(err)
@@ -408,7 +399,6 @@ pub(crate) async fn run_prepared_mcp_tool(
                 Ok(music) => match format_mcp_music_result(&music, &rpc_id) {
                     Ok(payload) => {
                         if let Err(e) = record_media_telem(
-                            "mcp_mus",
                             req.model,
                             Some(music.account_id),
                             music.bytes_len,
@@ -419,13 +409,9 @@ pub(crate) async fn run_prepared_mcp_tool(
                         McpToolOutcome::Ok(payload)
                     }
                     Err(err) => {
-                        if let Err(e) = record_media_telem(
-                            "mcp_mus",
-                            req.model,
-                            Some(music.account_id),
-                            0,
-                            Some(&err),
-                        ) {
+                        if let Err(e) =
+                            record_media_telem(req.model, Some(music.account_id), 0, Some(&err))
+                        {
                             return McpToolOutcome::InternalFault(e);
                         }
                         McpToolOutcome::ExecutionError(err)
@@ -447,7 +433,7 @@ pub(crate) async fn run_prepared_mcp_tool(
                     {
                         return McpToolOutcome::InternalFault(err);
                     }
-                    if let Err(e) = record_media_telem("mcp_mus", req.model, None, 0, Some(&err)) {
+                    if let Err(e) = record_media_telem(req.model, None, 0, Some(&err)) {
                         return McpToolOutcome::InternalFault(e);
                     }
                     McpToolOutcome::ExecutionError(err)
@@ -471,7 +457,6 @@ pub(crate) async fn run_prepared_mcp_tool(
                 Ok(video) => match format_mcp_video_result(&video, &rpc_id) {
                     Ok(payload) => {
                         if let Err(e) = record_media_telem(
-                            "mcp_vid",
                             req.model,
                             Some(video.account_id),
                             video.bytes_len,
@@ -482,13 +467,9 @@ pub(crate) async fn run_prepared_mcp_tool(
                         McpToolOutcome::Ok(payload)
                     }
                     Err(err) => {
-                        if let Err(e) = record_media_telem(
-                            "mcp_vid",
-                            req.model,
-                            Some(video.account_id),
-                            0,
-                            Some(&err),
-                        ) {
+                        if let Err(e) =
+                            record_media_telem(req.model, Some(video.account_id), 0, Some(&err))
+                        {
                             return McpToolOutcome::InternalFault(e);
                         }
                         McpToolOutcome::ExecutionError(err)
@@ -510,7 +491,7 @@ pub(crate) async fn run_prepared_mcp_tool(
                     {
                         return McpToolOutcome::InternalFault(err);
                     }
-                    if let Err(e) = record_media_telem("mcp_vid", req.model, None, 0, Some(&err)) {
+                    if let Err(e) = record_media_telem(req.model, None, 0, Some(&err)) {
                         return McpToolOutcome::InternalFault(e);
                     }
                     McpToolOutcome::ExecutionError(err)

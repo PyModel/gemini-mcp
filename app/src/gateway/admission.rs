@@ -26,7 +26,8 @@ pub(crate) struct DispatchTarget {
     pub session_limit: Option<SessionLimit>,
 }
 
-/// Caps one client session group (a session and its subagents) at `cap` active slots.
+/// Caps one client session group (a session and its subagents) at `cap` active slots; `0` means
+/// uncapped. A configured admission session cap overrides this per-waiter value before dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionLimit {
     pub group: String,
@@ -75,9 +76,16 @@ struct Waiter {
     tx: oneshot::Sender<OwnedActiveGuard>,
 }
 
-fn waiter_has_group_room(group_active: &BTreeMap<String, u64>, w: &Waiter) -> bool {
+fn waiter_has_group_room(
+    group_active: &BTreeMap<String, u64>,
+    w: &Waiter,
+    session_cap_override: Option<u64>,
+) -> bool {
     match (&w.group, &w.target.session_limit) {
-        (Some(g), Some(limit)) => group_active.get(g).copied().unwrap_or(0) < limit.cap.max(1),
+        (Some(g), Some(limit)) => {
+            let cap = session_cap_override.unwrap_or(limit.cap);
+            cap == 0 || group_active.get(g).copied().unwrap_or(0) < cap
+        }
         _ => true,
     }
 }
@@ -156,6 +164,8 @@ struct QueueState {
     total_pending: u64,
     queued_bytes: usize,
     configured_cap: Option<u64>,
+    /// Latest effective per-session cap from operator settings (`Some(0)` disables the cap).
+    session_cap_override: Option<u64>,
     queue_disabled: bool,
     high: RoundRobinTier,
     normal: RoundRobinTier,
@@ -172,8 +182,9 @@ impl QueueState {
         }
     }
 
-    fn group_has_room(&self, group: Option<&str>, cap: u64) -> bool {
-        group.is_none_or(|g| self.group_active.get(g).copied().unwrap_or(0) < cap.max(1))
+    fn group_has_room(&self, group: Option<&str>, target_cap: u64) -> bool {
+        let cap = self.session_cap_override.unwrap_or(target_cap);
+        cap == 0 || group.is_none_or(|g| self.group_active.get(g).copied().unwrap_or(0) < cap)
     }
 
     /// Whether any queued waiter could use a free global slot now. Waiters held only by their
@@ -183,7 +194,7 @@ impl QueueState {
             tier.buckets
                 .values()
                 .flatten()
-                .any(|w| waiter_has_group_room(&self.group_active, w))
+                .any(|w| waiter_has_group_room(&self.group_active, w, self.session_cap_override))
         })
     }
 
@@ -209,8 +220,11 @@ impl QueueState {
     /// is below its cap. Closed waiters always pop so they are discarded.
     fn pop_next_matching(&mut self, mut pred: impl FnMut(&Waiter) -> bool) -> Option<Waiter> {
         let group_active = &self.group_active;
-        let mut admissible =
-            |w: &Waiter| w.tx.is_closed() || (waiter_has_group_room(group_active, w) && pred(w));
+        let session_cap_override = self.session_cap_override;
+        let mut admissible = |w: &Waiter| {
+            w.tx.is_closed()
+                || (waiter_has_group_room(group_active, w, session_cap_override) && pred(w))
+        };
         let waiter = self
             .high
             .pop_next_matching(&mut admissible)
@@ -489,6 +503,30 @@ impl AdmissionQueue {
 
     /// Updates concurrency settings; when `queue_wait_ms == 0`, immediately rejects queued waiters.
     pub fn reconfigure(&self, max_concurrent: u64, queue_wait_ms: u64) {
+        self.reconfigure_impl(max_concurrent, queue_wait_ms, None);
+    }
+
+    /// Updates concurrency settings including the effective per-session cap (`0` disables it) and
+    /// dispatches queued waiters under the new cap before returning.
+    pub fn reconfigure_with_session_cap(
+        &self,
+        max_concurrent: u64,
+        queue_wait_ms: u64,
+        max_concurrent_per_session: u64,
+    ) {
+        self.reconfigure_impl(
+            max_concurrent,
+            queue_wait_ms,
+            Some(max_concurrent_per_session),
+        );
+    }
+
+    fn reconfigure_impl(
+        &self,
+        max_concurrent: u64,
+        queue_wait_ms: u64,
+        session_cap_override: Option<u64>,
+    ) {
         let cap = max_concurrent.max(1);
         let drained = {
             let mut state = self
@@ -497,6 +535,9 @@ impl AdmissionQueue {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.configured_cap = Some(cap);
+            if let Some(session_cap) = session_cap_override {
+                state.session_cap_override = Some(session_cap);
+            }
             state.queue_disabled = queue_wait_ms == 0;
             self.inner.max_concurrent.store(cap, Ordering::Release);
             if queue_wait_ms == 0 {
@@ -624,7 +665,6 @@ impl AdmissionQueue {
             .session_limit
             .as_ref()
             .map(|l| format!("{owner}#{}", l.group));
-        let bucket = group.clone().unwrap_or_else(|| owner.to_string());
         let (waiter_id, rx, group_limited) = {
             let mut state = self
                 .inner
@@ -672,8 +712,9 @@ impl AdmissionQueue {
             state.next_id = state.next_id.wrapping_add(1);
             let id = state.next_id;
             let (tx, rx) = oneshot::channel();
+            // Keep owner-level round-robin rotation; session eligibility is checked per waiter.
             state.tier_mut(owner).push(
-                bucket.clone(),
+                owner.to_string(),
                 Waiter {
                     id,
                     raw_bytes,
@@ -697,7 +738,7 @@ impl AdmissionQueue {
         let mut cleanup = WaiterCleanup {
             inner: &self.inner,
             owner: owner.to_string(),
-            bucket,
+            bucket: owner.to_string(),
             id: waiter_id,
             armed: true,
             timed_out: false,
@@ -755,85 +796,4 @@ fn session_limit_fault() -> GatewayFault {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn non_hol_dispatch_predicate_allows_ready_model_past_blocked_waiter() {
-        let q = AdmissionQueue::new();
-        q.set_dispatch_predicate(Arc::new(|t| t.model.as_deref() != Some("blocked-model")));
-        let q_blocked = q.clone();
-        let blocked = tokio::spawn(async move {
-            q_blocked
-                .acquire_with("k1", 512, Some("blocked-model".into()), 2, 2_000, 8)
-                .await
-        });
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while q.snapshot(8, 2_000)["queued"].as_u64().unwrap_or(0) == 0 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::task::yield_now().await;
-        }
-        let guard = q
-            .acquire_with("k2", 512, Some("fast-model".into()), 2, 0, 8)
-            .await
-            .unwrap();
-        drop(guard);
-        q.reconfigure(2, 0);
-        let err = blocked.await.unwrap().unwrap_err();
-        assert_eq!(err.code, "MAX_CONCURRENT_REQUESTS");
-    }
-
-    fn limited(group: &str, cap: u64) -> DispatchTarget {
-        DispatchTarget {
-            session_limit: Some(SessionLimit {
-                group: group.into(),
-                cap,
-            }),
-            ..DispatchTarget::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn capped_session_waiter_is_skipped_until_its_own_slot_frees() {
-        let q = AdmissionQueue::new();
-        let a1 = q
-            .acquire_with_target("k", 0, limited("a", 1), 2, 2_000, 8)
-            .await;
-        let a1 = a1.unwrap();
-        // Same session at its cap queues even though a global slot is free.
-        let q_a = q.clone();
-        let a2 = tokio::spawn(async move {
-            q_a.acquire_with_target("k", 0, limited("a", 1), 2, 2_000, 8)
-                .await
-        });
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while q.snapshot(8, 2_000)["queued"].as_u64().unwrap_or(0) == 0 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::task::yield_now().await;
-        }
-        // Another session takes the free slot past the capped waiter.
-        let b = q
-            .acquire_with_target("k", 0, limited("b", 1), 2, 0, 8)
-            .await
-            .unwrap();
-        assert_eq!(q.snapshot(8, 2_000)["totalSessionLimited"], 1);
-        // A capped request with the queue off fails with the session fault.
-        let err = q
-            .acquire_with_target("k", 0, limited("b", 1), 3, 0, 8)
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, "SESSION_CONCURRENCY_LIMIT");
-        assert_eq!(err.retry_after_secs(), Some(1));
-        drop(b);
-        assert!(!a2.is_finished());
-        // Releasing the session's own slot hands it to the queued waiter.
-        drop(a1);
-        let a2 = tokio::time::timeout(Duration::from_secs(2), a2)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        drop(a2);
-        q.wait_idle().await;
-    }
-}
+mod tests;
